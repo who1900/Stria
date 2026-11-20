@@ -1,0 +1,50 @@
+[
+  {
+    "campaign": "AppsFlyer SDK compromise",
+    "publisher": "Profero",
+    "source": "https://profero.io/blog/hijacked-at-the-source-a-trusted-marketing-appsflyers-sdk-distributes-a-crypto-stealer",
+    "role": "SOL payment substitution wallet",
+    "status": "confirmed",
+    "addresses": ["4LJi6mAczxZWbUvbMEk5scKhUZNPvfMDTjaVADkPFSsK"]
+  },
+  {
+    "campaign": "MassJacker",
+    "publisher": "CyberArk Labs",
+    "source": "https://www.cyberark.com/resources/threat-research-blog/captain-massjacker-sparrow-uncovering-the-malwares-buried-treasure",
+    "role": "SOL payment substitution wallet",
+    "status": "confirmed",
+    "addresses": ["CJpe4dUcV5Knc2XZKTVsTNHm2MpmJGJNWCJdkfbNdYF5"]
+  },
+  {
+    "campaign": "Apple iToken impersonation",
+    "publisher": "Silent Push",
+    "source": "https://www.silentpush.com/blog/x-twitter-ad-scam/",
+    "role": "SOL payment address displayed by the fake presale",
+    "status": "confirmed",
+    "addresses": ["4UbupKa7DdMyHt2xJq5G8ucjLXb4SQRCxLhKYJu9NMrn"]
+  },
+  {
+    "campaign": "Wallet ownership phishing · MistTrack investigation",
+    "publisher": "SlowMist",
+    "source": "https://slowmist.medium.com/beware-of-solana-phishing-attacks-wallet-owner-permissions-may-be-altered-708bbb30518e",
+    "role": "wallet used by the attacker to route stolen funds",
+    "status": "confirmed",
+    "addresses": ["BaBcXDgbPgn85XtEQK7TZV8kZuFpT4iWVAs4QJoyNSmd", "7pSj1RxHf77G3XeisvnNAtbyx5AFjYPcChswWhZe9bM8"]
+  },
+  {
+    "campaign": "October 2026 Solana wallet drain",
+    "publisher": "ChainWard",
+    "source": "https://chainward.ai/decodes/solana-drain-48-wallets",
+    "role": "initial collection wallet",
+    "status": "confirmed",
+    "addresses": ["7kY8qx8MqJ7Rz2vMhgHETdZLHcTp1oM78AA9dmE9p8BQ"]
+  },
+  {
+    "campaign": "Orynth Discord fake claim",
+    "publisher": "ChainAnalyzer founder · victim report",
+    "source": "https://dev.to/rascal3/drained-for-795-how-a-solana-phishing-attack-became-a-multi-chain-aml-platform-316l",
+    "role": "reported recipient of the fake claim payment",
+    "status": "reported",
+    "addresses": ["7kMpieh2THdaC5eUvxFJDL3TdsQWVQCwdhsEjLj1eL26"]
+  }
+]

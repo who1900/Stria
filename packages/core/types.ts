@@ -1,0 +1,273 @@
+export type Model = 'LIFO' | 'FIFO' | 'HAIRCUT';
+export type Kind =
+  | 'transfer'
+  | 'fee'
+  | 'tip'
+  | 'mint'
+  | 'burn'
+  | 'rent'
+  | 'close'
+  | 'wrap'
+  | 'unwrap'
+  | 'adjustment';
+export interface Asset {
+  id: string;
+  mint: string;
+  program: string;
+  decimals: number;
+  symbol: string;
+  name?: string;
+  symbolSource?: string;
+}
+export interface Event {
+  id: string;
+  signature: string;
+  slot: number;
+  transactionIndex: number | null;
+  time: number | null;
+  ordinal: number;
+  path: string;
+  kind: Kind;
+  source: string;
+  target: string;
+  sourceOwner?: string;
+  targetOwner?: string;
+  asset: Asset;
+  amount: string;
+  program: string;
+  actionId?: string;
+  evidence: string;
+  warning?: string;
+}
+export interface Balance {
+  account: string;
+  owner?: string;
+  asset: Asset;
+  pre: string;
+  post: string;
+}
+export interface Action {
+  /** Exclusive inner instruction index for this CPI subtree, when stack heights are available. */
+  innerEnd?: number;
+  id: string;
+  signature: string;
+  path: string;
+  protocol: string;
+  program: string;
+  kind: 'swap' | 'bridge' | 'program';
+  instruction: string;
+  accounts: Record<string, string>;
+  args: Record<string, unknown>;
+  eventIds: string[];
+  source: string;
+  bridge?: {
+    mode: string;
+    destination?: string;
+    recipient?: string;
+    status: 'source-executed';
+    message?: string;
+  };
+  swap?: { input: string[]; output: string[]; owner: string };
+}
+export interface NormalizedTransaction {
+  initializedMints?: string[];
+  instructionPrograms?: string[];
+  evidenceId?: string;
+  signature: string;
+  slot: number;
+  index: number | null;
+  time: number | null;
+  version: string | number;
+  failed: boolean;
+  fee: string;
+  priorityFee: string | null;
+  computeUnits: number | null;
+  events: Event[];
+  balances: Balance[];
+  actions: Action[];
+  warnings: string[];
+  source: string;
+  fetchedAt: string;
+  hash: string;
+}
+export interface HistoryInterval {
+  address: string;
+  fromSlot: number;
+  toSlot: number;
+}
+export interface HistoryComparison {
+  rootEventId: string;
+  rootAmount: string;
+  firstRevision: number;
+  lastRevision: number;
+  before: Record<Model, string>;
+  after: Record<Model, string>;
+  added: string[];
+}
+export interface Coverage extends HistoryInterval {
+  comparison?: HistoryComparison;
+  scope?: 'slot-interval' | 'research-window';
+  checkedForEvent?: string;
+  provider?: 'helius' | 'rpc';
+  fromTime?: number;
+  toTime?: number;
+  status: 'complete' | 'partial';
+  reason: string;
+  cursor?: string;
+  transactions: number;
+}
+export interface Price {
+  mint: string;
+  price: number | null;
+  observedAt: number | null;
+  requestedAt: number;
+  source: string;
+  status: 'available' | 'stale' | 'unavailable';
+}
+export interface Label {
+  catalogRole?: string;
+  references?: { label: string; role: string; source: string }[];
+  address: string;
+  label: string;
+  category: 'wallet' | 'cex' | 'program' | 'bridge' | 'tip';
+  source: string;
+  updatedAt: string;
+}
+export interface Group {
+  id: string;
+  kind: 'coordination';
+  status: 'inferred';
+  addresses: string[];
+  signatures: string[];
+  reasons: string[];
+}
+export interface ViewSettings {
+  walletAddress?: string;
+  minimumUsd?: number;
+  showUnpriced?: boolean;
+  aggregateHours?: number;
+  showFees?: boolean;
+  hideTips?: boolean;
+  hiddenTransactions?: string[];
+  contextEventIds?: string[];
+  focusEvents?: string[];
+  comparisonInputs?: string[];
+  showContext?: boolean;
+  groupOwners: boolean;
+  collapseSwaps: boolean;
+  showGroups: boolean;
+  dust: string;
+  asset: string;
+  hidden: string[];
+  positions: Record<string, { x: number; y: number }>;
+  theme: 'light' | 'dark';
+}
+export interface Snapshot {
+  chainflipPayouts?: ChainflipUsdcPayout[];
+  addressWarnings?: import('./address-warnings.js').WarningIndex;
+  schemaVersion: 1;
+  id: string;
+  revision: number;
+  title: string;
+  createdAt: string;
+  network: 'mainnet-beta';
+  rootEventId: string | null;
+  rootAmount: string;
+  model: Model;
+  transactions: NormalizedTransaction[];
+  coverage: Coverage[];
+  labels: Label[];
+  prices: Price[];
+  groups: Group[];
+  comments: {
+    kind?: 'Observation' | 'Model estimate' | 'Hypothesis';
+    id: string;
+    eventId: string | null;
+    text: string;
+    createdAt: string;
+  }[];
+  view: ViewSettings;
+  cutoffSlot: number;
+  days: number;
+  funding?: {
+    address: string;
+    event: Event | null;
+    scanned: number;
+    complete: boolean;
+    source: string;
+  }[];
+}
+export interface Allocation {
+  eventId: string;
+  amount: string;
+  status: 'calculated' | 'uncertain';
+  historyGap?: HistoryInterval;
+  reason?: string;
+}
+export interface TraceResult {
+  unlocated?: { account: string; asset: Asset; amount: string; signature: string }[];
+  allocations: Record<string, Allocation>;
+  balances: { account: string; asset: Asset; total: string; tracked: string; uncertain: boolean }[];
+  warnings: string[];
+}
+export const defaults: ViewSettings = {
+  groupOwners: true,
+  collapseSwaps: true,
+  showGroups: false,
+  dust: '0',
+  asset: '',
+  hidden: [],
+  positions: {},
+  theme: 'dark',
+};
+export const SYSTEM = '11111111111111111111111111111111';
+export const TOKEN = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
+export const TOKEN22 = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
+export const WSOL = 'So11111111111111111111111111111111111111112';
+export const SOL: Asset = {
+  id: 'mainnet:SOL',
+  mint: 'SOL',
+  program: SYSTEM,
+  decimals: 9,
+  symbol: 'SOL',
+};
+export const assetKey = (a: string, b: Asset) => `${a}|${b.id}`;
+export function formatAmount(raw: string, decimals: number, precision = 6): string {
+  const n = BigInt(raw),
+    sign = n < 0n ? '-' : '',
+    abs = n < 0n ? -n : n,
+    p = 10n ** BigInt(decimals);
+  const fraction = (abs % p).toString().padStart(decimals, '0');
+  const digits =
+    abs > 0n && abs < p ? Math.max(precision, fraction.search(/[1-9]/) + 1) : precision;
+  const frac = fraction.slice(0, digits).replace(/0+$/, '');
+  return sign + (abs / p).toLocaleString('en-US') + (frac ? '.' + frac : '');
+}
+export function parseAmount(text: string, decimals: number): string {
+  if (!/^\d+(\.\d+)?$/.test(text)) throw new Error('Enter a positive decimal amount');
+  const [whole, frac = ''] = text.split('.');
+  if (frac.length > decimals) throw new Error(`Asset supports ${decimals} decimals`);
+  return (
+    BigInt(whole) * 10n ** BigInt(decimals) +
+    BigInt(frac.padEnd(decimals, '0') || '0')
+  ).toString();
+}
+export const short = (s: string, n = 5) =>
+  s.length > n * 2 + 3 ? s.slice(0, n) + '…' + s.slice(-n) : s;
+export const ordered = (txs: NormalizedTransaction[]) =>
+  [...txs].sort(
+    (a, b) =>
+      a.slot - b.slot || (a.index ?? 0) - (b.index ?? 0) || a.signature.localeCompare(b.signature),
+  );
+export interface ChainflipUsdcPayout {
+  signature: string;
+  deposit: string;
+  input: string;
+  swapId: string;
+  destination: string;
+  tx: string;
+  output: string;
+  sweepSignature: string;
+  vault: string;
+  swept: string;
+}

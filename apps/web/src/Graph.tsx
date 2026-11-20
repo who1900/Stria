@@ -1,0 +1,1164 @@
+import { swapAccounts, swapLegs } from './swap-legs';
+import { usdValue } from '../../../packages/core/valuation';
+import { assetTotals, screenEvents } from '../../../packages/core/flow-analysis';
+import {
+  addressWarnings,
+  warningStatus,
+  type AddressWarning,
+} from '../../../packages/core/address-warnings';
+import {
+  accountLabel,
+  transactionServices,
+  labelRole,
+  bridgeDestination,
+} from '../../../packages/core/entities';
+import { incidentAddress, incidentAllocations } from '../../../packages/core/incidents';
+import {
+  useLayoutEffect,
+  type MouseEvent as ReactMouseEvent,
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  ReactFlow,
+  ReactFlowProvider,
+  Controls,
+  Handle,
+  Position,
+  BaseEdge,
+  MarkerType,
+  getBezierPath,
+  EdgeLabelRenderer,
+  useReactFlow,
+  type Viewport,
+  useNodesInitialized,
+  type Node,
+  type Edge,
+  type NodeProps,
+  type EdgeProps,
+} from '@xyflow/react';
+import dagre from '@dagrejs/dagre';
+import { ArrowUpRight, Repeat2, Landmark, Route, Waypoints, Code2, Coins } from 'lucide-react';
+import { calculate } from '../../../packages/core/trace';
+import {
+  formatAmount,
+  short,
+  ordered,
+  type Snapshot,
+  type Event,
+  type Action,
+} from '../../../packages/core/types';
+
+// A stable, mirrored mark helps distinguish addresses at a glance.
+const AccountMark = memo(({ address }: { address: string }) => {
+  let hash = 2166136261;
+  for (const char of address) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
+  return (
+    <svg viewBox="0 0 20 20" width="22" height="22" aria-hidden="true">
+      {Array.from({ length: 25 }, (_, i) => {
+        const x = i % 5,
+          y = Math.floor(i / 5);
+        return (hash >>> (3 * y + Math.min(x, 4 - x))) & 1 || i === 12 ? (
+          <rect key={i} x={x * 4} y={y * 4} width="3.3" height="3.3" rx=".9" fill="currentColor" />
+        ) : null;
+      })}
+    </svg>
+  );
+});
+const entityTones: Record<string, string> = {
+  'Exchange account': 'cex',
+  'Exchange wallet': 'cex',
+  'Instant exchange wallet': 'cex',
+  'Bridge account': 'bridge',
+  'Exchange pool account': 'dex',
+  'Exchange program': 'dex',
+  'DeFi account': 'dex',
+  'Published fee payer': 'payment',
+  'Listed x402 payee': 'payment',
+  'Payment service': 'payment',
+  'NFT marketplace': 'nft',
+  'NFT infrastructure': 'nft',
+  Staking: 'staking',
+  Governance: 'governance',
+  'Token mint': 'token',
+  Infrastructure: 'program',
+  Application: 'program',
+  'Historical security advisory': 'wallet',
+};
+const WalletNode = memo(({ data }: NodeProps) => {
+  const d = data as any;
+  return (
+    <div
+      data-entity={d.tone}
+      className={`wallet-node ${d.active ? 'is-active' : ''} ${d.origin ? 'is-origin' : ''} ${d.action ? 'protocol-node' : ''}`}
+    >
+      <div className="station">
+        <Handle id="in" type="target" position={Position.Left} />
+        <Handle id="out" type="source" position={Position.Right} />
+        <Handle id="back-out" type="source" position={Position.Left} />
+        <Handle id="back-in" type="target" position={Position.Right} />
+        <Handle id="return-in" type="target" position={Position.Top} />
+        <Handle id="return-out" type="source" position={Position.Top} />
+        {d.actionKind === 'bridge' || d.category === 'bridge' ? (
+          <Waypoints size={21} />
+        ) : d.action || d.tone === 'dex' ? (
+          <Repeat2 size={21} />
+        ) : d.category === 'cex' ? (
+          <Landmark size={21} />
+        ) : d.category === 'program' ? (
+          <Code2 size={20} />
+        ) : d.category === 'tip' ? (
+          <Coins size={20} />
+        ) : (
+          <AccountMark address={d.address} />
+        )}
+        {!d.readonly && !d.action && !d.address.startsWith('system:') && (
+          <button
+            title="Follow outflows"
+            aria-label={`Follow outflows from ${d.label}`}
+            className="node-expand nodrag"
+            onClick={(e) => {
+              e.stopPropagation();
+              d.expand(d.address);
+            }}
+          >
+            <ArrowUpRight size={12} />
+          </button>
+        )}
+      </div>
+      <strong className="station-name" title={d.address}>
+        {d.label}
+      </strong>
+      {(d.incident || d.warnings?.length || d.category === 'investigation') &&
+        d.label !== short(d.address) &&
+        !d.action && <small>{short(d.address)}</small>}
+      {d.entityRole && <small className="entity-role">{d.entityRole}</small>}
+      {d.amount && (
+        <span className="station-balance" title="Attributed balance">
+          {d.amount} {d.symbol}
+        </span>
+      )}
+      {(d.warnings as AddressWarning[]).slice(0, 1).map((w) => (
+        <small key={w.source} className={'address-warning risk-' + w.status} title={w.title}>
+          ⚠ {warningStatus[w.status]} · {w.publisher}
+          {d.warnings.length > 1 ? ' +' + (d.warnings.length - 1) : ''}
+        </small>
+      ))}
+      {d.incident && (
+        <small className="incident-label" title={d.incident.role}>
+          Incident address · {d.incident.publisher}
+        </small>
+      )}
+      {d.uncertain && <small className="station-warning">Attribution uncertain</small>}
+      {d.origin && <small>Origin</small>}
+      {d.action && <small>{d.instruction}</small>}
+      {d.group && <small title={d.group.reasons.join('\n')}>Possible coordination</small>}
+    </div>
+  );
+});
+function TraceEdge(props: EdgeProps) {
+  const d = props.data as any;
+  const [hover, setHover] = useState(false);
+  const { sourceX: sx, sourceY: sy, targetX: tx, targetY: ty } = props;
+  let [path, lx, ly] = getBezierPath(props);
+  if (props.sourcePosition === Position.Top) {
+    const top = Math.min(sy, ty) - Math.min(150, 48 + Math.abs(sx - tx) * 0.17);
+    path = `M ${sx} ${sy} C ${sx} ${top} ${tx} ${top} ${tx} ${ty}`;
+    lx = (sx + tx) / 2;
+    ly = (sy + ty) / 8 + top * 0.75;
+  }
+  // Place dense-route labels near their peer, on the original horizontal Bézier.
+  if (d.labelSide && props.sourcePosition === Position.Right && tx > sx) {
+    const t = d.labelSide === 'target' ? 0.79 : 0.21,
+      u = 1 - t;
+    const midX = (sx + tx) / 2;
+    lx = u ** 3 * sx + 3 * u * t * midX + t ** 3 * tx;
+    ly = u * u * (1 + 2 * t) * sy + t * t * (3 - 2 * t) * ty;
+  }
+  if (d.shelf) {
+    const { outbound, column, side } = d.shelf;
+    const hx = outbound ? sx : tx,
+      hy = outbound ? sy : ty;
+    const px = outbound ? tx : sx,
+      py = outbound ? ty : sy;
+    const lane = d.reverse ? py + 58 + column * 12 : py - 32 - column * 17;
+    const elbow = px - side * (d.reverse ? 68 : 30);
+    const bend = hx + side * (76 + column * 16);
+    // The return runs below the address and approaches its side, clear of the name.
+    const terminal = d.reverse
+      ? `C ${elbow + side * 32} ${lane} ${px - side * 34} ${py} ${px} ${py}`
+      : `Q ${px} ${lane} ${px} ${py}`;
+    const departure = d.reverse
+      ? `C ${px - side * 34} ${py} ${elbow + side * 32} ${lane} ${elbow} ${lane}`
+      : `Q ${px} ${lane} ${elbow} ${lane}`;
+    path = outbound
+      ? `M ${hx} ${hy} C ${bend} ${hy} ${bend} ${lane} ${hx + side * 153} ${lane} H ${elbow} ${terminal}`
+      : `M ${px} ${py} ${departure} H ${hx + side * 153} C ${bend} ${lane} ${bend} ${hy} ${hx} ${hy}`;
+    lx = px - side * (d.reverse ? 76 : 52);
+    ly = lane;
+  }
+  const below = d.shelf && d.reverse;
+  const progress = d.progress * d.progress * (3 - 2 * d.progress);
+  return (
+    <>
+      {(d.largest || d.chain) && (
+        <path
+          className={d.largest ? 'largest-origin' : 'largest-chain'}
+          d={path}
+          fill="none"
+          stroke="var(--largest-flow)"
+          strokeWidth={d.active ? 7 : d.largest ? 3.8 : 2.8}
+          strokeDasharray={!d.largest && d.chainUncertain ? '5 5' : undefined}
+          pointerEvents="none"
+        >
+          <title>{d.largest ? 'Largest transfer' : 'Estimated onward flow'}</title>
+        </path>
+      )}
+      <g
+        onContextMenu={d.openMenu}
+        onMouseEnter={() => setHover(true)}
+        onMouseLeave={() => setHover(false)}
+      >
+        <BaseEdge
+          {...props}
+          path={path}
+          interactionWidth={18}
+          style={{
+            stroke: d.active
+              ? 'var(--line-active)'
+              : d.largest || d.chain
+                ? 'transparent'
+                : 'var(--line)',
+            strokeWidth: d.active ? 2.6 : 1.6,
+            opacity: d.active ? 0.44 : d.future ? 0.36 : 0.76,
+            strokeDasharray: d.uncertain ? '4 5' : undefined,
+          }}
+        />
+      </g>
+      {d.active && progress > 0 && (
+        <path
+          className="route-reveal"
+          d={path}
+          pathLength={1}
+          fill="none"
+          stroke="var(--accent)"
+          strokeWidth="3.2"
+          strokeLinecap="round"
+          strokeDasharray={d.uncertain ? undefined : `${progress} 1`}
+          style={d.uncertain ? { strokeDasharray: '0.012 0.012', opacity: progress } : undefined}
+          pointerEvents="none"
+        />
+      )}
+      <EdgeLabelRenderer>
+        <button
+          className={`edge-label nodrag nopan ${d.labelSide ? 'lane-label' : ''} ${d.active ? 'active' : ''}`}
+          style={{
+            transform: `translate(-50%,${below ? '0' : '-100%'}) translate(${lx}px,${ly + (below ? 3 : -6)}px)`,
+          }}
+          title={
+            d.totalTitle ??
+            (d.event.asset.mint === 'SOL'
+              ? 'Native SOL'
+              : d.event.asset.symbol + ' · ' + d.event.asset.mint)
+          }
+          onContextMenu={d.openMenu}
+          onClick={() => d.inspect()}
+        >
+          {(d.active || d.largest) && d.event.kind === 'transfer' ? (
+            <>
+              <b>
+                {formatAmount(d.event.amount, d.event.asset.decimals, d.event.asset.decimals)}{' '}
+                {d.event.asset.symbol}
+              </b>
+              {d.services?.feePayer && <small>Network fee paid by {d.services.feePayer}</small>}
+              {!d.swapLeg && !!d.services?.programs.length && (
+                <small title={d.services.programs.join(', ')}>
+                  Tx program · {d.services.programs[0]}
+                  {d.services.programs.length > 1 ? ' +' + (d.services.programs.length - 1) : ''}
+                </small>
+              )}
+            </>
+          ) : d.active || d.count === 1 ? (
+            d.label
+          ) : (
+            d.totalLabel
+          )}
+          {d.swapLeg && (d.active || hover || d.count === 1 || d.largest) && (
+            <small className="swap-leg-label">
+              Swap {d.swapLeg.side} · {d.swapLeg.action.protocol}
+            </small>
+          )}
+          {(d.assetWarnings as AddressWarning[]).map((w) => (
+            <small key={w.source} className={'address-warning risk-' + w.status}>
+              Asset · {warningStatus[w.status]} · {w.publisher}
+            </small>
+          ))}
+        </button>
+      </EdgeLabelRenderer>
+    </>
+  );
+}
+const nodeTypes = { wallet: WalletNode };
+const edgeTypes = { trace: TraceEdge };
+export function allGraphEvents(s: Snapshot) {
+  return ordered(s.transactions)
+    .flatMap((t) => t.events)
+    .filter(
+      (e) =>
+        (s.view.showFees && e.kind === 'fee') ||
+        ['transfer', 'tip', 'mint', 'burn', 'wrap', 'unwrap'].includes(e.kind),
+    );
+}
+const replayEvents = new WeakMap<Snapshot, Event[]>();
+const fullResults = new WeakMap<Snapshot, ReturnType<typeof calculate>>();
+export function fullResult(s: Snapshot) {
+  const cached = fullResults.get(s);
+  if (cached) return cached;
+  const result = calculate(s);
+  fullResults.set(s, result);
+  return result;
+}
+export function walletTransfers(s: Snapshot) {
+  const address = s.view.walletAddress;
+  return ordered(s.transactions)
+    .filter((t) => !t.failed)
+    .flatMap((t) => t.events)
+    .filter(
+      (e) =>
+        e.kind === 'transfer' &&
+        [e.source, e.target, e.sourceOwner, e.targetOwner].includes(address!) &&
+        (e.sourceOwner ?? e.source) !== (e.targetOwner ?? e.target),
+    );
+}
+export function contextEvents(s: Snapshot) {
+  let walletContext: Set<string> | undefined;
+  if (s.view.walletAddress) {
+    const minimum = s.view.minimumUsd ?? 0;
+    const transfers = walletTransfers(s).filter((e) => {
+      if (!minimum) return true;
+      const value = usdValue(s, e);
+      return value === null ? s.view.showUnpriced : value >= minimum;
+    });
+    if (!s.rootEventId) return transfers;
+    walletContext = new Set(transfers.map((e) => e.id));
+  }
+  let events = allGraphEvents(s);
+  if (s.rootEventId && !s.view.showContext) {
+    const retained = new Set(s.view.contextEventIds);
+    const { allocations } = fullResult(s);
+    events = events.filter(
+      (e) =>
+        retained.has(e.id) ||
+        walletContext?.has(e.id) ||
+        e.id === s.rootEventId ||
+        (e.kind === 'fee' && s.view.showFees) ||
+        (e.kind !== 'tip' && BigInt(allocations[e.id]?.amount ?? '0') > 0n) ||
+        incidentAllocations(s, e)?.some((v) => BigInt(v.allocation!.amount) > 0n),
+    );
+  }
+  return events;
+}
+export function eventList(s: Snapshot) {
+  const cached = replayEvents.get(s);
+  if (cached) return cached;
+  const ids = new Set(s.view.focusEvents);
+  const filtered = ids.size
+    ? allGraphEvents(s).filter((e) => ids.has(e.id))
+    : screenEvents(contextEvents(s), s.view).visible;
+  const hidden = new Set(s.view.hiddenTransactions);
+  const events = hidden.size ? filtered.filter((e) => !hidden.has(e.signature)) : filtered;
+  replayEvents.set(s, events);
+  return events;
+}
+function largestTransfer(snapshot: Snapshot, transfers: Event[]) {
+  if (!transfers.length) return null;
+  const sameAsset = transfers.every((e) => e.asset.id === transfers[0].asset.id);
+  let root: Event | undefined;
+  let value = -Infinity,
+    unpriced = 0;
+  for (const e of transfers) {
+    const usd = usdValue(snapshot, e);
+    if (usd === null || !Number.isFinite(usd)) unpriced++;
+    if (
+      sameAsset
+        ? !root || BigInt(e.amount) > BigInt(root.amount)
+        : usd !== null && Number.isFinite(usd) && usd > value
+    ) {
+      root = e;
+      value = usd ?? -Infinity;
+    }
+  }
+  if (!root) return null;
+  const allocations = calculate({
+    ...snapshot,
+    rootEventId: root.id,
+    rootAmount: root.amount,
+  }).allocations;
+  return { root, allocations, value, sameAsset, unpriced };
+}
+function Canvas({
+  snapshot,
+  step,
+  progress,
+  onSelect,
+  onExpand,
+  onPosition,
+  onHideTransaction,
+  readonly,
+  follow,
+  onManual,
+}: {
+  snapshot: Snapshot;
+  step: number;
+  progress: number;
+  onSelect: (id: string) => void;
+  onExpand: (address: string) => void;
+  onHideTransaction?: (signature: string) => void;
+  onPosition: (id: string, x: number, y: number) => void;
+  readonly: boolean;
+  follow: boolean;
+  onManual: () => void;
+}) {
+  const events = eventList(snapshot),
+    active = events[Math.min(step, events.length - 1)];
+  const result = useMemo(() => calculate(snapshot, active?.id), [snapshot, active?.id]);
+  const before = useMemo(
+    () =>
+      step > 0
+        ? calculate(snapshot, events[step - 1]?.id)
+        : { allocations: {}, balances: [], warnings: [] },
+    [snapshot, events, step],
+  );
+  const rf = useReactFlow();
+  const [focus, setFocus] = useState<{
+    source: string;
+    target: string;
+    eventId: string;
+    index: number;
+  } | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; events: Event[] } | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = menuRef.current;
+    if (!menu || !el) return;
+    el.showPopover();
+    const bounds = el.getBoundingClientRect();
+    el.style.left = Math.max(4, Math.min(menu.x, innerWidth - bounds.width - 4)) + 'px';
+    el.style.top = Math.max(4, Math.min(menu.y, innerHeight - bounds.height - 4)) + 'px';
+    el.querySelector('button')?.focus({ preventScroll: true });
+    const dismiss = () => setMenu(null);
+    window.addEventListener('resize', dismiss);
+    return () => window.removeEventListener('resize', dismiss);
+  }, [menu]);
+  const originalView = useRef<Viewport | null>(null);
+  const restoreView = useRef(false);
+  const leaveFocus = () => {
+    restoreView.current = true;
+    setFocus(null);
+    onSelect('');
+  };
+  const initialized = useNodesInitialized();
+  const [drag, setDrag] = useState<Record<string, { x: number; y: number }>>({});
+  // Controlled nodes must retain measurements across animation frames.
+  const [measured, setMeasured] = useState<Record<string, { width: number; height: number }>>({});
+  const projection = useMemo(() => {
+    const map = new Map<string, any>(),
+      edges: Edge[] = [],
+      layout = new dagre.graphlib.Graph()
+        .setGraph({ rankdir: 'LR', ranksep: 86, nodesep: 35 })
+        .setDefaultEdgeLabel(() => ({}));
+    const owner = (e: Event, side: 'source' | 'target') =>
+      snapshot.view.groupOwners
+        ? ((side === 'source' ? e.sourceOwner : e.targetOwner) ?? e[side])
+        : e[side];
+    const collapsed = new Set<string>();
+    const eventById = new Map(events.map((e, i) => [e.id, { event: e, index: i }]));
+    const origin = snapshot.rootEventId ? eventById.get(snapshot.rootEventId)?.event : undefined;
+    const observed = swapAccounts(snapshot.transactions);
+    const addNode = (address: string, action?: Action) => {
+      if (map.has(address)) return;
+      const label = accountLabel(snapshot, address);
+      const evidence = observed.get(address)?.[0];
+      const role = label && labelRole(label);
+      const tone =
+        (role && entityTones[role]) ??
+        (action?.bridge ? 'bridge' : action?.swap || evidence ? 'dex' : label?.category);
+      map.set(address, {
+        id: address,
+        type: 'wallet',
+        position: { x: 0, y: 0 },
+        data: {
+          address,
+          label: action
+            ? action.protocol
+            : (label?.label ??
+              (evidence && evidence.role !== 'Swap counterparty' ? evidence.protocol : undefined) ??
+              (address === 'system:mint'
+                ? 'Token mint'
+                : address === 'system:burn'
+                  ? 'Token burn'
+                  : short(address))),
+          category: label?.category,
+          tone,
+          entityRole:
+            address === snapshot.view.walletAddress
+              ? 'Investigated wallet'
+              : action?.bridge
+                ? 'Solana → ' + bridgeDestination(action).name
+                : action?.swap
+                  ? 'Swap'
+                  : evidence
+                    ? (label || evidence.role === 'Swap counterparty'
+                        ? evidence.protocol + ' · '
+                        : '') +
+                      evidence.role +
+                      (!label && evidence.role !== 'Swap counterparty'
+                        ? ' · ' + short(address)
+                        : '')
+                    : role,
+          warnings: addressWarnings(address, snapshot.addressWarnings),
+          incident: incidentAddress(address),
+          action: !!action,
+          actionKind: action?.kind,
+          instruction: action?.bridge ? 'Destination receipt unverified' : action?.instruction,
+          group: snapshot.view.showGroups
+            ? snapshot.groups.find((g) => g.addresses.includes(address))
+            : undefined,
+          origin:
+            !!action?.eventIds.includes(snapshot.rootEventId ?? '') ||
+            origin?.target === address ||
+            origin?.targetOwner === address,
+          readonly,
+          expand: (address: string) => {
+            if (focus) leaveFocus();
+            onExpand(address);
+          },
+        },
+      });
+    };
+    const legs = new Map(snapshot.transactions.flatMap((tx) => [...swapLegs(tx)]));
+    const services = new Map(
+      snapshot.transactions.map((tx) => [tx.signature, transactionServices(snapshot, tx)]),
+    );
+    const addEdge = (e: Event, source: string, target: string, label?: string) => {
+      if (
+        source === target ||
+        (!snapshot.view.focusEvents?.length &&
+          (snapshot.view.hidden.includes(source) || snapshot.view.hidden.includes(target)))
+      )
+        return;
+      addNode(source);
+      addNode(target);
+      const idx = eventById.get(e.id)!.index;
+      edges.push({
+        id: e.id + ':' + target,
+        type: 'trace',
+        source,
+        target,
+        markerEnd: {
+          type: MarkerType.ArrowClosed,
+          width: 14,
+          height: 14,
+          color: 'var(--muted)',
+        },
+        data: {
+          event: e,
+          services: services.get(e.signature),
+          swapLeg: legs.get(e.id),
+          assetWarnings: addressWarnings(e.asset.mint, snapshot.addressWarnings),
+          label:
+            label ??
+            `${formatAmount(e.amount, e.asset.decimals, e.asset.decimals)} ${e.asset.symbol}`,
+          index: idx,
+        },
+      });
+    };
+    if (snapshot.view.collapseSwaps)
+      for (const a of snapshot.transactions.flatMap((t) => t.actions).filter((a) => a.swap)) {
+        const swap = a.swap!;
+        addNode(a.id, a);
+        for (const id of a.eventIds) collapsed.add(id);
+        for (const id of swap.input) {
+          const e = eventById.get(id)?.event;
+          if (e) addEdge(e, owner(e, 'source'), a.id);
+        }
+        for (const id of swap.output) {
+          const e = eventById.get(id)?.event;
+          if (e) addEdge(e, a.id, owner(e, 'target'));
+        }
+      }
+    const visibleTransactions = new Set(events.map((e) => e.signature));
+    const isolatedBridges = new Set<string>();
+    for (const a of snapshot.transactions
+      .filter((t) => !t.failed)
+      .flatMap((t) => t.actions)
+      .filter((a) => a.bridge)) {
+      const legs = events.filter(
+        (e) => e.actionId === a.id && ['transfer', 'burn'].includes(e.kind),
+      );
+      if (!legs.length) {
+        if (
+          !(snapshot.view.walletAddress && !snapshot.rootEventId) &&
+          visibleTransactions.has(a.signature) &&
+          !snapshot.view.hidden.includes(a.id) &&
+          !snapshot.view.asset &&
+          Number(snapshot.view.dust) === 0
+        ) {
+          addNode(a.id, a);
+          isolatedBridges.add(a.id);
+        }
+        continue;
+      }
+      addNode(a.id, a);
+      for (const e of legs) {
+        collapsed.add(e.id);
+        addEdge(e, owner(e, 'source'), a.id);
+      }
+    }
+    for (const e of events)
+      if (!collapsed.has(e.id)) addEdge(e, owner(e, 'source'), owner(e, 'target'));
+    const routes = new Map<string, Edge[]>();
+    for (const edge of edges) {
+      const key = edge.source + '>' + edge.target;
+      const group = routes.get(key);
+      if (group) group.push(edge);
+      else routes.set(key, [edge]);
+    }
+    if (focus) {
+      for (const [key, group] of routes) {
+        const { source, target } = group[0];
+        const selected = source === focus.source && target === focus.target;
+        const continuation =
+          source === focus.target && group.some((e) => Number(e.data?.index) >= focus.index);
+        if (!selected && !continuation) routes.delete(key);
+        else if (!selected)
+          routes.set(
+            key,
+            group.filter((e) => Number(e.data?.index) >= focus.index),
+          );
+      }
+      isolatedBridges.clear();
+    }
+    const hub = snapshot.view.walletAddress;
+    const used = new Set([...routes.values()].flatMap(([e]) => [e.source, e.target]));
+    for (const id of map.keys()) if (!used.has(id) && !isolatedBridges.has(id)) map.delete(id);
+    const outgoing = new Map<string, string[]>(),
+      incoming = new Map<string, string[]>();
+    for (const [edge] of routes.values()) {
+      const targets = outgoing.get(edge.source) ?? [],
+        sources = incoming.get(edge.target) ?? [];
+      targets.push(edge.target);
+      sources.push(edge.source);
+      outgoing.set(edge.source, targets);
+      incoming.set(edge.target, sources);
+    }
+    const dense = [...outgoing.values(), ...incoming.values()].some((group) => group.length >= 5);
+    if (dense) layout.setGraph({ rankdir: 'LR', ranksep: 290, nodesep: 35 });
+    // A dense one-hop wallet fits in chronological rows on the same canvas.
+    // Keep the existing directed layout for multihop paths and sparse wallets.
+    const timeRows = Boolean(
+      !focus &&
+      hub &&
+      !snapshot.rootEventId &&
+      !snapshot.view.focusEvents?.length &&
+      map.size > 9 &&
+      [...routes.values()].every(([e]) => e.source === hub || e.target === hub),
+    );
+    if (timeRows && hub) {
+      // Keep first-time senders upstream and first-time recipients downstream.
+      // A later transfer back to the same peer uses the return arc on that node.
+      const placed = new Set<string>();
+      const sides: [string[], string[]] = [[], []];
+      for (const edge of edges) {
+        const inbound = edge.target === hub;
+        const peer = inbound ? edge.source : edge.target;
+        if (placed.has(peer)) continue;
+        placed.add(peer);
+        sides[inbound ? 0 : 1].push(peer);
+      }
+      map.get(hub).position = snapshot.view.positions[hub] ?? { x: 0, y: 0 };
+      sides.forEach((peers, side) => {
+        const columns = Math.min(3, Math.ceil(peers.length / 5));
+        const rows = Math.ceil(peers.length / columns);
+        peers.forEach((id, index) => {
+          const column = index % columns,
+            row = Math.floor(index / columns);
+          map.get(id).data.shelf = { column, side: side === 0 ? -1 : 1 };
+          map.get(id).position = snapshot.view.positions[id] ?? {
+            x: (side === 0 ? -1 : 1) * (245 + column * 176),
+            y: (row - (rows - 1) / 2) * 244,
+          };
+        });
+      });
+    } else {
+      for (const id of map.keys()) layout.setNode(id, { width: 156, height: 112 });
+      for (const [e] of routes.values()) {
+        if (focus && e.source === focus.target && e.target === focus.source) continue;
+        layout.setEdge(e.source, e.target);
+      }
+      dagre.layout(layout);
+      for (const [id, n] of map) {
+        const p = layout.node(id);
+        n.position = (!focus && snapshot.view.positions[id]) || { x: p.x - 78, y: p.y - 56 };
+      }
+    }
+    return { nodes: [...map.values()] as Node[], edges, routes, outgoing, incoming, timeRows };
+  }, [
+    focus,
+    snapshot.transactions,
+    snapshot.labels,
+    snapshot.addressWarnings,
+    snapshot.groups,
+    snapshot.rootEventId,
+    snapshot.view,
+    events,
+    readonly,
+    onExpand,
+    onSelect,
+  ]);
+  const largest = useMemo(() => {
+    const visible = new Set(projection.edges.map((edge) => (edge.data!.event as Event).id));
+    return largestTransfer(
+      snapshot,
+      events.filter((e) => e.kind === 'transfer' && visible.has(e.id) && BigInt(e.amount) > 0n),
+    );
+  }, [snapshot, events, projection.edges]);
+  const nodes = useMemo(() => {
+    const owners = new Map(
+      snapshot.transactions.flatMap((t) =>
+        t.balances.filter((b) => b.owner).map((b) => [b.account, b.owner!] as const),
+      ),
+    );
+    const grouped = new Map<string, typeof result.balances>();
+    for (const b of result.balances) {
+      const id = snapshot.view.groupOwners ? (owners.get(b.account) ?? b.account) : b.account;
+      grouped.set(id, [...(grouped.get(id) ?? []), b]);
+    }
+    const previous = new Map<string, typeof result.balances>();
+    for (const b of before.balances) {
+      const id = snapshot.view.groupOwners ? (owners.get(b.account) ?? b.account) : b.account;
+      previous.set(id, [...(previous.get(id) ?? []), b]);
+    }
+    return projection.nodes.map((n) => {
+      const balances = grouped.get(n.id) ?? [],
+        prior = previous.get(n.id) ?? [],
+        primary =
+          balances.find((b) => BigInt(b.tracked) > 0n) ?? prior.find((b) => BigInt(b.tracked) > 0n),
+        end = primary
+          ? balances
+              .filter((b) => b.asset.id === primary.asset.id)
+              .reduce((sum, b) => sum + BigInt(b.tracked), 0n)
+          : 0n,
+        start = primary
+          ? prior
+              .filter((b) => b.asset.id === primary.asset.id)
+              .reduce((sum, b) => sum + BigInt(b.tracked), 0n)
+          : 0n,
+        total = start + ((end - start) * BigInt(Math.round(progress * 1000))) / 1000n;
+      const activeSource =
+          active &&
+          (snapshot.view.groupOwners ? (active.sourceOwner ?? active.source) : active.source),
+        activeTarget =
+          active &&
+          (snapshot.view.groupOwners ? (active.targetOwner ?? active.target) : active.target);
+      return {
+        ...n,
+        measured: measured[n.id],
+        position: drag[n.id] ?? n.position,
+        data: {
+          ...n.data,
+          amount: primary ? formatAmount(total.toString(), primary.asset.decimals, 4) : undefined,
+          symbol: primary?.asset.symbol,
+          uncertain: balances.some((b) => b.uncertain),
+          active: focus
+            ? [focus.source, focus.target].includes(n.id)
+            : active &&
+              (activeSource === n.id || activeTarget === n.id || active.actionId === n.id),
+        },
+      };
+    });
+  }, [
+    projection.nodes,
+    focus,
+    result,
+    before,
+    progress,
+    active,
+    snapshot.transactions,
+    snapshot.view.groupOwners,
+    drag,
+    measured,
+  ]);
+  const layoutPositions = useMemo(
+    () => new Map(projection.nodes.map((n) => [n.id, n.position])),
+    [projection.nodes],
+  );
+  const shelves = useMemo(
+    () =>
+      new Map(
+        projection.nodes.map((n) => [
+          n.id,
+          n.data.shelf as { column: number; side: number } | undefined,
+        ]),
+      ),
+    [projection.nodes],
+  );
+  const routeTotals = useMemo(() => {
+    const labels = new Map<string, { totalLabel: string; totalTitle: string }>();
+    for (const [key, group] of projection.routes) {
+      if (group.length < 2) continue;
+      const amounts = assetTotals(group.map((e) => e.data!.event as Event)).map(
+        ({ asset, amount }) =>
+          formatAmount(amount.toString(), asset.decimals, asset.decimals) + ' ' + asset.symbol,
+      );
+      labels.set(key, {
+        totalLabel: 'Σ ' + amounts[0] + (amounts.length > 1 ? ' +' + (amounts.length - 1) : ''),
+        totalTitle: group.length + ' transfers · ' + amounts.join(' · '),
+      });
+    }
+    return labels;
+  }, [projection.routes]);
+  const edges = useMemo(
+    () =>
+      [...projection.routes.values()].map((group) => {
+        const rootEdge = group.find((edge) => (edge.data!.event as Event).id === largest?.root.id);
+        const attributedEdge =
+          largest &&
+          group.find(
+            (edge) => BigInt(largest.allocations[(edge.data!.event as Event).id]?.amount ?? 0) > 0n,
+          );
+        const e =
+          group.find((edge) => focus && (edge.data?.event as Event).id === focus.eventId) ??
+          group.find((edge) => edge.data?.index === step) ??
+          rootEdge ??
+          attributedEdge ??
+          group.reduce<Edge | undefined>(
+            (last, edge) =>
+              Number(edge.data?.index) <= step &&
+              (!last || Number(edge.data?.index) > Number(last.data?.index))
+                ? edge
+                : last,
+            undefined,
+          ) ??
+          group[0];
+        const position = (id: string) => drag[id] ?? layoutPositions.get(id)!;
+        const d = e.data as any,
+          a = result.allocations[d.event.id];
+        const reverse = position(e.source).x >= position(e.target).x;
+        const outbound = e.source === snapshot.view.walletAddress;
+        const peer = outbound ? e.target : e.source;
+        const shelf =
+          projection.timeRows && !drag[peer] && !snapshot.view.positions[peer]
+            ? shelves.get(peer)
+            : undefined;
+        const inspect = () => {
+          if (!readonly) {
+            if (!focus) originalView.current = rf.getViewport();
+            restoreView.current = false;
+            onManual();
+            setFocus({ source: e.source, target: e.target, eventId: d.event.id, index: d.index });
+          }
+          onSelect(d.event.id);
+        };
+        return {
+          ...e,
+          markerEnd:
+            rootEdge || attributedEdge
+              ? {
+                  type: MarkerType.ArrowClosed,
+                  width: 14,
+                  height: 14,
+                  color: 'var(--largest-flow)',
+                }
+              : e.markerEnd,
+          id: 'route:' + e.source + '>' + e.target,
+          sourceHandle:
+            shelf && !outbound && reverse
+              ? 'back-out'
+              : (shelf && !outbound) || reverse
+                ? 'return-out'
+                : 'out',
+          targetHandle:
+            shelf && outbound && reverse
+              ? 'back-in'
+              : (shelf && outbound) || reverse
+                ? 'return-in'
+                : 'in',
+          data: {
+            ...d,
+            inspect,
+            openMenu:
+              !readonly && onHideTransaction
+                ? (ev: ReactMouseEvent) => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    const amounts = group.map((edge) => edge.data!.event as Event);
+                    setMenu({ x: ev.clientX, y: ev.clientY, events: amounts });
+                  }
+                : undefined,
+            largest: !!rootEdge,
+            chain: !!attributedEdge,
+            chainUncertain:
+              attributedEdge &&
+              largest?.allocations[(attributedEdge.data!.event as Event).id]?.status ===
+                'uncertain',
+            ...routeTotals.get(e.source + '>' + e.target),
+            shelf: shelf && { ...shelf, outbound },
+            reverse,
+            labelSide:
+              (projection.outgoing.get(e.source)?.length ?? 0) >= 5
+                ? 'target'
+                : (projection.incoming.get(e.target)?.length ?? 0) >= 5
+                  ? 'source'
+                  : undefined,
+            count: group.length,
+            active: focus ? focus.eventId === d.event.id : d.index === step,
+            progress: focus ? 1 : progress,
+            future: d.index > step,
+            tracked: a && BigInt(a.amount) > 0n,
+            uncertain: a?.status === 'uncertain',
+          },
+        };
+      }),
+    [
+      projection.timeRows,
+      projection.routes,
+      routeTotals,
+      onHideTransaction,
+      largest,
+      focus,
+      shelves,
+      onSelect,
+      onManual,
+      readonly,
+      rf,
+      projection.outgoing,
+      projection.incoming,
+      layoutPositions,
+      drag,
+      snapshot.view.positions,
+      snapshot.model,
+      result,
+      step,
+      progress,
+    ],
+  );
+  useEffect(() => {
+    if (!initialized || (follow && !focus)) return;
+    if (!focus && restoreView.current && originalView.current) {
+      void rf.setViewport(originalView.current);
+      return;
+    }
+    const current = projection.timeRows
+      ? projection.edges.find((e) => e.data?.index === step)
+      : undefined;
+    void rf.fitView({
+      nodes: current ? [{ id: current.source }, { id: current.target }] : undefined,
+      padding: 0.08,
+      maxZoom: 1,
+      minZoom: projection.timeRows ? 0.95 : 0.15,
+      duration: 0,
+    });
+  }, [
+    focus,
+    initialized,
+    nodes.length,
+    snapshot.view.collapseSwaps,
+    snapshot.view.groupOwners,
+    projection.timeRows,
+  ]);
+  useEffect(() => {
+    if (initialized && follow && active) {
+      const edge = projection.edges.find((e) => e.data?.index === step);
+      const source = nodes.find((n) => (edge ? n.id === edge.source : n.data.active));
+      const target = edge ? nodes.find((n) => n.id === edge.target) : undefined;
+      if (source)
+        rf.setCenter(
+          (source.position.x + (target?.position.x ?? source.position.x)) / 2 + 78,
+          (source.position.y + (target?.position.y ?? source.position.y)) / 2 + 24,
+          {
+            zoom: 0.9,
+            duration: readonly || matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 250,
+          },
+        );
+    }
+  }, [active?.id, follow, initialized]);
+  useEffect(() => {
+    if (focus) setFocus(null);
+  }, [step]);
+  return (
+    <ReactFlow
+      nodes={nodes}
+      edges={edges}
+      nodeTypes={nodeTypes}
+      edgeTypes={edgeTypes}
+      fitView
+      fitViewOptions={{ padding: '18%', maxZoom: 1 }}
+      minZoom={0.15}
+      maxZoom={1.8}
+      onEdgeClick={(_, edge) => (edge.data?.inspect as (() => void) | undefined)?.()}
+      onNodeClick={(_, n) => onSelect(n.id)}
+      onNodesChange={(changes) => {
+        const dimensions = changes.getByType('dimensions').filter((c) => c.dimensions);
+        if (dimensions.length)
+          setMeasured((old) => {
+            const next = { ...old };
+            let changed = false;
+            for (const c of dimensions) {
+              if (
+                old[c.id]?.width !== c.dimensions!.width ||
+                old[c.id]?.height !== c.dimensions!.height
+              ) {
+                next[c.id] = c.dimensions!;
+                changed = true;
+              }
+            }
+            return changed ? next : old;
+          });
+        const updates = changes.getByType('position').filter((c) => c.position);
+        if (updates.length)
+          setDrag((old) => ({
+            ...old,
+            ...Object.fromEntries(updates.map((c) => [c.id, (c as any).position])),
+          }));
+      }}
+      onNodeDragStop={(_, n) => {
+        onPosition(n.id, n.position.x, n.position.y);
+        setDrag({});
+      }}
+      onMoveStart={(e) => {
+        if (e) {
+          restoreView.current = false;
+          onManual();
+        }
+      }}
+      nodesDraggable={!readonly && !focus}
+      nodesConnectable={false}
+      onPaneClick={() => onSelect('')}
+      proOptions={{ hideAttribution: true }}
+      onlyRenderVisibleElements={!readonly}
+    >
+      {menu && onHideTransaction && (
+        <div
+          ref={menuRef}
+          popover="auto"
+          className="edge-menu nodrag nopan nowheel"
+          aria-label="Transaction actions"
+          onToggle={(e) => {
+            if (e.newState === 'closed') setMenu(null);
+          }}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          {(() => {
+            const groups = new Map<string, Event[]>();
+            for (const e of menu.events) {
+              const members = groups.get(e.signature);
+              if (members) members.push(e);
+              else groups.set(e.signature, [e]);
+            }
+            return (
+              <>
+                {groups.size > 1 && <strong>Hide a transaction</strong>}
+                {[...groups].map(([sig, members]) => (
+                  <button
+                    key={sig}
+                    title={sig}
+                    onClick={() => {
+                      setMenu(null);
+                      if (focus) leaveFocus();
+                      onHideTransaction(sig);
+                    }}
+                  >
+                    {groups.size === 1 ? (
+                      'Hide transaction'
+                    ) : (
+                      <>
+                        {assetTotals(members)
+                          .map(
+                            ({ asset, amount }) =>
+                              formatAmount(amount.toString(), asset.decimals, asset.decimals) +
+                              ' ' +
+                              asset.symbol,
+                          )
+                          .join(' + ')}
+                        <small>{short(sig, 8)}</small>
+                      </>
+                    )}
+                  </button>
+                ))}
+              </>
+            );
+          })()}
+        </div>
+      )}
+      {!focus && largest && !readonly && (
+        <button
+          className="largest-key secondary nodrag nopan"
+          title={`Largest visible transfer${largest.sameAsset ? ' in this asset' : ' by historical USD value'}. ${largest.sameAsset ? '' : largest.unpriced + ' unpriced transfers excluded. '}${snapshot.model} estimates onward flow in loaded history; dashed lines indicate uncertainty. Open transfer.`}
+          onClick={() => {
+            const chainNodes = new Set(
+              edges
+                .filter((e) => e.data.chain || e.data.largest)
+                .flatMap((e) => [e.source, e.target]),
+            );
+            onManual();
+            onSelect(largest.root.id);
+            void rf.fitView({
+              nodes: [...chainNodes].map((id) => ({ id })),
+              padding: 0.16,
+              maxZoom: 1,
+            });
+          }}
+        >
+          <span aria-hidden="true">━</span> {largest.sameAsset ? 'Largest' : 'Largest priced'} ·{' '}
+          {Number.isFinite(largest.value) && !largest.sameAsset
+            ? new Intl.NumberFormat('en-US', {
+                style: 'currency',
+                currency: 'USD',
+                maximumFractionDigits: 2,
+              }).format(largest.value)
+            : formatAmount(largest.root.amount, largest.root.asset.decimals, 4) +
+              ' ' +
+              largest.root.asset.symbol}
+          {' · '}
+          {edges.some((e) => e.data.chain && !e.data.largest)
+            ? snapshot.model + ' chain'
+            : 'No onward link shown'}
+        </button>
+      )}
+      {focus && (
+        <button className="branch-back secondary nodrag nopan" onClick={leaveFocus}>
+          ← Back to map
+        </button>
+      )}
+      {!readonly && (
+        <Controls
+          showInteractive={false}
+          orientation="horizontal"
+          fitViewOptions={{ padding: '18%', maxZoom: 1, minZoom: 0.15 }}
+        />
+      )}
+      {!nodes.length && (
+        <div className="graph-empty">
+          <Route size={28} />
+          <p>No visible transfers</p>
+          <span>
+            {snapshot.view.walletAddress && !snapshot.rootEventId
+              ? 'Lower the USD minimum to see smaller transfers. Set it to 0 to include unpriced assets.'
+              : 'Adjust the asset or amount filter.'}
+          </span>
+        </div>
+      )}
+    </ReactFlow>
+  );
+}
+export function Graph(props: Parameters<typeof Canvas>[0]) {
+  return (
+    <ReactFlowProvider>
+      <Canvas {...props} />
+    </ReactFlowProvider>
+  );
+}

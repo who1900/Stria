@@ -1,0 +1,1233 @@
+import { resolveTokenSymbols } from './token-metadata.js';
+import { decodedSales, upstreamTransfers } from '../../packages/core/sale-alerts.js';
+import { poolMovements, withdrawalWindow } from '../../packages/core/liquidity.js';
+import { matchedWarnings, reputationInfo, scheduleReputationRefresh } from './reputation.js';
+import { transactionAddresses } from './address-catalog.js';
+import { catalogLabels, catalogSize, transactionLabels } from './address-catalog.js';
+import { receipt } from './bridge-receipt.js';
+import { knownAccounts } from '../../packages/core/entities.js';
+import { replayEvidence } from '../../packages/core/evidence-steps.js';
+import Fastify, { type FastifyRequest } from 'fastify';
+import cookie from '@fastify/cookie';
+import rateLimit from '@fastify/rate-limit';
+import staticFiles from '@fastify/static';
+import { randomBytes, timingSafeEqual, createHash } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { z } from 'zod';
+import bs58 from 'bs58';
+import { config } from './config.js';
+import { db, migrate, getTrace, saveTrace, uid } from './store.js';
+import { Provider, registry } from './provider.js';
+import { boss, startQueue } from './queue.js';
+import { calculate, coordination } from '../../packages/core/trace.js';
+import { normalize } from '../../packages/core/normalize.js';
+import { evidenceHash } from '../../packages/core/evidence.js';
+import { parseSearch } from '../../packages/core/search.js';
+import { modelAllocations } from '../../packages/core/incidents.js';
+import { defaults, type Model, type Snapshot } from '../../packages/core/types.js';
+const app = Fastify({
+  trustProxy: process.env.STRIA_TRUSTED_PROXY || false,
+  logger: {
+    level: 'warn',
+    redact: ['req.headers.cookie', 'req.headers.authorization', 'body.password'],
+  },
+  bodyLimit: 64 * 1024 * 1024,
+});
+const workspaces = new WeakMap<FastifyRequest, string | null>();
+const workspace = (req: FastifyRequest) => {
+  if (!workspaces.has(req)) throw fail('Workspace session required', 401);
+  return workspaces.get(req) ?? null;
+};
+const startedAt = new Date().toISOString();
+await app.register(cookie);
+await app.register(rateLimit, { max: 120, timeWindow: '1 minute' });
+await migrate();
+await startQueue();
+if (
+  (!['127.0.0.1', 'localhost', '::1'].includes(config.host) ||
+    !['127.0.0.1', 'localhost', '[::1]'].includes(new URL(config.publicUrl).hostname)) &&
+  !config.guestAccess &&
+  config.password.length < 16
+)
+  throw new Error('Set STRIA_PASSWORD (at least 16 characters) before non-loopback binding');
+const token = () => randomBytes(32).toString('hex');
+const fail = (message: string, statusCode = 400) =>
+  Object.assign(new Error(message), { statusCode });
+const pubkey = z.string().refine((v) => {
+  try {
+    return bs58.decode(v).length === 32;
+  } catch {
+    return false;
+  }
+}, 'Invalid Solana address');
+const signature = z.string().refine((v) => {
+  try {
+    return bs58.decode(v).length === 64;
+  } catch {
+    return false;
+  }
+}, 'Invalid transaction signature');
+const viewSchema = z.object({
+  walletAddress: pubkey.optional(),
+  minimumUsd: z.number().finite().nonnegative().optional(),
+  showUnpriced: z.boolean().optional(),
+  aggregateHours: z.number().int().min(0).max(8760).optional(),
+  showFees: z.boolean().optional(),
+  hideTips: z.boolean().optional(),
+  hiddenTransactions: z.array(signature).max(20000).optional(),
+  contextEventIds: z.array(z.string().max(256)).max(100000).optional(),
+  focusEvents: z.array(z.string().max(256)).max(20000).optional(),
+  comparisonInputs: z.array(z.string().max(256)).max(12).optional(),
+  showContext: z.boolean().optional(),
+  groupOwners: z.boolean(),
+  collapseSwaps: z.boolean(),
+  showGroups: z.boolean(),
+  dust: z.string().regex(/^\d+(\.\d+)?$/),
+  asset: z.string(),
+  hidden: z.array(z.string()).max(2000),
+  positions: z.record(z.string(), z.object({ x: z.number().finite(), y: z.number().finite() })),
+  theme: z.enum(['light', 'dark']),
+});
+const httpUrl = z
+  .string()
+  .max(500)
+  .url()
+  .refine((v) => ['http:', 'https:'].includes(new URL(v).protocol), 'Use an HTTP(S) source URL');
+app.setErrorHandler((error: any, _req, reply) => {
+  reply.code(error.statusCode ?? (error instanceof z.ZodError ? 400 : 500)).send({
+    error:
+      error instanceof z.ZodError
+        ? error.issues.map((i: any) => i.message).join('; ')
+        : String(error.message).replaceAll(config.helius || '\0', '[redacted]'),
+  });
+});
+app.addHook('onRequest', async (req, reply) => {
+  const allowedHosts = new Set([
+    'localhost',
+    '127.0.0.1',
+    '[::1]',
+    new URL(config.publicUrl).hostname,
+    ...(process.env.RENDER_URL ? [new URL(process.env.RENDER_URL).hostname] : []),
+  ]);
+  if (!allowedHosts.has(req.hostname)) throw fail('Host not allowed', 403);
+  reply.header(
+    'Content-Security-Policy',
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+  );
+  reply
+    .header('Referrer-Policy', 'no-referrer')
+    .header('X-Content-Type-Options', 'nosniff')
+    .header('Cache-Control', 'no-store');
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    const origin = req.headers.origin;
+    if (origin) {
+      const allowed = [
+        config.publicUrl,
+        'http://localhost:4311',
+        'http://127.0.0.1:4311',
+        `http://127.0.0.1:${config.port}`,
+      ];
+      if (!allowed.includes(origin)) throw fail('Cross-origin write rejected', 403);
+    }
+  }
+  const path = req.routeOptions.url ?? req.url.split('?')[0];
+  if (
+    !path.startsWith('/api/') ||
+    path === '/api/session' ||
+    path === '/api/health' ||
+    path.startsWith('/api/public/') ||
+    path.startsWith('/api/render/')
+  )
+    return;
+  const session = req.cookies.stria_session;
+  const row =
+    session &&
+    (
+      await db.query('SELECT workspace FROM sessions WHERE token=$1 AND expires_at>now()', [
+        session,
+      ])
+    ).rows[0];
+  if (!row) throw fail('Workspace session required', 401);
+  workspaces.set(req, row.workspace);
+  const resource = path.split('/')[2];
+  const params = req.params as { id?: string; token?: string };
+  const lookup: Record<string, string> = {
+    traces: 'SELECT 1 FROM traces WHERE id=$1 AND workspace IS NOT DISTINCT FROM $2',
+    jobs: 'SELECT 1 FROM jobs r JOIN traces t ON t.id=r.trace_id WHERE r.id=$1 AND t.workspace IS NOT DISTINCT FROM $2',
+    artifacts:
+      'SELECT 1 FROM artifacts r JOIN traces t ON t.id=r.trace_id WHERE r.id=$1 AND t.workspace IS NOT DISTINCT FROM $2',
+    shares:
+      'SELECT 1 FROM shares r JOIN traces t ON t.id=r.trace_id WHERE r.token=$1 AND t.workspace IS NOT DISTINCT FROM $2',
+  };
+  if (
+    lookup[resource] &&
+    (params.id || params.token) &&
+    !(await db.query(lookup[resource], [params.id ?? params.token, row.workspace])).rowCount
+  )
+    throw fail('Investigation not found', 404);
+});
+app.get('/api/address-catalog/:address', async (req) => {
+  const { address } = z.object({ address: pubkey }).parse(req.params);
+  return {
+    address,
+    labels: catalogLabels(address),
+    warnings: matchedWarnings([address])[address] ?? [],
+  };
+});
+app.get('/api/health', async () => ({
+  startedAt,
+  catalogAddresses: catalogSize,
+  reputation: reputationInfo(),
+  ok: !!(await db.query('SELECT 1')).rowCount,
+  network: 'mainnet-beta',
+  provider: config.helius ? 'Helius' : 'Public RPC',
+  programs: registry.programs.map((p) => ({
+    name: p.name,
+    address: p.address,
+    category: p.category,
+    source: p.source,
+  })),
+  passwordRequired: !!config.password && !config.guestAccess,
+}));
+app.post(
+  '/api/session',
+  { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } },
+  async (req, reply) => {
+    const { password } = z.object({ password: z.string().optional() }).parse(req.body ?? {});
+    const guest = config.guestAccess && password === undefined;
+    if (
+      guest &&
+      req.cookies.stria_session &&
+      (
+        await db.query('SELECT 1 FROM sessions WHERE token=$1 AND expires_at>now()', [
+          req.cookies.stria_session,
+        ])
+      ).rowCount
+    )
+      return { ok: true };
+    if (!guest && config.password) {
+      const a = createHash('sha256')
+          .update(password ?? '')
+          .digest(),
+        b = createHash('sha256').update(config.password).digest();
+      if (!timingSafeEqual(a, b)) throw fail('Incorrect password', 401);
+    } else if (!guest && !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.ip))
+      throw fail('Local access only', 403);
+    const value = token();
+    await db.query(
+      'INSERT INTO sessions(token,expires_at,workspace) VALUES($1,now()+make_interval(days => $2),$3)',
+      [value, guest ? 365 : 7, guest ? uid() : null],
+    );
+    reply.setCookie('stria_session', value, {
+      httpOnly: true,
+      sameSite: 'strict',
+      secure: config.publicUrl.startsWith('https:'),
+      path: '/',
+      maxAge: guest ? 31536000 : 604800,
+    });
+    return { ok: true };
+  },
+);
+app.get(
+  '/api/traces',
+  async (req) =>
+    (
+      await db.query(
+        'SELECT id,title,latest,created_at FROM traces WHERE workspace IS NOT DISTINCT FROM $1 ORDER BY created_at DESC LIMIT 100',
+        [workspace(req)],
+      )
+    ).rows,
+);
+app.get('/api/traces/:id', async (req) => {
+  const { id } = req.params as any;
+  const rev = (req.query as any).revision;
+  const s = await getTrace(id, rev ? Number(rev) : undefined);
+  return { snapshot: s, result: calculate(s) };
+});
+app.get(
+  '/api/traces/:id/revisions',
+  async (req) =>
+    (
+      await db.query(
+        'SELECT revision,created_at FROM revisions WHERE trace_id=$1 ORDER BY revision DESC LIMIT 100',
+        [(req.params as any).id],
+      )
+    ).rows,
+);
+app.get(
+  '/api/traces/:id/bridge-receipt',
+  { config: { rateLimit: { max: 12, timeWindow: '1 minute' } } },
+  async (req) => {
+    const s = await getTrace((req.params as { id: string }).id);
+    const q = z.object({ action: z.string().max(200) }).parse(req.query);
+    const action = s.transactions
+      .filter((t) => !t.failed)
+      .flatMap((t) => t.actions)
+      .find((a) => a.id === q.action && a.bridge && a.protocol === 'deBridge DLN');
+    if (!action) throw fail('Bridge instruction not found', 404);
+    try {
+      return await receipt(action);
+    } catch (err) {
+      throw fail((err as Error).message, 502);
+    }
+  },
+);
+app.get('/api/traces/:id/bundle', async (req) => {
+  const { revision } = z
+    .object({ revision: z.coerce.number().int().positive().optional() })
+    .parse(req.query);
+  const s = await getTrace((req.params as any).id, revision),
+    signatures = s.transactions.map((t) => t.signature),
+    raw = (
+      await db.query('SELECT payload FROM raw_transactions WHERE signature=ANY($1)', [signatures])
+    ).rows.map((r) => r.payload),
+    parsed = (
+      await db.query('SELECT payload FROM parsed_evidence WHERE signature=ANY($1)', [signatures])
+    ).rows.map((r) => r.payload);
+  for (const tx of s.transactions)
+    if (tx.source.startsWith('User-imported')) {
+      const row = (
+        await db.query('SELECT payload,parsed FROM imported_evidence WHERE hash=$1', [
+          tx.evidenceId ?? tx.hash,
+        ])
+      ).rows[0];
+      if (row) {
+        const i = raw.findIndex((r) => r.transaction?.signatures?.[0] === tx.signature);
+        if (i >= 0) raw.splice(i, 1);
+        raw.push(row.payload);
+        const pi = parsed.findIndex((r) => r.signature === tx.signature);
+        if (pi >= 0) parsed.splice(pi, 1);
+        if (row.parsed) parsed.push(row.parsed);
+      }
+    }
+  if (raw.length !== s.transactions.length)
+    throw fail(
+      'Some original responses are missing; cannot export a complete evidence bundle',
+      409,
+    );
+  return { format: 'stria-evidence', version: 1, snapshot: s, transactions: raw, parsed };
+});
+async function newTrace(
+  req: FastifyRequest,
+  transactions: Snapshot['transactions'],
+  title: string,
+  coverage: Snapshot['coverage'] = [],
+  walletAddress?: string,
+) {
+  const provider = new Provider(walletAddress ? 25 : 10);
+  const cutoffSlot = transactions.reduce((n, t) => Math.max(n, t.slot), 0);
+  const s: Snapshot = {
+    schemaVersion: 1,
+    id: uid(),
+    revision: 0,
+    title,
+    createdAt: new Date().toISOString(),
+    network: 'mainnet-beta',
+    rootEventId: null,
+    rootAmount: '0',
+    model: 'LIFO',
+    transactions,
+    coverage,
+    labels: registry.programs.map((p) => ({
+      address: p.address,
+      label: p.name,
+      category: p.category === 'bridge' ? 'bridge' : 'program',
+      source: p.source,
+      updatedAt: new Date().toISOString(),
+    })),
+    prices: [],
+    groups: [],
+    comments: [],
+    view: walletAddress
+      ? { ...defaults, walletAddress, minimumUsd: 1, collapseSwaps: false, hideTips: true }
+      : defaults,
+    cutoffSlot,
+    days: 7,
+  };
+  s.labels.push(
+    ...knownAccounts,
+    ...registry.tips.map((address) => ({
+      address,
+      label: 'Jito tip account',
+      category: 'tip' as const,
+      source: 'https://docs.jito.wtf/lowlatencytxnsend/#gettipaccounts',
+      updatedAt: new Date().toISOString(),
+    })),
+  );
+  s.prices = await provider.priceEvidence(transactions);
+  s.groups = coordination(s);
+  return saveTrace(s, s.revision, workspace(req));
+}
+app.post(
+  '/api/traces',
+  { config: { rateLimit: { max: 12, timeWindow: '1 minute' } } },
+  async (req) => {
+    const input = z
+      .object({
+        query: z.string().trim(),
+        period: z
+          .object({ start: z.iso.date(), end: z.iso.date() })
+          .refine((v) => v.start <= v.end, 'End date precedes start date')
+          .optional(),
+      })
+      .parse(req.body);
+    let query: string;
+    try {
+      query = parseSearch(input.query).value;
+    } catch (e) {
+      throw fail((e as Error).message);
+    }
+    const p = new Provider(35);
+    if (signature.safeParse(query).success) {
+      const tx = await p.transaction(query);
+      return newTrace(req, [tx], `Trace ${query.slice(0, 8)}`);
+    }
+    pubkey.parse(query);
+    const slot = await p.rpc('getSlot', [{ commitment: 'finalized' }]);
+    const period = input.period;
+    const history = await p.history(
+      query,
+      0,
+      slot,
+      undefined,
+      period ? Date.parse(period.end) / 1000 + 86399 : undefined,
+      20,
+      'desc',
+      period ? Date.parse(period.start) / 1000 : undefined,
+    );
+    if (period && !history.transactions.length)
+      throw fail('No transactions returned for this UTC period.', 404);
+    if (!history.transactions.length)
+      throw fail(
+        'Address is valid, but the provider returned no transactions on Solana Mainnet.',
+        404,
+      );
+    return newTrace(
+      req,
+      history.transactions,
+      `Wallet ${query.slice(0, 8)}`,
+      [history.coverage],
+      query,
+    );
+  },
+);
+app.post(
+  '/api/traces/:id/older-wallet-activity',
+  { config: { rateLimit: { max: 12, timeWindow: '1 minute' } } },
+  async (req) => {
+    const { revision, limit } = z
+      .object({
+        revision: z.number().int().positive(),
+        limit: z.union([z.literal(20), z.literal(100)]).default(20),
+      })
+      .parse(req.body);
+    const s = await getTrace((req.params as { id: string }).id);
+    if (s.revision !== revision)
+      throw fail('Wallet activity changed. Reopen the investigation.', 409);
+    const window = s.coverage[0];
+    if (!window || window.address !== s.view.walletAddress || !window.cursor)
+      throw fail('No earlier page is available.', 409);
+    const p = new Provider(limit + 30);
+    const page = await p.history(
+      window.address,
+      window.fromSlot,
+      window.toSlot,
+      window.cursor,
+      window.toTime,
+      limit,
+      'desc',
+      window.fromTime,
+    );
+    const existing = new Set(s.transactions.map((t) => t.signature));
+    const added = page.transactions.filter((t) => !existing.has(t.signature));
+    s.transactions.push(...added);
+    s.coverage[0] = {
+      ...page.coverage,
+      transactions: window.transactions + page.transactions.length,
+    };
+    s.prices.push(...(await p.priceEvidence(added)));
+    s.groups = coordination(s);
+    return saveTrace(s);
+  },
+);
+app.post(
+  '/api/traces/:id/comparison-input',
+  { config: { rateLimit: { max: 12, timeWindow: '1 minute' } } },
+  async (req) => {
+    const { query, revision } = z
+      .object({ query: z.string().trim().min(1).max(6000), revision: z.number().int() })
+      .parse(req.body);
+    const s = await getTrace((req.params as { id: string }).id);
+    if (s.revision !== revision) throw fail('Revision changed. Reopen flow analysis.', 409);
+    const inputs = s.view.comparisonInputs ?? [];
+    let values: string[];
+    try {
+      values = [
+        ...new Set(
+          query
+            .split(/[\s,]+/)
+            .filter(Boolean)
+            .map((q) => parseSearch(q).value),
+        ),
+      ].filter((v) => !inputs.includes(v));
+    } catch (e) {
+      throw fail((e as Error).message);
+    }
+    if (!values.length) return s;
+    if (inputs.length + values.length > 12) throw fail('Compare up to 12 sources at once.');
+    const p = new Provider(35 * values.length);
+    const transactions = new Map(s.transactions.map((t) => [t.signature, t]));
+    for (const value of values) {
+      let added: Snapshot['transactions'];
+      if (signature.safeParse(value).success) {
+        added = [transactions.get(value) ?? (await p.transaction(value))];
+      } else {
+        pubkey.parse(value);
+        const page = await p.history(value, 0, s.cutoffSlot, undefined, undefined, 20, 'desc');
+        added = page.transactions;
+        s.coverage.push(page.coverage);
+      }
+      if (!added.length)
+        throw fail('No transactions found for ' + value + ' up to the investigation cutoff.', 404);
+      if (added.some((t) => t.slot > s.cutoffSlot))
+        throw fail('Input ' + value + ' is later than the investigation cutoff.');
+      for (const tx of added)
+        if (!transactions.has(tx.signature)) transactions.set(tx.signature, tx);
+    }
+    s.transactions = [...transactions.values()];
+    s.groups = coordination(s);
+    s.view = { ...s.view, comparisonInputs: [...inputs, ...values] };
+    return saveTrace(s);
+  },
+);
+app.post(
+  '/api/traces/:id/sale-evidence',
+  { config: { rateLimit: { max: 6, timeWindow: '1 minute' } } },
+  async (req) => {
+    const { actionId } = z.object({ actionId: z.string().max(160) }).parse(req.body);
+    const original = await getTrace((req.params as { id: string }).id);
+    const sale = decodedSales(original.transactions).find((row) => row.action.id === actionId);
+    if (!sale) throw fail('Select a decoded sale with a SOL or USDC receipt.');
+    const p = new Provider(160),
+      mint = sale.sold.asset.mint,
+      slot = sale.tx.slot;
+    const end = Math.min(slot + 216000, await p.rpc('getSlot', [{ commitment: 'finalized' }]));
+    const pages = [
+      await p.history(mint, 0, slot, undefined, undefined, 3, 'asc'),
+      await p.history(
+        sale.owner,
+        Math.max(0, slot - 216000),
+        slot,
+        undefined,
+        undefined,
+        24,
+        'desc',
+      ),
+      await p.history(sale.owner, slot, end, undefined, undefined, 64, 'asc'),
+    ];
+    // Walk exact token accounts backwards. A high-volume intermediary cannot exhaust RPC credits.
+    const pending = [{ address: sale.sold.source, to: slot, depth: 0 }],
+      visited = new Set<string>();
+    let issue: Snapshot['transactions'][number] | undefined;
+    while (pending.length && visited.size < 6) {
+      const next = pending.shift()!;
+      if (visited.has(next.address)) continue;
+      visited.add(next.address);
+      const loaded = await p.history(next.address, 0, next.to, undefined, undefined, 48, 'desc');
+      pages.push(loaded);
+      const found = loaded.transactions
+        .filter(
+          (t) =>
+            !t.failed &&
+            t.events.some(
+              (e) => e.kind === 'mint' && e.asset.mint === mint && e.target === next.address,
+            ),
+        )
+        .sort((a, b) => a.slot - b.slot)[0];
+      if (found) {
+        if (!issue || found.slot < issue.slot) issue = found;
+      }
+      if (next.depth >= 3) continue;
+      const funding = new Map<string, { to: number; total: bigint }>();
+      for (const t of loaded.transactions)
+        for (const e of upstreamTransfers(t, sale.sold.asset.id)) {
+          if (e.target !== next.address || visited.has(e.source)) continue;
+          const f = funding.get(e.source) ?? { to: 0, total: 0n };
+          f.to = Math.max(f.to, t.slot);
+          f.total += BigInt(e.amount);
+          funding.set(e.source, f);
+        }
+      for (const [address, f] of [...funding]
+        .sort((a, b) => (a[1].total > b[1].total ? -1 : a[1].total < b[1].total ? 1 : 0))
+        .slice(0, 3)) {
+        const queued = pending.find((p) => p.address === address);
+        if (queued) queued.to = Math.max(queued.to, f.to);
+        else pending.push({ address, to: f.to, depth: next.depth + 1 });
+      }
+    }
+    if (issue && issue.slot > 0)
+      pages.push(await p.history(mint, 0, issue.slot - 1, undefined, undefined, 3, 'desc'));
+    const rows = [
+      ...new Map(
+        [...pages.flatMap((page) => page.transactions), ...original.transactions].map((t) => [
+          t.signature,
+          t,
+        ]),
+      ).values(),
+    ];
+    return newTrace(req, rows, 'Token sale · ' + sale.sold.asset.symbol, [
+      ...original.coverage,
+      ...pages.map((p) => p.coverage),
+    ]);
+  },
+);
+app.post('/api/accounts/history', async (req) => {
+  const { address, cursor, toSlot } = z
+    .object({
+      address: pubkey,
+      cursor: z.string().max(2000).optional(),
+      toSlot: z.number().int().nonnegative().optional(),
+    })
+    .parse(req.body);
+  const p = new Provider(35);
+  const slot = toSlot ?? (await p.rpc('getSlot', [{ commitment: 'finalized' }]));
+  const history = await p.history(address, 0, slot, cursor, undefined, 20, 'desc');
+  await resolveTokenSymbols(history.transactions);
+  return walletHistoryRows(address, slot, history);
+});
+app.get('/api/traces/:id/wallet-history', async (req) => {
+  const s = await getTrace((req.params as { id: string }).id);
+  const window = s.coverage[0];
+  if (!s.view.walletAddress || window?.address !== s.view.walletAddress)
+    throw fail('No wallet history in this investigation.');
+  return walletHistoryRows(window.address, window.toSlot, {
+    coverage: window,
+    transactions: [...s.transactions].sort(
+      (a, b) => b.slot - a.slot || (b.index ?? 0) - (a.index ?? 0),
+    ),
+  });
+});
+function walletHistoryRows(
+  address: string,
+  slot: number,
+  history: { coverage: Snapshot['coverage'][number]; transactions: Snapshot['transactions'] },
+) {
+  return {
+    address,
+    toSlot: slot,
+    cursor: history.coverage.cursor,
+    coverage: history.coverage.reason,
+    addressWarnings: matchedWarnings([address, ...transactionAddresses(history.transactions)]),
+    accountNames: Object.fromEntries(
+      transactionLabels(history.transactions)
+        .reverse()
+        .map((l) => [l.address, l.label]),
+    ),
+    transactions: history.transactions.map((tx) => ({
+      signature: tx.signature,
+      slot: tx.slot,
+      time: tx.time,
+      failed: tx.failed,
+      movements: tx.events
+        .filter((e) => e.kind === 'transfer')
+        .map((e) => ({
+          source: e.sourceOwner ?? e.source,
+          target: e.targetOwner ?? e.target,
+          amount: e.amount,
+          symbol: e.asset.symbol,
+          mint: e.asset.mint,
+          decimals: e.asset.decimals,
+        }))
+        .sort(
+          (a, b) =>
+            Number(b.source === address || b.target === address) -
+            Number(a.source === address || a.target === address),
+        ),
+      transfers: tx.events.filter((e) => e.kind === 'transfer').length,
+      poolActivity: poolMovements([tx]).map((m, i, all) =>
+        m.kind === 'migration'
+          ? 'Verified pool migration'
+          : withdrawalWindow(all, i).large
+            ? 'Large liquidity withdrawal'
+            : 'Liquidity withdrawal',
+      ),
+      protocols: [...new Set(tx.actions.map((a) => a.protocol))],
+    })),
+  };
+}
+
+app.post('/api/import', async (req) => {
+  const p = z
+    .object({
+      title: z.string().max(120).default('Imported evidence'),
+      transactions: z.array(z.any()).min(1).max(5000),
+      parsed: z.array(z.any()).max(5000).default([]),
+      snapshot: z
+        .object({
+          rootEventId: z.string().nullable(),
+          rootAmount: z.string().regex(/^\d+$/),
+          model: z.enum(['LIFO', 'FIFO', 'HAIRCUT']),
+          title: z.string().max(120),
+          view: viewSchema.optional(),
+          days: z.number().int().min(1).max(365).optional(),
+          comments: z
+            .array(
+              z.object({
+                id: z.string().max(100),
+                kind: z.enum(['Observation', 'Model estimate', 'Hypothesis']).optional(),
+                eventId: z.string().nullable(),
+                text: z.string().max(4000),
+                createdAt: z.string().max(50),
+              }),
+            )
+            .max(2000)
+            .optional(),
+          labels: z
+            .array(
+              z.object({
+                address: pubkey,
+                catalogRole: z.string().max(80).optional(),
+                references: z
+                  .array(
+                    z.object({
+                      label: z.string().max(80),
+                      role: z.string().max(80),
+                      source: httpUrl,
+                    }),
+                  )
+                  .max(100)
+                  .optional(),
+                label: z.string().max(80),
+                category: z.enum(['wallet', 'cex', 'program', 'bridge', 'tip']),
+                source: httpUrl,
+                updatedAt: z.string().max(50),
+              }),
+            )
+            .max(50000)
+            .optional(),
+        })
+        .optional(),
+    })
+    .parse(req.body);
+  const normalized = [];
+  for (const raw of p.transactions) {
+    const sig = (raw.result ?? raw).transaction?.signatures?.[0],
+      n = normalize(
+        raw,
+        registry.programs,
+        registry.tips,
+        'User-imported RPC response',
+        p.parsed.find((r) => r.signature === sig),
+      );
+    n.warnings.push('Imported response: finalized commitment has not been independently verified');
+    normalized.push(n);
+    await db.query(
+      'INSERT INTO imported_evidence(hash,signature,payload,parsed) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',
+      [
+        (n.evidenceId = evidenceHash({
+          raw,
+          parsed: p.parsed.find((r) => r.signature === sig) ?? null,
+        })),
+        n.signature,
+        JSON.stringify(raw),
+        JSON.stringify(p.parsed.find((r) => r.signature === sig) ?? null),
+      ],
+    );
+  }
+  const s = await newTrace(req, normalized, p.snapshot?.title ?? p.title);
+  if (p.snapshot) {
+    const next = {
+      ...s,
+      ...p.snapshot,
+      view: p.snapshot.view ?? s.view,
+      days: p.snapshot.days ?? s.days,
+      labels: p.snapshot.labels ?? s.labels,
+      comments: p.snapshot.comments ?? s.comments,
+    };
+    if (
+      next.rootEventId &&
+      !next.transactions.some((t) => t.events.some((e) => e.id === next.rootEventId))
+    )
+      throw fail('Imported origin does not match the normalized evidence');
+    calculate(next);
+    return saveTrace(next);
+  }
+  return s;
+});
+app.patch('/api/traces/:id', async (req) => {
+  const p = z
+    .object({
+      revision: z.number().int().positive(),
+      title: z.string().trim().min(1).max(120).optional(),
+      model: z.enum(['LIFO', 'FIFO', 'HAIRCUT']).optional(),
+      rootEventId: z.string().optional(),
+      rootAmount: z.string().regex(/^\d+$/).optional(),
+      days: z.number().int().min(1).max(365).optional(),
+      view: viewSchema.optional(),
+    })
+    .parse(req.body);
+  const s = await getTrace((req.params as any).id);
+  if (p.revision !== s.revision) throw fail('Revision conflict. Reload investigation.', 409);
+  const next = { ...s, ...p };
+  if (
+    next.rootEventId &&
+    !next.transactions.some((t) => t.events.some((e) => e.id === next.rootEventId))
+  )
+    throw fail('Origin event not found');
+  calculate(next);
+  return saveTrace(next);
+});
+app.post('/api/traces/:id/comments', async (req) => {
+  const p = z
+    .object({
+      text: z.string().trim().min(1).max(4000),
+      kind: z.enum(['Observation', 'Model estimate', 'Hypothesis']).optional(),
+      eventId: z.string().nullable().default(null),
+    })
+    .parse(req.body);
+  const s = await getTrace((req.params as any).id);
+  s.comments.push({ ...p, id: uid(), createdAt: new Date().toISOString() });
+  return saveTrace(s);
+});
+app.post('/api/traces/:id/labels', async (req) => {
+  const p = z
+    .object({
+      address: pubkey,
+      label: z.string().trim().min(1).max(80),
+      category: z.enum(['wallet', 'cex', 'program', 'bridge', 'tip']),
+      source: httpUrl,
+    })
+    .parse(req.body);
+  const s = await getTrace((req.params as any).id);
+  s.labels = s.labels.filter((l) => l.address !== p.address);
+  s.labels.push({ ...p, updatedAt: new Date().toISOString() });
+  return saveTrace(s);
+});
+app.post(
+  '/api/traces/:id/funding',
+  { config: { rateLimit: { max: 6, timeWindow: '1 minute' } } },
+  async (req) => {
+    const { address } = z.object({ address: pubkey }).parse(req.body);
+    if (!config.helius)
+      throw fail(
+        'Oldest-first funding lookup requires Helius; loaded funding remains available',
+        422,
+      );
+    const p = new Provider(8);
+    let cursor: string | undefined,
+      event = null,
+      scanned = 0,
+      complete = false;
+    for (let page = 0; page < 3; page++) {
+      const r = await p.rpc('getTransactionsForAddress', [
+        address,
+        {
+          transactionDetails: 'full',
+          encoding: 'jsonParsed',
+          sortOrder: 'asc',
+          limit: 100,
+          commitment: 'finalized',
+          maxSupportedTransactionVersion: 1,
+          filters: { tokenAccounts: 'none' },
+          ...(cursor ? { paginationToken: cursor } : {}),
+        },
+      ]);
+      for (const raw of r.data ?? []) {
+        scanned++;
+        const tx = normalize(
+          raw,
+          registry.programs,
+          registry.tips,
+          'Helius oldest-first account history',
+        );
+        await p.cache(raw, 'Helius oldest-first account history');
+        event =
+          tx.events.find(
+            (e) =>
+              e.asset.mint === 'SOL' &&
+              e.target === address &&
+              ['transfer', 'rent'].includes(e.kind),
+          ) ?? null;
+        if (event) break;
+      }
+      cursor = r.paginationToken ?? undefined;
+      if (event || !cursor) {
+        complete = true;
+        break;
+      }
+    }
+    const s = await getTrace((req.params as any).id);
+    s.funding = [
+      ...(s.funding ?? []).filter((f) => f.address !== address),
+      {
+        address,
+        event,
+        scanned,
+        complete,
+        source:
+          'Helius oldest-first native account history; earliest supported decoded funding, not ownership evidence',
+      },
+    ];
+    return saveTrace(s);
+  },
+);
+app.get('/api/raw/:signature', async (req) => {
+  const sig = signature.parse((req.params as any).signature),
+    hash = (req.query as any).hash;
+  if (hash) {
+    const r = await db.query(
+      `SELECT payload,parsed AS "parsedEvidence",fetched_at FROM imported_evidence WHERE hash=$1 AND signature=$2 AND EXISTS (SELECT 1 FROM revisions r JOIN traces t ON t.id=r.trace_id WHERE t.workspace IS NOT DISTINCT FROM $3 AND r.snapshot->'transactions' @> jsonb_build_array(jsonb_build_object('evidenceId',$1::text)))`,
+      [hash, sig, workspace(req)],
+    );
+    if (r.rowCount) return { ...r.rows[0], source: 'User-imported RPC response' };
+  }
+  const r = await db.query(
+    'SELECT payload,source,fetched_at FROM raw_transactions WHERE signature=$1',
+    [sig],
+  );
+  if (!r.rowCount) throw fail('Raw response unavailable', 404);
+  const parsed = (await db.query('SELECT payload FROM parsed_evidence WHERE signature=$1', [sig]))
+    .rows[0]?.payload;
+  return { ...r.rows[0], parsedEvidence: parsed };
+});
+async function enqueue(traceId: string, kind: 'trace' | 'export', params: unknown) {
+  await getTrace(traceId);
+  const client = await db.connect(),
+    id = uid();
+  try {
+    await client.query('BEGIN');
+    await client.query('INSERT INTO jobs(id,trace_id,kind,params) VALUES($1,$2,$3,$4)', [
+      id,
+      traceId,
+      kind,
+      JSON.stringify(params),
+    ]);
+    await boss.send(
+      kind,
+      { id },
+      {
+        retryLimit: 2,
+        retryDelay: 5,
+        db: { executeSql: (sql, values) => client.query(sql, values) },
+      },
+    );
+    await client.query('COMMIT');
+    return { id };
+  } catch (e) {
+    await client.query('ROLLBACK');
+    if ((e as any).code === '23505') throw fail('A task of this kind is already running', 409);
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+app.post('/api/traces/:id/verify-history', async (req) => {
+  const p = z
+    .object({
+      revision: z.number().int().positive(),
+      eventId: z.string(),
+      model: z.enum(['FIFO', 'LIFO', 'HAIRCUT']),
+    })
+    .parse(req.body);
+  const s = await getTrace((req.params as { id: string }).id);
+  if (s.revision !== p.revision)
+    throw fail('Investigation changed. Reopen the transfer and retry.', 409);
+  const pending = s.coverage.find(
+    (c) =>
+      c.checkedForEvent === p.eventId &&
+      c.status === 'partial' &&
+      c.cursor &&
+      c.comparison?.rootEventId === s.rootEventId &&
+      c.comparison?.rootAmount === s.rootAmount,
+  );
+  const gap = pending ?? calculate({ ...s, model: p.model }).allocations[p.eventId]?.historyGap;
+  if (!gap) throw fail('This allocation has no missing history interval.', 409);
+  const selected = s.transactions.flatMap((tx) => tx.events).find((e) => e.id === p.eventId)!;
+  const throughSlot = selected.slot;
+  const same = (c: Snapshot['coverage'][number]) =>
+    c.scope === 'slot-interval' &&
+    c.address === gap.address &&
+    c.fromSlot === gap.fromSlot &&
+    c.toSlot === throughSlot;
+  const prior = s.coverage.find(
+    (c) => same(c) && c.provider === (config.helius ? 'helius' : 'rpc'),
+  );
+  const page = await new Provider(35).history(
+    gap.address,
+    gap.fromSlot,
+    throughSlot,
+    prior?.cursor,
+    undefined,
+    25,
+  );
+  const bySignature = new Map(s.transactions.map((tx) => [tx.signature, tx]));
+  for (const tx of page.transactions) {
+    if (tx.slot < gap.fromSlot || tx.slot > throughSlot)
+      throw fail('Provider returned a transaction outside the requested interval.', 502);
+    bySignature.set(tx.signature, tx);
+  }
+  const added = page.transactions
+    .filter((tx) => !s.transactions.some((t) => t.signature === tx.signature))
+    .map((tx) => tx.signature);
+  const amounts = (snapshot: Snapshot) => {
+    const values = modelAllocations(snapshot, selected);
+    if (!values) throw fail('Transfer has no attribution in this revision.', 409);
+    return Object.fromEntries(values.map((v) => [v.model, v.allocation!.amount])) as Record<
+      Model,
+      string
+    >;
+  };
+  const earlier =
+    prior?.checkedForEvent === p.eventId &&
+    prior.comparison?.rootEventId === s.rootEventId &&
+    prior.comparison?.rootAmount === s.rootAmount &&
+    prior.status === 'partial'
+      ? prior.comparison
+      : undefined;
+  const coverage: Snapshot['coverage'][number] = {
+    ...page.coverage,
+    checkedForEvent: p.eventId,
+    transactions: (prior?.cursor ? prior.transactions : 0) + page.transactions.length,
+  };
+  const next = {
+    ...s,
+    transactions: [...bySignature.values()],
+    coverage: [...s.coverage.filter((c) => !same(c)), coverage],
+  };
+  if (
+    !next.transactions.some((t) => t.events.some((e) => e.id === next.rootEventId)) ||
+    !next.transactions.some((t) => t.events.some((e) => e.id === p.eventId))
+  )
+    throw fail(
+      'Provider evidence no longer matches the selected transfers. The revision was retained.',
+      409,
+    );
+  coverage.comparison = {
+    rootEventId: s.rootEventId!,
+    rootAmount: s.rootAmount,
+    firstRevision: earlier?.firstRevision ?? s.revision,
+    lastRevision: s.revision + 1,
+    before: earlier?.before ?? amounts(s),
+    after: amounts(next),
+    added: [...new Set([...(earlier?.added ?? []), ...added])],
+  };
+  next.groups = coordination(next);
+  return { snapshot: await saveTrace(next), coverage };
+});
+app.post('/api/traces/:id/expand', async (req) => {
+  const p = z
+    .object({
+      address: pubkey,
+      depth: z.number().int().min(1).max(6).default(1),
+      maxCalls: z.number().int().min(10).max(500).default(100),
+      maxTransactions: z.number().int().min(10).max(5000).default(1000),
+      maxNodes: z.number().int().min(2).max(1500).default(200),
+      maxSeconds: z.number().int().min(10).max(600).default(180),
+    })
+    .parse(req.body);
+  const s = await getTrace((req.params as any).id);
+  if (!s.rootEventId) throw fail('Choose an origin transfer first');
+  return enqueue(s.id, 'trace', p);
+});
+app.get(
+  '/api/traces/:id/jobs',
+  async (req) =>
+    (
+      await db.query(
+        "SELECT id,kind,state,progress,error,artifact,created_at,updated_at,params->>'format' AS format,params->>'revision' AS revision FROM jobs WHERE trace_id=$1 ORDER BY created_at DESC LIMIT 20",
+        [(req.params as any).id],
+      )
+    ).rows,
+);
+app.get('/api/jobs/:id/events', async (req, reply) => {
+  reply.hijack();
+  reply.raw.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    Connection: 'keep-alive',
+  });
+  let closed = false;
+  reply.raw.on('close', () => {
+    closed = true;
+  });
+  while (!closed) {
+    const r = await db.query('SELECT id,state,progress,error,artifact FROM jobs WHERE id=$1', [
+      (req.params as any).id,
+    ]);
+    reply.raw.write(`data: ${JSON.stringify(r.rows[0] ?? { state: 'missing' })}\n\n`);
+    if (!r.rowCount || ['completed', 'failed', 'cancelled', 'partial'].includes(r.rows[0].state))
+      break;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  reply.raw.end();
+});
+app.post('/api/jobs/:id/cancel', async (req) => {
+  await db.query('UPDATE jobs SET cancel=true WHERE id=$1', [(req.params as any).id]);
+  return { ok: true };
+});
+app.post('/api/jobs/:id/resume', async (req) => {
+  const row = (await db.query('SELECT * FROM jobs WHERE id=$1', [(req.params as any).id])).rows[0];
+  if (
+    !row ||
+    !['trace', 'export'].includes(row.kind) ||
+    !['partial', 'cancelled', 'failed'].includes(row.state)
+  )
+    throw fail('Task cannot be resumed');
+  return enqueue(row.trace_id, row.kind, {
+    ...row.params,
+    ...(row.kind === 'export' ? { renderToken: token() } : {}),
+  });
+});
+app.post('/api/traces/:id/export', async (req) => {
+  const p = z
+    .object({
+      format: z.enum(['mp4', 'webm', 'gif', 'png']),
+      fps: z.number().int().min(5).max(30).default(15),
+      duration: z.number().min(2).max(60).default(12),
+      width: z.number().int().min(640).max(1920).default(1280),
+      height: z.number().int().min(360).max(1080).default(720),
+    })
+    .parse(req.body);
+  const s = await getTrace((req.params as any).id);
+  return enqueue(s.id, 'export', { ...p, revision: s.revision, renderToken: token() });
+});
+app.get('/api/render/:token', async (req) => {
+  const r = await db.query(
+    "SELECT trace_id,params FROM jobs WHERE kind IN ('export','preview') AND state='running' AND params->>'renderToken'=$1",
+    [(req.params as any).token],
+  );
+  if (!r.rowCount) throw fail('Render access expired', 404);
+  return getTrace(r.rows[0].trace_id, r.rows[0].params.revision);
+});
+app.get('/api/artifacts/:id', async (req, reply) => {
+  const a = (await db.query('SELECT * FROM artifacts WHERE id=$1', [(req.params as any).id]))
+    .rows[0];
+  if (!a) throw fail('Export not found', 404);
+  const file = resolve(a.path);
+  if (
+    !file.startsWith(resolve(config.data, 'exports') + '/') &&
+    !file.startsWith(resolve(config.data, 'exports') + '\\')
+  )
+    throw fail('Invalid artifact path', 500);
+  await stat(file);
+  reply
+    .type(a.mime)
+    .header(
+      'Content-Disposition',
+      `attachment; filename="stria-${a.id}.${file.split('.').at(-1)}"`,
+    );
+  return reply.send(await readFile(file));
+});
+app.post('/api/traces/:id/share', async (req) => {
+  const s = await getTrace((req.params as any).id),
+    value = token();
+  await db.query('INSERT INTO shares(token,trace_id,revision) VALUES($1,$2,$3)', [
+    value,
+    s.id,
+    s.revision,
+  ]);
+  return { token: value, url: `${config.publicUrl}/share/${value}`, revision: s.revision };
+});
+app.get(
+  '/api/traces/:id/shares',
+  async (req) =>
+    (
+      await db.query(
+        'SELECT token,revision,revoked,created_at FROM shares WHERE trace_id=$1 ORDER BY created_at DESC',
+        [(req.params as any).id],
+      )
+    ).rows,
+);
+app.delete('/api/shares/:token', async (req) => {
+  await db.query('UPDATE shares SET revoked=true WHERE token=$1', [(req.params as any).token]);
+  return { ok: true };
+});
+async function shared(value: string) {
+  const r = await db.query('SELECT * FROM shares WHERE token=$1 AND revoked=false', [value]);
+  if (!r.rowCount) throw fail('Link revoked or not found', 404);
+  const s = await getTrace(r.rows[0].trace_id, r.rows[0].revision);
+  return s;
+}
+const stepQuery = z.object({
+  event: z.string().min(1),
+  revision: z.coerce.number().int().positive(),
+  address: pubkey,
+  offset: z.coerce.number().int().nonnegative().default(0),
+});
+async function evidenceSteps(s: Snapshot, q: z.infer<typeof stepQuery>) {
+  const match = (c: Snapshot['coverage'][number]) =>
+    c.checkedForEvent === q.event &&
+    c.address === q.address &&
+    c.comparison?.lastRevision === q.revision;
+  if (!s.coverage.some(match))
+    throw fail('Comparison is not available in this investigation.', 404);
+  const pinned = s.revision === q.revision ? s : await getTrace(s.id, q.revision);
+  const coverage = pinned.coverage.find(match);
+  if (!coverage) throw fail('Saved comparison not found.', 404);
+  return replayEvidence(pinned, coverage, q.offset);
+}
+app.get('/api/traces/:id/evidence-steps', async (req) =>
+  evidenceSteps(await getTrace((req.params as { id: string }).id), stepQuery.parse(req.query)),
+);
+app.get('/api/public/:token/evidence-steps', async (req) =>
+  evidenceSteps(await shared((req.params as { token: string }).token), stepQuery.parse(req.query)),
+);
+app.get('/api/public/:token', async (req) => {
+  const s = await shared((req.params as any).token);
+  return { snapshot: s, result: calculate(s) };
+});
+app.get(
+  '/api/public/:token/preview',
+  { config: { rateLimit: { max: 6, timeWindow: '1 minute' } } },
+  async (req, reply) => {
+    const s = await shared((req.params as any).token);
+    const { renderImage } = await import('./export.js');
+    const bytes = await renderImage(s);
+    reply.type('image/png');
+    return bytes;
+  },
+);
+if (existsSync('dist/web'))
+  await app.register(staticFiles, { root: resolve('dist/web'), prefix: '/' });
+const escape = (s: string) =>
+  s.replace(
+    /[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!,
+  );
+app.get('/share/:token', async (req, reply) => {
+  const value = (req.params as any).token,
+    s = await shared(value);
+  let html = await readFile(
+    existsSync('dist/web/index.html') ? 'dist/web/index.html' : 'apps/web/index.html',
+    'utf8',
+  );
+  html = html.replace(
+    '</head>',
+    `<meta property="og:title" content="${escape(s.title)} · Stria"><meta property="og:description" content="Solana fund-flow investigation · revision ${s.revision} · ${s.model}"><meta property="og:image" content="${escape(config.publicUrl)}/api/public/${value}/preview"></head>`,
+  );
+  reply.type('text/html');
+  return html;
+});
+app.setNotFoundHandler(async (req, reply) => {
+  if (req.url.startsWith('/api/')) return reply.code(404).send({ error: 'Not found' });
+  if (existsSync('dist/web/index.html'))
+    return reply.type('text/html').send(await readFile('dist/web/index.html', 'utf8'));
+  return reply
+    .code(404)
+    .send({ error: 'Frontend is available at http://localhost:4311 during development' });
+});
+const riskTimer = scheduleReputationRefresh();
+app.addHook('onClose', async () => {
+  clearInterval(riskTimer);
+});
+await app.listen({ host: config.host, port: config.port });
+console.log(`Stria API on ${config.host}:${config.port}`);
+for (const signal of ['SIGINT', 'SIGTERM'] as const)
+  process.on(signal, async () => {
+    await app.close();
+    await boss.stop();
+    await db.end();
+    process.exit(0);
+  });

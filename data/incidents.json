@@ -1,0 +1,33 @@
+[
+  {
+    "name": "web3.js supply-chain incident",
+    "date": "2024-12-03",
+    "role": "Collection address identified by Socket",
+    "publisher": "Socket",
+    "source": "https://socket.dev/blog/supply-chain-attack-solana-web3-js-library",
+    "advisory": "https://github.com/solana-foundation/solana-web3.js/security/advisories/GHSA-jcxm-7wvp-g6p5",
+    "addresses": ["FnvLGtucz4E1ppJHRTev6Qv4X7g8Pw6WPStHCcbAKbfx"]
+  },
+  {
+    "name": "Slope wallet incident",
+    "date": "2022-08-02",
+    "role": "Address identified by Beosin as a recipient of stolen funds",
+    "publisher": "Beosin",
+    "source": "https://beosin.com/resources/beosin-detailed-analysis-of-solana-attack",
+    "advisory": "https://solana.com/news/8-2-2022-application-wallet-incident",
+    "addresses": [
+      "Htp9MGP8Tig923ZFY7Qf2zzbMUmYneFRAhSp7vSg4wxV",
+      "CEzN7mqP9xoxn2HdyW6fjEJ73t7qaX9Rp2zyS6hb3iEu",
+      "5WwBYgQG6BdErM2nNNyUmQXfcUnB68b6kesxBywh1J3n",
+      "GeEccGJ9BEzVbVor1njkBCCiqXJbXVeDHaXDCrBDbmuy"
+    ]
+  },
+  {
+    "name": "Wormhole bridge incident",
+    "date": "2022-02-02",
+    "role": "Account identified by CertiK as holding incident proceeds",
+    "publisher": "CertiK",
+    "source": "https://www.certik.com/blog/wormhole-bridge-exploit-incident-analysis",
+    "addresses": ["CxegPrfn2ge5dNiQberUrQJkHCcimeR4VXkeawcFBBka"]
+  }
+]

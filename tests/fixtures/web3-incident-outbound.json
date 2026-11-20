@@ -1,0 +1,99 @@
+{
+  "transaction": {
+    "signatures": [
+      "3JRtjzQu7ZYWrSFn1iaD5L5HKihuEAvro1intMLEKkLoegKWLxLny3HyrtxSPSHut5WLkrS9FSJ9CL9yduK6MeAa"
+    ],
+    "message": {
+      "accountKeys": [
+        {
+          "pubkey": "FnvLGtucz4E1ppJHRTev6Qv4X7g8Pw6WPStHCcbAKbfx",
+          "writable": true,
+          "signer": true,
+          "source": "transaction"
+        },
+        {
+          "pubkey": "F3cqQ42MPBdz6dx42MJrXjTM9YJ2Pu88PCRamD9ZxvYg",
+          "writable": true,
+          "signer": false,
+          "source": "transaction"
+        },
+        {
+          "pubkey": "11111111111111111111111111111111",
+          "writable": false,
+          "signer": false,
+          "source": "transaction"
+        },
+        {
+          "pubkey": "ComputeBudget111111111111111111111111111111",
+          "writable": false,
+          "signer": false,
+          "source": "transaction"
+        }
+      ],
+      "recentBlockhash": "G9TBtZFpALZWRxtxYJfuhGi2gaKxo6wNNemXHYd3KDVm",
+      "instructions": [
+        {
+          "programId": "ComputeBudget111111111111111111111111111111",
+          "accounts": [],
+          "data": "3DVGviTXKAPH",
+          "stackHeight": 1
+        },
+        {
+          "programId": "ComputeBudget111111111111111111111111111111",
+          "accounts": [],
+          "data": "LKoyXd",
+          "stackHeight": 1
+        },
+        {
+          "program": "system",
+          "programId": "11111111111111111111111111111111",
+          "parsed": {
+            "info": {
+              "destination": "F3cqQ42MPBdz6dx42MJrXjTM9YJ2Pu88PCRamD9ZxvYg",
+              "lamports": 50000000,
+              "source": "FnvLGtucz4E1ppJHRTev6Qv4X7g8Pw6WPStHCcbAKbfx"
+            },
+            "type": "transfer"
+          },
+          "stackHeight": 1
+        }
+      ]
+    }
+  },
+  "meta": {
+    "err": null,
+    "status": {
+      "Ok": null
+    },
+    "fee": 15000,
+    "preBalances": [
+      5179285586,
+      0,
+      1,
+      1
+    ],
+    "postBalances": [
+      5129270586,
+      50000000,
+      1,
+      1
+    ],
+    "innerInstructions": [],
+    "logMessages": [
+      "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+      "Program ComputeBudget111111111111111111111111111111 success",
+      "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+      "Program ComputeBudget111111111111111111111111111111 success",
+      "Program 11111111111111111111111111111111 invoke [1]",
+      "Program 11111111111111111111111111111111 success"
+    ],
+    "preTokenBalances": [],
+    "postTokenBalances": [],
+    "rewards": [],
+    "computeUnitsConsumed": 450
+  },
+  "version": "legacy",
+  "slot": 305173784,
+  "transactionIndex": 345,
+  "blockTime": 1733239379
+}

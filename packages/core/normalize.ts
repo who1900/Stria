@@ -1,0 +1,661 @@
+import { decodeOkxSwap } from './okx-swap.js';
+import { canonicalSymbol, missingSymbol } from './token-symbol.js';
+import { evidenceHash } from './evidence.js';
+import bs58 from 'bs58';
+import { decodeInstruction, type ProgramSpec } from './idl.js';
+import {
+  SOL,
+  SYSTEM,
+  TOKEN,
+  TOKEN22,
+  WSOL,
+  assetKey,
+  type Asset,
+  type Event,
+  type Balance,
+  type Action,
+  type NormalizedTransaction,
+} from './types.js';
+
+const integer = (v: unknown) => {
+  if (!['string', 'number', 'bigint'].includes(typeof v)) throw new Error('Invalid integer amount');
+  if (typeof v === 'number' && !Number.isSafeInteger(v))
+    throw new Error('Unsafe numeric RPC amount');
+  const s = String(v);
+  if (!/^-?\d+$/.test(s)) throw new Error('Invalid integer amount');
+  return BigInt(s);
+};
+const tokenAsset = (mint: string, decimals: number, program = TOKEN): Asset => ({
+  id: `mainnet:${program}:${mint}`,
+  mint,
+  decimals,
+  program,
+  symbol: canonicalSymbol(mint) ?? missingSymbol(mint),
+});
+const bytesHex = (v: any) =>
+  Array.isArray(v) ? Buffer.from(v).toString('hex') : typeof v === 'string' ? v : undefined;
+function findField(obj: any, names: string[]): any {
+  if (!obj || typeof obj !== 'object') return undefined;
+  for (const [k, v] of Object.entries(obj))
+    if (names.includes(k.replaceAll('_', '').toLowerCase())) return v;
+  for (const v of Object.values(obj)) {
+    const found = findField(v, names);
+    if (found !== undefined) return found;
+  }
+}
+export function normalize(
+  raw: any,
+  specs: ProgramSpec[],
+  tips: string[] = [],
+  source = 'Solana RPC',
+  supplemental?: any,
+): NormalizedTransaction {
+  raw = raw.result ?? raw;
+  if (!raw?.transaction?.message || !raw.meta)
+    throw new Error('Missing transaction or execution metadata');
+  const m = raw.meta,
+    msg = raw.transaction.message,
+    signature = raw.transaction.signatures?.[0];
+  if (typeof signature !== 'string' || bs58.decode(signature).length !== 64)
+    throw new Error('Invalid transaction signature');
+  if (!['legacy', 0, 1, undefined].includes(raw.version))
+    throw new Error(`Unsupported transaction version ${raw.version}`);
+  const keys: string[] = msg.accountKeys.map((k: any) => (typeof k === 'string' ? k : k.pubkey));
+  if (typeof msg.accountKeys[0] === 'string')
+    keys.push(...(m.loadedAddresses?.writable ?? []), ...(m.loadedAddresses?.readonly ?? []));
+  if (keys.length !== m.preBalances.length || keys.length !== m.postBalances.length)
+    throw new Error('Account index / balance length mismatch');
+  const tx: NormalizedTransaction = {
+    signature,
+    slot: Number(raw.slot),
+    index: raw.transactionIndex ?? null,
+    time: raw.blockTime ?? null,
+    version: raw.version ?? 'legacy',
+    failed: !!m.err,
+    fee: integer(m.fee).toString(),
+    priorityFee: null,
+    computeUnits: m.computeUnitsConsumed ?? null,
+    events: [],
+    balances: [],
+    actions: [],
+    warnings: [],
+    source,
+    fetchedAt: new Date().toISOString(),
+    hash: evidenceHash(raw),
+  };
+  if (supplemental && supplemental.parserStatus !== 'OK')
+    tx.warnings.push(
+      `Supplemental parser unavailable: ${supplemental.parserError ?? supplemental.parserStatus}; using local instruction decoders`,
+    );
+  const tokenInfo = new Map<string, { asset: Asset; owner?: string }>();
+  const tokenBalances = new Map<string, Balance>();
+  for (const side of ['pre', 'post'] as const)
+    for (const b of m[side + 'TokenBalances'] ?? []) {
+      const account = keys[b.accountIndex];
+      if (!account) throw new Error('Invalid token account index');
+      const a = tokenAsset(b.mint, b.uiTokenAmount.decimals, b.programId ?? TOKEN);
+      const old = tokenInfo.get(account);
+      if (old?.owner && b.owner && old.owner !== b.owner)
+        tx.warnings.push(`Ownership changed: ${account}`);
+      tokenInfo.set(account, { asset: a, owner: b.owner ?? old?.owner });
+      const key = assetKey(account, a),
+        row = tokenBalances.get(key) ?? { account, asset: a, owner: b.owner, pre: '0', post: '0' };
+      row[side] = integer(b.uiTokenAmount.amount).toString();
+      tokenBalances.set(key, row);
+    }
+  keys.forEach((account, i) =>
+    tx.balances.push({
+      account,
+      asset: SOL,
+      pre: integer(m.preBalances[i]).toString(),
+      post: integer(m.postBalances[i]).toString(),
+    }),
+  );
+  tx.balances.push(...tokenBalances.values());
+  const instructions: { ix: any; path: string; top: number; parent?: Action }[] = [];
+  (msg.instructions ?? []).forEach((ix: any, i: number) => {
+    instructions.push({ ix, path: String(i), top: i });
+    for (const [j, inner] of (
+      m.innerInstructions?.find((x: any) => x.index === i)?.instructions ?? []
+    ).entries())
+      instructions.push({ ix: inner, path: `${i}.${j}`, top: i });
+  });
+  tx.initializedMints = instructions
+    .filter(
+      ({ ix }) =>
+        [TOKEN, TOKEN22].includes(ix.programId ?? keys[ix.programIdIndex]) &&
+        ['initializeMint', 'initializeMint2'].includes(ix.parsed?.type),
+    )
+    .map(({ ix }) => ix.parsed.info.mint);
+  tx.instructionPrograms = [
+    ...new Set<string>(
+      instructions.map(({ ix }) => ix.programId ?? keys[ix.programIdIndex]).filter(Boolean),
+    ),
+  ];
+  let computeLimit: bigint | undefined,
+    computePrice = 0n;
+  for (const { ix } of instructions)
+    if (
+      (ix.programId ?? keys[ix.programIdIndex]) === 'ComputeBudget111111111111111111111111111111' &&
+      ix.data
+    ) {
+      const bytes = bs58.decode(ix.data);
+      if (bytes[0] === 2 && bytes.length === 5)
+        computeLimit = BigInt(Buffer.from(bytes).readUInt32LE(1));
+      if (bytes[0] === 3 && bytes.length === 9)
+        computePrice = Buffer.from(bytes).readBigUInt64LE(1);
+    }
+  if (!computePrice) tx.priorityFee = '0';
+  else if (computeLimit !== undefined && computeLimit <= 1_400_000n) {
+    const fee = (computePrice * computeLimit + 999_999n) / 1_000_000n;
+    if (fee <= BigInt(tx.fee)) tx.priorityFee = fee.toString();
+  }
+  let ordinal = 0;
+  const emit = (
+    e: Omit<
+      Event,
+      'id' | 'signature' | 'slot' | 'transactionIndex' | 'time' | 'ordinal' | 'evidence'
+    >,
+  ) => {
+    if (BigInt(e.amount) < 0n) throw new Error('Negative event amount');
+    const n = ordinal++;
+    tx.events.push({
+      ...e,
+      id: `${signature}:${e.path}:${n}`,
+      signature,
+      slot: tx.slot,
+      transactionIndex: tx.index,
+      time: tx.time,
+      ordinal: n,
+      evidence: `${signature} / instruction ${e.path}`,
+    });
+  };
+  emit({
+    path: 'fee',
+    kind: 'fee',
+    source: keys[0],
+    target: 'system:network-fee',
+    asset: SOL,
+    amount: tx.fee,
+    program: SYSTEM,
+  });
+  if (tx.failed) return tx;
+  // Initializers expose even transient token accounts that are absent from balance metadata.
+  for (const { ix } of instructions) {
+    const info = ix.parsed?.info;
+    if (!info) continue;
+    if (
+      /^initializeAccount/.test(ix.parsed.type) &&
+      info.mint &&
+      info.owner &&
+      !tokenInfo.has(info.account)
+    ) {
+      const known = [...tokenInfo.values()].find((t) => t.asset.mint === info.mint);
+      if (known || info.mint === WSOL) {
+        const asset = known?.asset ?? tokenAsset(WSOL, 9, ix.programId);
+        tokenInfo.set(info.account, { asset, owner: info.owner });
+        tx.balances.push({ account: info.account, owner: info.owner, asset, pre: '0', post: '0' });
+      }
+    }
+  }
+  const ancestry = new Map<number, { action: Action; depth: number }[]>();
+  for (const row of instructions) {
+    const { ix, path, top } = row,
+      program = ix.programId ?? keys[ix.programIdIndex],
+      parsed = ix.parsed;
+    const depth = ix.stackHeight ?? (path.includes('.') ? 2 : 1),
+      stack = ancestry.get(top) ?? [];
+    while (stack.length && stack.at(-1)!.depth >= depth) stack.pop();
+    ancestry.set(top, stack);
+    const accountList = (ix.accounts ?? []).map((a: any) => (typeof a === 'number' ? keys[a] : a));
+    const spec = specs.find((s) => s.address === program);
+    let action: Action | undefined;
+    // Fixed-layout SPL swap instructions predating Anchor. Bind both user token accounts.
+    const saber = program === 'SSwpkEEcbUqx4vtoEByFjSkhKdCT862DNVb52nZg1UZ',
+      ray = program === '675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8';
+    if ((saber || ray) && ix.data) {
+      const bytes = bs58.decode(ix.data),
+        n = accountList.length;
+      if (
+        bytes.length === 17 &&
+        (saber
+          ? bytes[0] === 1 && n === 9 && accountList[8] === TOKEN
+          : [9, 11].includes(bytes[0]) && [17, 18].includes(n) && accountList[0] === TOKEN)
+      ) {
+        action = {
+          id: signature + ':action:' + path,
+          path,
+          signature,
+          program,
+          protocol: saber ? 'Saber StableSwap' : 'Raydium AMM v4',
+          kind: 'swap',
+          instruction: saber ? 'swap' : bytes[0] === 9 ? 'swap_base_in' : 'swap_base_out',
+          accounts: {
+            user: accountList[saber ? 2 : n - 1],
+            user_source: accountList[saber ? 3 : n - 3],
+            user_destination: accountList[saber ? 6 : n - 2],
+          },
+          args: {},
+          eventIds: [],
+          source: saber
+            ? 'https://github.com/saber-hq/stable-swap/blob/master/stable-swap-client/src/instruction.rs'
+            : 'https://github.com/raydium-io/raydium-amm/blob/master/program/src/instruction.rs',
+        };
+        tx.actions.push(action);
+        stack.push({ action, depth });
+      }
+    }
+    if (spec && ix.data) {
+      try {
+        let decoded = decodeInstruction(spec, ix.data, accountList);
+        const external =
+          supplemental?.parserStatus === 'OK' &&
+          supplemental.parsed?.instructions?.find(
+            (d: any) =>
+              d.programId === program &&
+              d.rawData === ix.data &&
+              d.instructionIndex === top &&
+              (path.includes('.')
+                ? d.innerInstructionIndex === Number(path.split('.')[1])
+                : d.innerInstructionIndex === null || d.innerInstructionIndex === undefined) &&
+              JSON.stringify(d.rawAccounts) === JSON.stringify(accountList),
+          );
+        let decoderSource = spec.source;
+        if ((!decoded || decoded.error) && external?.instructionName && external.decoded?.args) {
+          decoded = {
+            name: external.instructionName,
+            args: external.decoded.args,
+            accounts: Object.fromEntries(
+              (external.decoded.accounts ?? []).map((a: any) => [a.name, a.pubkey]),
+            ),
+            error: undefined,
+          };
+          decoderSource = 'https://www.helius.dev/docs/parsed-events';
+        }
+        if (decoded) {
+          const name = decoded.name.toLowerCase(),
+            isSwap =
+              spec.category === 'dex' &&
+              !name.endsWith('event') &&
+              /swap|route|^buy|^sell/.test(name);
+          const isBridge =
+            spec.category === 'bridge' &&
+            /transfer.*(native|wrapped)|deposit.*burn|create.*order|init.*order|swap.*bridge|send.*order/.test(
+              name,
+            ) &&
+            !/redeem|complete|fulfill|cancel|refund/.test(name);
+          action = {
+            id: `${signature}:action:${path}`,
+            signature,
+            path,
+            protocol: spec.name,
+            program,
+            kind: isSwap ? 'swap' : isBridge ? 'bridge' : 'program',
+            instruction: decoded.name,
+            args: decoded.args,
+            accounts: decoded.accounts,
+            eventIds: [],
+            source: decoderSource,
+          };
+          if (decoded.error) tx.warnings.push(`${spec.name} ${path}: ${decoded.error}`);
+          if (isBridge) {
+            const dest = findField(decoded.args, [
+              'destinationdomain',
+              'recipientchain',
+              'tochain',
+              'takechainid',
+              'destchainid',
+              'chainid',
+              'targetchain',
+              'destinationchain',
+              'destinationchainid',
+            ]);
+            action.bridge = {
+              mode: spec.mode ?? 'protocol',
+              destination:
+                typeof dest === 'string'
+                  ? dest
+                  : Array.isArray(dest) && dest.length
+                    ? BigInt('0x' + bytesHex(dest)).toString()
+                    : undefined,
+              recipient: bytesHex(
+                findField(decoded.args, [
+                  'mintrecipient',
+                  'recipient',
+                  'receiverdst',
+                  'destaddr',
+                  'targetaddress',
+                  'destaddress',
+                ]),
+              ),
+              message: bytesHex(findField(decoded.args, ['nonce', 'orderid'])),
+              status: 'source-executed',
+            };
+          }
+          if (
+            path.includes('.') &&
+            ix.stackHeight != null &&
+            ['withdraw', 'create_pool', 'migrate', 'migrate_v2'].includes(decoded.name)
+          ) {
+            const inner =
+              m.innerInstructions?.find((group: any) => group.index === top)?.instructions ?? [];
+            let end = Number(path.split('.')[1]) + 1;
+            while (end < inner.length && inner[end].stackHeight > ix.stackHeight) end++;
+            if (end === inner.length || inner[end].stackHeight != null) action.innerEnd = end;
+          }
+          tx.actions.push(action);
+          const pump = stack.find(
+            (x) => x.action.protocol === 'Pump.fun' && /^sell/.test(x.action.instruction),
+          )?.action;
+          if (
+            pump &&
+            decoded.name === 'TradeEvent' &&
+            decoded.args.is_buy === false &&
+            [SYSTEM, WSOL, undefined].includes(decoded.args.quote_mint as any)
+          ) {
+            const d = decoded.args as any,
+              curve = pump.accounts.bonding_curve ?? pump.accounts.bondingCurve,
+              user = pump.accounts.user;
+            if (
+              curve &&
+              user === d.user &&
+              d.sol_amount !== undefined &&
+              d.fee !== undefined &&
+              d.creator_fee !== undefined
+            ) {
+              const amount = integer(d.sol_amount) - integer(d.fee) - integer(d.creator_fee);
+              if (
+                amount >= 0n &&
+                !tx.events.some(
+                  (e) =>
+                    e.actionId === pump.id &&
+                    e.asset.mint === 'SOL' &&
+                    e.source === curve &&
+                    e.target === user,
+                )
+              )
+                emit({
+                  path,
+                  kind: 'transfer',
+                  source: curve,
+                  target: user,
+                  asset: SOL,
+                  amount: amount.toString(),
+                  program,
+                  actionId: pump.id,
+                });
+              const buyback = pump.accounts.buyback_fee_recipient;
+              if (
+                buyback &&
+                d.buyback_fee &&
+                integer(d.buyback_fee) > 0n &&
+                !tx.events.some(
+                  (e) => e.actionId === pump.id && e.asset.mint === 'SOL' && e.target === buyback,
+                )
+              )
+                emit({
+                  path,
+                  kind: 'fee',
+                  source: curve,
+                  target: buyback,
+                  asset: SOL,
+                  amount: integer(d.buyback_fee).toString(),
+                  program,
+                  actionId: pump.id,
+                });
+            }
+          }
+          stack.push({ action, depth });
+        }
+      } catch (e) {
+        tx.warnings.push(`Cannot decode ${spec.name} at ${path}: ${(e as Error).message}`);
+      }
+    }
+    // Group legs by top-level invocation. A swap is collapsed only after matching its boundary flows.
+    const parent = stack.find(
+      (a) => a.action.kind === 'swap' || a.action.kind === 'bridge',
+    )?.action;
+    const info = parsed?.info;
+    if (!info) continue;
+    const type = parsed.type;
+    if (program === SYSTEM) {
+      if (type === 'transfer' || type === 'transferWithSeed')
+        emit({
+          path,
+          kind: tips.includes(info.destination) ? 'tip' : 'transfer',
+          source: info.source,
+          target: info.destination,
+          asset: SOL,
+          amount: integer(info.lamports).toString(),
+          program,
+          actionId: parent?.id,
+        });
+      if (type === 'createAccount' || type === 'createAccountWithSeed')
+        emit({
+          path,
+          kind: 'rent',
+          source: info.source,
+          target: info.newAccount,
+          asset: SOL,
+          amount: integer(info.lamports).toString(),
+          program,
+          actionId: parent?.id,
+        });
+    }
+    if (program === TOKEN || program === TOKEN22) {
+      if (type === 'transfer' || type === 'transferChecked' || type === 'transferCheckedWithFee') {
+        const src = tokenInfo.get(info.source),
+          dst = tokenInfo.get(info.destination);
+        const a =
+          src?.asset ??
+          dst?.asset ??
+          (info.mint && info.tokenAmount
+            ? tokenAsset(info.mint, info.tokenAmount.decimals, program)
+            : null);
+        if (!a) {
+          tx.warnings.push(`Missing mint/decimals at ${path}`);
+          continue;
+        }
+        const amount = integer(info.amount ?? info.tokenAmount?.amount);
+        const fee = integer(info.feeAmount?.amount ?? info.feeAmount ?? info.fee ?? 0);
+        if (fee > amount) throw new Error('Token fee exceeds transfer');
+        emit({
+          path,
+          kind: 'transfer',
+          source: info.source,
+          target: info.destination,
+          sourceOwner: src?.owner,
+          targetOwner: dst?.owner,
+          asset: a,
+          amount: (amount - fee).toString(),
+          program,
+          actionId: parent?.id,
+        });
+        if (fee)
+          emit({
+            path,
+            kind: 'fee',
+            source: info.source,
+            target: `withheld:${info.destination}`,
+            sourceOwner: src?.owner,
+            asset: a,
+            amount: fee.toString(),
+            program,
+            actionId: parent?.id,
+          });
+      }
+      if (['mintTo', 'mintToChecked', 'burn', 'burnChecked'].includes(type)) {
+        const minting = type.startsWith('mint'),
+          account = info.account,
+          known = tokenInfo.get(account),
+          a =
+            known?.asset ??
+            (info.mint && info.tokenAmount
+              ? tokenAsset(info.mint, info.tokenAmount.decimals, program)
+              : null);
+        if (!a) {
+          tx.warnings.push(`Missing mint data at ${path}`);
+          continue;
+        }
+        emit({
+          path,
+          kind: minting ? 'mint' : 'burn',
+          source: minting ? 'system:mint' : account,
+          target: minting ? account : 'system:burn',
+          sourceOwner: minting ? undefined : known?.owner,
+          targetOwner: minting ? known?.owner : undefined,
+          asset: a,
+          amount: integer(info.amount ?? info.tokenAmount.amount).toString(),
+          program,
+          actionId: parent?.id,
+        });
+      }
+      if (type === 'closeAccount') {
+        // The actual lamports at this instruction include earlier native movements.
+        const b = tx.balances.find((x) => x.account === info.account && x.asset.mint === 'SOL');
+        if (b) {
+          let amount = BigInt(b.pre);
+          for (const e of tx.events)
+            if (e.asset.mint === 'SOL' || e.asset.mint === WSOL) {
+              if (e.source === info.account) amount -= BigInt(e.amount);
+              if (e.target === info.account) amount += BigInt(e.amount);
+            }
+          if (amount >= 0n)
+            emit({
+              path,
+              kind: 'close',
+              source: info.account,
+              target: info.destination,
+              asset: SOL,
+              amount: amount.toString(),
+              program,
+              actionId: parent?.id,
+            });
+        }
+      }
+    }
+    if (program === 'ComputeBudget111111111111111111111111111111') continue;
+  }
+  // Native wrapping is represented as a conversion only with a visible WSOL state change.
+  for (const b of tx.balances.filter((b) => b.asset.mint === WSOL)) {
+    const events = tx.events.filter((e) => e.asset.id === b.asset.id);
+    const net = events.reduce(
+      (n, e) =>
+        n +
+        (e.target === b.account ? BigInt(e.amount) : 0n) -
+        (e.source === b.account ? BigInt(e.amount) : 0n),
+      0n,
+    );
+    const delta = BigInt(b.post) - BigInt(b.pre) - net;
+    const sync = instructions.find(
+      (x) => x.ix.parsed?.type === 'syncNative' && x.ix.parsed.info.account === b.account,
+    );
+    const close = tx.events.find((e) => e.kind === 'close' && e.source === b.account);
+    if (delta > 0n && sync) {
+      emit({
+        path: sync.path,
+        kind: 'wrap',
+        source: b.account,
+        target: b.account,
+        targetOwner: b.owner,
+        asset: b.asset,
+        amount: delta.toString(),
+        program: TOKEN,
+      });
+    } else if (delta < 0n && close) {
+      const principal = -delta;
+      if (BigInt(close.amount) < principal)
+        tx.warnings.push(`WSOL close backing cannot be reconciled on ${b.account}`);
+      else {
+        close.amount = (BigInt(close.amount) - principal).toString();
+        emit({
+          path: close.path,
+          kind: 'unwrap',
+          source: b.account,
+          target: close.target,
+          sourceOwner: b.owner,
+          asset: b.asset,
+          amount: principal.toString(),
+          program: TOKEN,
+        });
+      }
+    }
+  }
+  tx.events.sort((a, b) => {
+    const path = (e: Event) => (e.path === 'fee' ? [-1] : e.path.split('.').map(Number));
+    const x = path(a),
+      y = path(b);
+    return x[0] - y[0] || (x[1] ?? -1) - (y[1] ?? -1) || a.ordinal - b.ordinal;
+  });
+  tx.events.forEach((e, i) => (e.ordinal = i));
+  for (const a of tx.actions) {
+    a.eventIds = tx.events.filter((e) => e.actionId === a.id).map((e) => e.id);
+    if (a.kind === 'swap') {
+      const es = tx.events.filter((e) => e.actionId === a.id && e.kind === 'transfer');
+      const candidates = [
+        ...Object.entries(a.accounts)
+          .filter(([k]) =>
+            /^(user|user_transfer_authority|userTransferAuthority|owner|payer|token_authority|tokenAuthority)$/.test(
+              k,
+            ),
+          )
+          .map(([, v]) => v),
+        keys[0],
+      ];
+      for (const owner of [...new Set(candidates)]) {
+        const input = es.filter(
+            (e) => (e.sourceOwner ?? e.source) === owner && (e.targetOwner ?? e.target) !== owner,
+          ),
+          output = es.filter(
+            (e) => (e.targetOwner ?? e.target) === owner && (e.sourceOwner ?? e.source) !== owner,
+          );
+        if (
+          input.length &&
+          output.length &&
+          new Set(input.map((e) => e.asset.id)).size === 1 &&
+          new Set(output.map((e) => e.asset.id)).size === 1 &&
+          input[0].asset.id !== output[0].asset.id
+        ) {
+          if (
+            (a.protocol === 'Raydium AMM v4' || a.protocol === 'Saber StableSwap') &&
+            (owner !== a.accounts.user ||
+              input.some((e) => e.source !== a.accounts.user_source) ||
+              output.some((e) => e.target !== a.accounts.user_destination))
+          )
+            continue;
+          a.swap = { owner, input: input.map((e) => e.id), output: output.map((e) => e.id) };
+          break;
+        }
+      }
+      if (!a.swap && es.length)
+        tx.warnings.push(`${a.protocol}: swap boundary is ambiguous; raw legs retained`);
+    }
+  }
+  // Reconciliation never invents a counterparty for a residual delta.
+  for (const b of tx.balances) {
+    let net = 0n;
+    for (const e of tx.events)
+      if (e.asset.id === b.asset.id && e.kind !== 'unwrap') {
+        if (e.kind === 'wrap') {
+          if (e.target === b.account) net += BigInt(e.amount);
+          continue;
+        }
+        if (e.source === b.account) net -= BigInt(e.amount);
+        if (e.target === b.account) net += BigInt(e.amount);
+      }
+    if (b.asset.mint === WSOL)
+      for (const e of tx.events)
+        if (e.kind === 'unwrap' && e.source === b.account) net -= BigInt(e.amount);
+    if (b.asset.mint === 'SOL')
+      for (const e of tx.events)
+        if (e.asset.mint === WSOL && e.kind !== 'wrap') {
+          if (e.source === b.account) net -= BigInt(e.amount);
+          if (e.target === b.account) net += BigInt(e.amount);
+        }
+    const residual = BigInt(b.post) - BigInt(b.pre) - net;
+    if (residual !== 0n)
+      tx.warnings.push(`Unexplained ${b.asset.symbol} delta ${residual} on ${b.account}`);
+  }
+  decodeOkxSwap(tx, raw);
+  return tx;
+}

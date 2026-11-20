@@ -1,0 +1,62 @@
+{
+  "name": "stria",
+  "version": "1.0.0-dev.1",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.15"
+  },
+  "scripts": {
+    "dev": "tsx scripts/dev.ts",
+    "build": "tsc --noEmit && vite build",
+    "start": "tsx scripts/start.ts",
+    "api": "tsx apps/api/server.ts",
+    "worker": "tsx apps/api/worker.ts",
+    "db": "tsx scripts/database.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
+    "test:e2e": "tsx scripts/smoke.ts",
+    "registry:reputation": "python scripts/sync-reputation.py",
+    "registry:addresses": "python scripts/sync-address-catalog.py",
+    "registry:sync": "tsx scripts/registry.ts",
+    "backup": "tsx scripts/backup.ts",
+    "restore": "tsx scripts/restore.ts",
+    "setup": "tsx scripts/setup.ts",
+    "format": "prettier --write apps packages scripts tests *.ts *.json *.md"
+  },
+  "dependencies": {
+    "@dagrejs/dagre": "^3.1.3",
+    "@fastify/cookie": "^11.1.5",
+    "@fastify/rate-limit": "^11.2.2",
+    "@fastify/static": "^10.1.11",
+    "@fontsource/ibm-plex-mono": "^5.3.0",
+    "@fontsource/inter": "^5.3.0",
+    "@xyflow/react": "^13.0.1",
+    "bs58": "^6.0.0",
+    "dotenv": "^18.0.10",
+    "embedded-postgres": "^18.6.0-beta.19",
+    "fastify": "^5.12.8",
+    "ffmpeg-static": "^5.3.0",
+    "json-bigint": "^1.0.0",
+    "lucide-react": "^1.74.0",
+    "pg": "^8.23.1",
+    "pg-boss": "^12.38.2",
+    "playwright": "^1.65.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/dagre": "^0.7.54",
+    "@types/json-bigint": "^1.0.4",
+    "@types/node": "^26.6.6",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "prettier": "^3.10.1",
+    "tsx": "^4.23.15",
+    "typescript": "^6.0.3",
+    "vite": "^8.3.8"
+  }
+}

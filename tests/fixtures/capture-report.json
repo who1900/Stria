@@ -1,0 +1,241 @@
+{
+  "capturedAt": "2026-11-17T16:05:46.537Z",
+  "calls": 26,
+  "report": [
+    {
+      "protocol": "Jupiter",
+      "signature": "4RDUrKveEJQQ6RAoV9VotgB1r3PLfcw1pYRHE7UrZ3wizBuCqVDkoebiNMi2BAnvdxzWwpvWEayoRNzc2W3MhUbF",
+      "events": 15,
+      "actions": [
+        {
+          "protocol": "Pump.fun",
+          "instruction": "sell_v3",
+          "kind": "swap",
+          "swap": false
+        },
+        {
+          "protocol": "Orca",
+          "instruction": "swap",
+          "kind": "swap",
+          "swap": false
+        }
+      ],
+      "warnings": [
+        "Pump.fun: swap boundary is ambiguous; raw legs retained",
+        "Orca: swap boundary is ambiguous; raw legs retained",
+        "Unexplained SOL delta -297785356 on 4J7UTQNCYxWTX96R5n7HbSDEkKhrvTDorhDEGPp6Qu3x",
+        "Unexplained SOL delta 1425528 on 5YxQFdt3Tr9zJLvkFccqXVUwhdTWJQc1fFg2YPbxvxeD",
+        "Unexplained SOL delta 196545838 on 6wWVbLeHDVHvCCsLprB85jkbU1JhS9VezABT2ZZFJ5BB",
+        "Unexplained SOL delta 99813990 on BFAWVmF5aoALggQ9Y2RpTijpYKRESxcdNe6JDNZEpoxC"
+      ]
+    },
+    {
+      "protocol": "Raydium CLMM",
+      "signature": "2SygnbmdHQuRbrzAbBaGh96ejEDkpZixA6cJLLDy9YK6yjRzVv4jF2pZdfrEUE2kVED8gYEU3UQ8iTrhcgmzmwnB",
+      "events": 8,
+      "actions": [
+        {
+          "protocol": "Raydium CLMM",
+          "instruction": "swap_v2",
+          "kind": "swap",
+          "swap": false
+        }
+      ],
+      "warnings": [
+        "Raydium CLMM: swap boundary is ambiguous; raw legs retained",
+        "Unexplained SOL delta -433256496 on AbcuyoPeYnddzFoFQudsiFka8qd6tTwvLgxwtpTKTpKC",
+        "Unexplained SOL delta 433256496 on ATRsNGv2nDw7hSMfkUTBoVUDsFDwN7po7KbecyiGWNB4"
+      ]
+    },
+    {
+      "protocol": "Raydium CPMM",
+      "signature": "28jxtJeK6Bo8s9eTDJFUKny9jpPfnDSM72jdE7yxrWQrTSEHmcGXT4nctdziSxyyWQwMB1qMuu7t5fGnkZCsf69K",
+      "events": 13,
+      "actions": [
+        {
+          "protocol": "Raydium CPMM",
+          "instruction": "swap_base_input",
+          "kind": "swap",
+          "swap": false
+        }
+      ],
+      "warnings": [
+        "Raydium CPMM: swap boundary is ambiguous; raw legs retained",
+        "Unexplained SOL delta -532062962 on 6NGou4bVtiPSHw1YFx2erPDjttaMLU5Xs2dgip46QQzu",
+        "Unexplained SOL delta 535511378 on ATRsNGv2nDw7hSMfkUTBoVUDsFDwN7po7KbecyiGWNB4",
+        "Unexplained SOL delta -3448416 on BwL8XreLrgWzGjNprqAitm1qGw2dFq1E1zXtsjZNagcM"
+      ]
+    },
+    {
+      "protocol": "Orca",
+      "signature": "eerxF2GQj74aRbXJb5Z1X2QMf2aW4eEae1NtFDpmV9KT2STMLmRacbWgQSbnoKR239qj2ySqoT7HDDU8jJDaJAR",
+      "events": 11,
+      "actions": [
+        {
+          "protocol": "Pump AMM",
+          "instruction": "multi_hop_swap",
+          "kind": "swap",
+          "swap": false
+        },
+        {
+          "protocol": "Pump.fun",
+          "instruction": "multi_hop_curve_swap",
+          "kind": "swap",
+          "swap": false
+        },
+        {
+          "protocol": "Orca",
+          "instruction": "swap_v2",
+          "kind": "swap",
+          "swap": false
+        }
+      ],
+      "warnings": [
+        "Pump AMM: swap boundary is ambiguous; raw legs retained",
+        "Pump.fun: swap boundary is ambiguous; raw legs retained",
+        "Orca: swap boundary is ambiguous; raw legs retained"
+      ]
+    },
+    {
+      "protocol": "Meteora",
+      "signature": "5E12ABybptgRFnuyHAzr7EmLWuvwAy6X2Aj5wygLohZW32zJqsn1nRiY56h1taXteKE1BYHbzZigW3QKvk8oA6VM",
+      "events": 2,
+      "actions": [],
+      "warnings": []
+    },
+    {
+      "protocol": "Pump.fun",
+      "error": "No successful recent transaction"
+    },
+    {
+      "protocol": "Pump AMM",
+      "signature": "5gMgrYPna84vLsaMQCdiLoisUFgxLrERjDKxDBcSxvDS7WLG6oDUyCP4fSwoEST9pwoYVnCt6mPKojkwSRF6KquW",
+      "events": 9,
+      "actions": [
+        {
+          "protocol": "Pump AMM",
+          "instruction": "buy_exact_quote_in",
+          "kind": "swap",
+          "swap": true
+        }
+      ],
+      "warnings": [
+        "Pump AMM 5: Cannot read properties of undefined (reading 'option')",
+        "Unexplained SOL delta -428762 on gt8WKL8UxA47xBCFedkNGbg4L3dwWzVZbvRmLi2uMbZ",
+        "Unexplained SOL delta 214 on 8TskEtZNLk59Xd4dxGd2Y5X9aKy24Fv7ApYPNryHCggz",
+        "Unexplained SOL delta 107 on 94qWNrtmfn42h3ZjUZwWvK1MEo9uVmmrBPd2hpNjYDjb",
+        "Unexplained SOL delta 428334 on EF4C4RV8eQ1kiTVKThf5JJ8rj7NyVKaJZsrz5YhbVkEc",
+        "Unexplained SOL delta 107 on HjQjngTDqoHE6aaGhUqfz9aQ7WZcBRjy5xB8PScLSr8i"
+      ]
+    },
+    {
+      "protocol": "CCTP",
+      "signature": "5b7S3HHDfWcJAzzjxqzzVM8Sc4Fix89ownzwLgwU3j2gq53XN2AdtCK3BWRNvVFME4BMfHidCoPesAsom4mzmMC6",
+      "events": 2,
+      "actions": [
+        {
+          "protocol": "CCTP",
+          "instruction": "handle_receive_message",
+          "kind": "program",
+          "swap": false
+        }
+      ],
+      "warnings": []
+    },
+    {
+      "protocol": "CCTP v2",
+      "signature": "2ktYQWY3ckaDxTvfnEf4QXufn5DVm9ZLu3qTgxNeVF7T3Bg39om3W4W7zyyYCLdMU24u3cCKgYwCEMyUWuGvWZu2",
+      "events": 3,
+      "actions": [
+        {
+          "protocol": "CCTP v2",
+          "instruction": "deposit_for_burn_with_hook",
+          "kind": "bridge",
+          "swap": false,
+          "bridge": {
+            "mode": "burn–mint",
+            "destination": "19",
+            "recipient": "1111111111113UvWyKptkHdpktZLvNRGvmiUS41t",
+            "status": "source-executed"
+          }
+        }
+      ],
+      "warnings": []
+    },
+    {
+      "protocol": "Wormhole",
+      "signature": "4M5As3kqkFrmVCi9BFFdDm5VB8EgDiWG5e4AQGGxKo2o3XJVk2E7AB5eEM58eJUaNwU6zdfAzJ4Napb4sS1JyxAp",
+      "events": 4,
+      "actions": [
+        {
+          "protocol": "Wormhole",
+          "instruction": "transferWrapped",
+          "kind": "bridge",
+          "swap": false,
+          "bridge": {
+            "mode": "message redemption",
+            "message": "0",
+            "status": "source-executed"
+          }
+        }
+      ],
+      "warnings": []
+    },
+    {
+      "protocol": "deBridge DLN",
+      "signature": "3CyDMr5UTHzwKxVbD8gWicftRTSTq3bzJARahzrMCZJ5nSibGTWimpBbzMxoR8EduHazhtZq7UosTpFjHmTXPnPj",
+      "events": 8,
+      "actions": [
+        {
+          "protocol": "Jupiter",
+          "instruction": "route",
+          "kind": "swap",
+          "swap": true
+        },
+        {
+          "protocol": "deBridge DLN",
+          "instruction": "createOrderWithNonce",
+          "kind": "bridge",
+          "swap": false,
+          "bridge": {
+            "mode": "solver fulfillment",
+            "destination": "0000000000000000000000000000000000000000000000000000000000000001",
+            "recipient": "dafec6f50312931f58d5755e178f3b8ec067923c",
+            "message": "1794931446704",
+            "status": "source-executed"
+          }
+        }
+      ],
+      "warnings": [
+        "Jupiter 3: Unknown enum",
+        "Unexplained SOL delta -500000000 on C2MDSvYZ1W3yCQm5dDyazq9nBTdt4CicNJBHR1WJXuP4",
+        "Unexplained SOL delta 500000000 on 44GW6aFire4Fd72h4QqjenNKrQLjfnApHhWYXo3S1gvp"
+      ]
+    },
+    {
+      "protocol": "Mayan Swift",
+      "signature": "4BEaMXYm16fnCE2cHf3NqJ6dPrtuMzFUR5RT7kzBbPnBb8WH3b1hkzhBFQUqRoJJsFwvhBrg9X63bxcasXuzeC1Z",
+      "events": 5,
+      "actions": [],
+      "warnings": []
+    },
+    {
+      "protocol": "Mayan Swift v2",
+      "signature": "4qY8tSzqib2FYL92M5KwBLgqajmyR1AMPKfGfVbMq76NaUwuyBSWUM6WSmz2bYm6yne6StYp6geEWoBnLENKb6PA",
+      "events": 4,
+      "actions": [
+        {
+          "protocol": "Mayan Swift v2",
+          "instruction": "init_order",
+          "kind": "bridge",
+          "swap": false,
+          "bridge": {
+            "mode": "solver fulfillment",
+            "status": "source-executed"
+          }
+        }
+      ],
+      "warnings": []
+    }
+  ]
+}
