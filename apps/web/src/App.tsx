@@ -883,7 +883,9 @@ export function App() {
     api('/health')
       .then(async (h) => {
         setHealth(h);
-        if (!readonly && !h.passwordRequired) {
+        if (readonly) return;
+        if (h.sessionActive) setAuthorized(true);
+        else if (!h.passwordRequired) {
           await post('/session');
           setAuthorized(true);
         }

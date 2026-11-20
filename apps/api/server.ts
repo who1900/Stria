@@ -48,6 +48,10 @@ const workspace = (req: FastifyRequest) => {
 };
 const startedAt = new Date().toISOString();
 await app.register(cookie);
+// Static app files must still load when a workspace exhausts its API budget.
+app.addHook('onRoute', (route) => {
+  if (route.url === '/*') route.config = { ...route.config, rateLimit: false };
+});
 await app.register(rateLimit, { max: 120, timeWindow: '1 minute' });
 await migrate();
 await startQueue();
@@ -182,7 +186,16 @@ app.get('/api/address-catalog/:address', async (req) => {
     warnings: matchedWarnings([address])[address] ?? [],
   };
 });
-app.get('/api/health', async () => ({
+const readBudget = { config: { rateLimit: { max: 120, timeWindow: '1 minute' } } };
+app.get('/api/health', readBudget, async (req) => ({
+  sessionActive: !!(
+    req.cookies.stria_session &&
+    (
+      await db.query('SELECT 1 FROM sessions WHERE token=$1 AND expires_at>now()', [
+        req.cookies.stria_session,
+      ])
+    ).rowCount
+  ),
   startedAt,
   release: process.env.STRIA_RELEASE ?? 'development',
   catalogAddresses: catalogSize,
@@ -247,7 +260,7 @@ app.get(
       )
     ).rows,
 );
-app.get('/api/traces/:id', async (req) => {
+app.get('/api/traces/:id', readBudget, async (req) => {
   const { id } = req.params as any;
   const rev = (req.query as any).revision;
   const s = await getTrace(id, rev ? Number(rev) : undefined);
@@ -1152,6 +1165,7 @@ app.post('/api/traces/:id/expand', async (req) => {
 });
 app.get(
   '/api/traces/:id/jobs',
+  readBudget,
   async (req) =>
     (
       await db.query(
