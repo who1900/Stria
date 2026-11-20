@@ -162,7 +162,22 @@ export interface ViewSettings {
   positions: Record<string, { x: number; y: number }>;
   theme: 'light' | 'dark';
 }
+export const calculationVersion = 'stria-allocation/1';
+export interface OriginChange {
+  eventId: string;
+  amount: string;
+  revision: number;
+}
+export interface AuthorEvidence {
+  investigation: string;
+  revision: number;
+  calculation: string;
+  coverage: Coverage[];
+}
 export interface Snapshot {
+  calculationVersion?: string;
+  originHistory?: OriginChange[];
+  authorEvidence?: AuthorEvidence[];
   chainflipPayouts?: ChainflipUsdcPayout[];
   addressWarnings?: import('./address-warnings.js').WarningIndex;
   schemaVersion: 1;
@@ -270,4 +285,20 @@ export interface ChainflipUsdcPayout {
   sweepSignature: string;
   vault: string;
   swept: string;
+}
+
+export function walletWindowFor(s: Snapshot): Coverage | undefined {
+  const address = s.view.walletAddress;
+  if (!address) return;
+  const first = s.coverage[0];
+  if (first?.address === address) return first;
+  if (s.authorEvidence?.length)
+    return {
+      address,
+      fromSlot: 0,
+      toSlot: s.cutoffSlot,
+      status: 'partial',
+      reason: 'Imported records. Provider pagination is unavailable for this file.',
+      transactions: s.transactions.length,
+    };
 }

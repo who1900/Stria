@@ -1,0 +1,51 @@
+name: stria
+services:
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: stria
+      POSTGRES_DB: stria
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stria"]
+      interval: 5s
+      timeout: 4s
+      retries: 15
+  api:
+
+    image: ${STRIA_IMAGE:-stria-local:production}
+    env_file: runtime.env
+    command: ["node","--import","tsx","apps/api/server.ts"]
+    restart: unless-stopped
+    init: true
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      RENDER_URL: http://api:4310
+    ports: ["127.0.0.1:4310:4310"]
+    volumes: &shared
+      - runtime:/app/.stria
+      - catalog:/app/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4310/api/health').then(async r=>process.exit((await r.json()).ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 8s
+      retries: 12
+  worker:
+    image: ${STRIA_IMAGE:-stria-local:production}
+    env_file: runtime.env
+    command: ["node","--import","tsx","apps/api/worker.ts"]
+    environment:
+      RENDER_URL: http://api:4310
+    init: true
+    depends_on:
+      api: {condition: service_healthy}
+    restart: unless-stopped
+    volumes: *shared
+volumes:
+  pgdata:
+  runtime:
+  catalog:

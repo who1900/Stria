@@ -85,6 +85,41 @@ export function paymentReport(snapshot: Snapshot, eventId: string) {
     short(address(payment, 'source')) + ' → ' + short(address(payment, 'target')),
   );
   if (payment.time !== null) element(header, 'p', new Date(payment.time * 1000).toUTCString());
+  if (origin) {
+    const line = element(
+      header,
+      'p',
+      'Attribution source · ' + amount(origin, snapshot.rootAmount) + ' · ',
+    );
+    element(
+      line,
+      'a',
+      short(address(origin, 'source')) + ' → ' + short(address(origin, 'target')),
+    ).href = 'https://solscan.io/tx/' + encodeURIComponent(origin.signature);
+    element(
+      header,
+      'small',
+      snapshot.model +
+        ' · research window ' +
+        snapshot.days +
+        ' days · calculation ' +
+        (snapshot.calculationVersion ?? 'legacy-unversioned'),
+    );
+  }
+  for (const receipt of snapshot.authorEvidence ?? [])
+    element(
+      header,
+      'p',
+      'Imported author record · revision ' +
+        receipt.revision +
+        ' · ' +
+        receipt.calculation +
+        ' · ' +
+        receipt.coverage.filter((c) => c.status === 'complete').length +
+        ' complete intervals reported by author. Independently completed here: ' +
+        snapshot.coverage.filter((c) => c.status === 'complete').length +
+        '.',
+    );
   const paymentPosition = events.findIndex((e) => e.id === payment.id);
   if (payment.kind === 'transfer') {
     const start = originIndex >= 0 && originIndex <= paymentPosition ? originIndex : 0;

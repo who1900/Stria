@@ -81,6 +81,23 @@ export function TransferResult({
       className={match ? 'transfer-result incident-transfer' : 'transfer-result'}
       aria-label={match ? 'Direct incident transfer' : 'Transfer attribution'}
     >
+      {s.authorEvidence
+        ?.flatMap((a) => a.coverage)
+        .filter((c) => c.checkedForEvent === event.id)
+        .map((c, i) => (
+          <small key={i}>
+            Author’s receipt · {short(c.address)} · slots {c.fromSlot}–{c.toSlot} · {c.status}.{' '}
+            {checks.some(
+              (v) =>
+                v.status === 'complete' &&
+                v.address === c.address &&
+                v.fromSlot === c.fromSlot &&
+                v.toSlot === c.toSlot,
+            )
+              ? 'Independently checked here.'
+              : 'Independent check pending.'}
+          </small>
+        ))}
       {match && (
         <>
           <b>Direct transfer to incident address</b>

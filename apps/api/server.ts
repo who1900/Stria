@@ -26,7 +26,13 @@ import { normalize } from '../../packages/core/normalize.js';
 import { evidenceHash } from '../../packages/core/evidence.js';
 import { parseSearch } from '../../packages/core/search.js';
 import { modelAllocations } from '../../packages/core/incidents.js';
-import { defaults, type Model, type Snapshot } from '../../packages/core/types.js';
+import {
+  walletWindowFor,
+  calculationVersion,
+  defaults,
+  type Model,
+  type Snapshot,
+} from '../../packages/core/types.js';
 const app = Fastify({
   trustProxy: process.env.STRIA_TRUSTED_PROXY || false,
   logger: {
@@ -178,6 +184,7 @@ app.get('/api/address-catalog/:address', async (req) => {
 });
 app.get('/api/health', async () => ({
   startedAt,
+  release: process.env.STRIA_RELEASE ?? 'development',
   catalogAddresses: catalogSize,
   reputation: reputationInfo(),
   ok: !!(await db.query('SELECT 1')).rowCount,
@@ -278,36 +285,53 @@ app.get('/api/traces/:id/bundle', async (req) => {
   const { revision } = z
     .object({ revision: z.coerce.number().int().positive().optional() })
     .parse(req.query);
-  const s = await getTrace((req.params as any).id, revision),
-    signatures = s.transactions.map((t) => t.signature),
-    raw = (
-      await db.query('SELECT payload FROM raw_transactions WHERE signature=ANY($1)', [signatures])
-    ).rows.map((r) => r.payload),
-    parsed = (
-      await db.query('SELECT payload FROM parsed_evidence WHERE signature=ANY($1)', [signatures])
-    ).rows.map((r) => r.payload);
-  for (const tx of s.transactions)
-    if (tx.source.startsWith('User-imported')) {
-      const row = (
-        await db.query('SELECT payload,parsed FROM imported_evidence WHERE hash=$1', [
-          tx.evidenceId ?? tx.hash,
-        ])
-      ).rows[0];
-      if (row) {
-        const i = raw.findIndex((r) => r.transaction?.signatures?.[0] === tx.signature);
-        if (i >= 0) raw.splice(i, 1);
-        raw.push(row.payload);
-        const pi = parsed.findIndex((r) => r.signature === tx.signature);
-        if (pi >= 0) parsed.splice(pi, 1);
-        if (row.parsed) parsed.push(row.parsed);
-      }
-    }
-  if (raw.length !== s.transactions.length)
-    throw fail(
-      'Some original responses are missing; cannot export a complete evidence bundle',
-      409,
-    );
-  return { format: 'stria-evidence', version: 1, snapshot: s, transactions: raw, parsed };
+  const s = await getTrace((req.params as any).id, revision);
+  const live = s.transactions
+    .filter((tx) => !tx.source.startsWith('User-imported'))
+    .map((tx) => tx.signature);
+  const rawBySig = new Map(
+    (
+      await db.query('SELECT signature,payload FROM raw_transactions WHERE signature=ANY($1)', [
+        live,
+      ])
+    ).rows.map((v) => [v.signature, v.payload]),
+  );
+  const parserBySig = new Map(
+    (
+      await db.query('SELECT signature,payload FROM parsed_evidence WHERE signature=ANY($1)', [
+        live,
+      ])
+    ).rows.map((v) => [v.signature, v.payload]),
+  );
+  const imports = s.transactions
+    .filter((tx) => tx.source.startsWith('User-imported'))
+    .map((t) => t.evidenceId ?? t.hash);
+  const imported = new Map(
+    (
+      await db.query('SELECT hash,payload,parsed FROM imported_evidence WHERE hash=ANY($1)', [
+        imports,
+      ])
+    ).rows.map((v) => [v.hash, v]),
+  );
+  const raw = [],
+    parsed = [];
+  for (const tx of s.transactions) {
+    const local = tx.source.startsWith('User-imported');
+    const original = local ? imported.get(tx.evidenceId ?? tx.hash) : undefined;
+    const value = local ? original?.payload : rawBySig.get(tx.signature);
+    if (!value || evidenceHash(value.result ?? value) !== tx.hash)
+      throw fail('Original response unavailable for this revision: ' + tx.signature, 409);
+    raw.push(value);
+    const supplement = local ? original?.parsed : parserBySig.get(tx.signature);
+    if (supplement) parsed.push(supplement);
+  }
+  return {
+    format: 'stria-evidence',
+    version: 1,
+    snapshot: { ...s, calculationVersion: s.calculationVersion ?? 'legacy-unversioned' },
+    transactions: raw,
+    parsed,
+  };
 });
 async function newTrace(
   req: FastifyRequest,
@@ -315,6 +339,7 @@ async function newTrace(
   title: string,
   coverage: Snapshot['coverage'] = [],
   walletAddress?: string,
+  imported?: Partial<Snapshot>,
 ) {
   const provider = new Provider(walletAddress ? 25 : 10);
   const cutoffSlot = transactions.reduce((n, t) => Math.max(n, t.slot), 0);
@@ -356,7 +381,12 @@ async function newTrace(
       updatedAt: new Date().toISOString(),
     })),
   );
-  s.prices = await provider.priceEvidence(transactions);
+  Object.assign(s, imported);
+  if (s.rootEventId && !transactions.some((t) => t.events.some((e) => e.id === s.rootEventId)))
+    throw fail('Imported origin does not match the normalized evidence');
+  s.calculationVersion = calculationVersion;
+  s.prices = imported?.prices ?? (await provider.priceEvidence(transactions));
+  if (imported) calculate(s);
   s.groups = coordination(s);
   return saveTrace(s, s.revision, workspace(req));
 }
@@ -599,7 +629,7 @@ app.post('/api/accounts/history', async (req) => {
 });
 app.get('/api/traces/:id/wallet-history', async (req) => {
   const s = await getTrace((req.params as { id: string }).id);
-  const window = s.coverage[0];
+  const window = walletWindowFor(s);
   if (!s.view.walletAddress || window?.address !== s.view.walletAddress)
     throw fail('No wallet history in this investigation.');
   return walletHistoryRows(window.address, window.toSlot, {
@@ -658,6 +688,57 @@ function walletHistoryRows(
   };
 }
 
+const nonnegative = z.number().int().nonnegative();
+const rawAmount = z.string().regex(/^\d+$/);
+const modelAmounts = z.object({ LIFO: rawAmount, FIFO: rawAmount, HAIRCUT: rawAmount });
+const receiptSchema = z
+  .object({
+    address: pubkey,
+    fromSlot: nonnegative,
+    toSlot: nonnegative,
+    status: z.enum(['complete', 'partial']),
+    scope: z.enum(['slot-interval', 'research-window']).optional(),
+    reason: z.string().max(2000),
+    provider: z.enum(['rpc', 'helius']).optional(),
+    cursor: z.string().max(2000).optional(),
+    checkedForEvent: z.string().max(256).optional(),
+    fromTime: nonnegative.optional(),
+    toTime: nonnegative.optional(),
+    transactions: nonnegative,
+    comparison: z
+      .object({
+        rootEventId: z.string().max(256),
+        rootAmount: rawAmount,
+        firstRevision: nonnegative,
+        lastRevision: nonnegative,
+        before: modelAmounts,
+        after: modelAmounts,
+        added: z.array(signature).max(5000),
+      })
+      .optional(),
+  })
+  .refine((c) => c.fromSlot <= c.toSlot);
+const authorSchema = z.object({
+  investigation: z.string().max(150),
+  revision: nonnegative,
+  calculation: z.string().max(100),
+  coverage: z.array(receiptSchema).max(20000),
+});
+const historySchema = z
+  .array(z.object({ eventId: z.string().max(256), amount: rawAmount, revision: nonnegative }))
+  .max(20000);
+const pricesSchema = z
+  .array(
+    z.object({
+      mint: z.string().max(100),
+      price: z.number().nonnegative().nullable(),
+      observedAt: nonnegative.nullable(),
+      requestedAt: nonnegative,
+      source: z.string().max(500),
+      status: z.enum(['available', 'stale', 'unavailable']),
+    }),
+  )
+  .max(100000);
 app.post('/api/import', async (req) => {
   const p = z
     .object({
@@ -666,6 +747,17 @@ app.post('/api/import', async (req) => {
       parsed: z.array(z.any()).max(5000).default([]),
       snapshot: z
         .object({
+          transactions: z
+            .array(z.object({ signature, hash: z.string().regex(/^[a-f0-9]{64}$/) }))
+            .max(5000)
+            .optional(),
+          id: z.string().max(150).optional(),
+          revision: nonnegative.optional(),
+          calculationVersion: z.string().max(100).optional(),
+          coverage: z.array(receiptSchema).max(20000).optional(),
+          authorEvidence: z.array(authorSchema).max(100).optional(),
+          originHistory: historySchema.optional(),
+          prices: pricesSchema.optional(),
           rootEventId: z.string().nullable(),
           rootAmount: z.string().regex(/^\d+$/),
           model: z.enum(['LIFO', 'FIFO', 'HAIRCUT']),
@@ -736,25 +828,40 @@ app.post('/api/import', async (req) => {
       ],
     );
   }
-  const s = await newTrace(req, normalized, p.snapshot?.title ?? p.title);
-  if (p.snapshot) {
-    const next = {
-      ...s,
-      ...p.snapshot,
-      view: p.snapshot.view ?? s.view,
-      days: p.snapshot.days ?? s.days,
-      labels: p.snapshot.labels ?? s.labels,
-      comments: p.snapshot.comments ?? s.comments,
-    };
+  if (new Set(normalized.map((t) => t.signature)).size !== normalized.length)
+    throw fail('Duplicate transaction in import');
+  const original = p.snapshot;
+  if (!original) return newTrace(req, normalized, p.title);
+  const {
+    id,
+    revision,
+    calculationVersion: engine,
+    coverage,
+    authorEvidence,
+    transactions: manifest,
+    ...settings
+  } = original;
+  if (manifest) {
+    const hashes = new Map(manifest.map((t) => [t.signature, t.hash]));
     if (
-      next.rootEventId &&
-      !next.transactions.some((t) => t.events.some((e) => e.id === next.rootEventId))
+      hashes.size !== manifest.length ||
+      hashes.size !== normalized.length ||
+      normalized.some((t) => hashes.get(t.signature) !== t.hash)
     )
-      throw fail('Imported origin does not match the normalized evidence');
-    calculate(next);
-    return saveTrace(next);
+      throw fail('Transaction hashes differ from the exported manifest.');
   }
-  return s;
+  const receipts = [...(authorEvidence ?? [])];
+  if (coverage?.length || !receipts.length)
+    receipts.push({
+      investigation: id ?? 'Imported investigation',
+      revision: revision ?? 0,
+      calculation: engine ?? 'legacy-unversioned',
+      coverage: coverage ?? [],
+    });
+  return newTrace(req, normalized, original.title, [], undefined, {
+    ...settings,
+    authorEvidence: receipts,
+  });
 });
 app.patch('/api/traces/:id', async (req) => {
   const p = z
@@ -776,6 +883,18 @@ app.patch('/api/traces/:id', async (req) => {
     !next.transactions.some((t) => t.events.some((e) => e.id === next.rootEventId))
   )
     throw fail('Origin event not found');
+  if (
+    next.rootEventId &&
+    (next.rootEventId !== s.rootEventId || next.rootAmount !== s.rootAmount)
+  ) {
+    const history = [...(s.originHistory ?? [])];
+    if (!history.length && s.rootEventId)
+      history.push({ eventId: s.rootEventId, amount: s.rootAmount, revision: s.revision });
+    next.originHistory = [
+      ...history,
+      { eventId: next.rootEventId, amount: next.rootAmount, revision: s.revision + 1 },
+    ];
+  }
   calculate(next);
   return saveTrace(next);
 });

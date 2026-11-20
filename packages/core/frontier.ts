@@ -13,6 +13,7 @@ export function discoverFrontier(
   const result = calculate(snapshot);
   const actions = new Map(snapshot.transactions.flatMap((t) => t.actions).map((a) => [a.id, a]));
   const stops = new Set<string>();
+  const boundaries = new Map<string, string>();
   const internalAccounts = new Set(
     snapshot.transactions.flatMap((t) => [
       ...t.events.filter((e) => e.kind === 'rent' || e.kind === 'wrap').map((e) => e.target),
@@ -32,20 +33,39 @@ export function discoverFrontier(
     for (const e of events) {
       const source = e.sourceOwner ?? e.source;
       const depth = depths.get(source);
-      if (depth === undefined || depth >= maxDepth || !visited.has(source)) continue;
+      if (depth === undefined || !visited.has(source)) continue;
+      const target = e.targetOwner ?? e.target;
+      if (depth >= maxDepth) {
+        if (!visited.has(target)) boundaries.set(target, 'Requested depth reached');
+        continue;
+      }
       const action = e.actionId ? actions.get(e.actionId) : undefined;
-      if (action?.bridge || action?.swap?.input.includes(e.id)) continue;
+      if (action?.bridge) {
+        boundaries.set(target, 'Bridge exit on Solana');
+        continue;
+      }
+      if (action?.swap?.input.includes(e.id)) {
+        boundaries.set(target, 'Swap input; proceeds follow the output asset');
+        continue;
+      }
       if (result.allocations[e.id].status === 'uncertain') {
+        boundaries.set(target, 'Attribution uncertain');
         stops.add('Some branches stopped at uncertain attribution');
         continue;
       }
       if (action?.kind === 'swap' && !action.swap) {
+        boundaries.set(target, 'Ambiguous swap');
         stops.add('Some branches stopped at an ambiguous swap boundary');
         continue;
       }
-      const target = e.targetOwner ?? e.target;
+
       if (!e.targetOwner && e.kind === 'transfer' && internalAccounts.has(target)) continue;
-      if (target.includes(':') || serviceBoundary(snapshot, target)) continue;
+      if (target.includes(':')) continue;
+      const service = serviceBoundary(snapshot, target);
+      if (service) {
+        boundaries.set(target, 'Known service · ' + service.label);
+        continue;
+      }
       if ((depths.get(target) ?? Infinity) > depth + 1) {
         depths.set(target, depth + 1);
         changed = true;
@@ -58,5 +78,6 @@ export function discoverFrontier(
       .map(([address, depth]) => ({ address, depth }))
       .sort((a, b) => a.depth - b.depth),
     stops,
+    boundaries,
   };
 }

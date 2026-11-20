@@ -56,6 +56,7 @@ import { parseSearch } from '../../../packages/core/search';
 import { Graph, allGraphEvents, contextEvents, eventList, fullResult } from './Graph';
 import { calculate } from '../../../packages/core/trace';
 import {
+  walletWindowFor,
   formatAmount,
   parseAmount,
   short,
@@ -212,6 +213,7 @@ function Inspector({
   onClose,
   onHide,
   onCurate,
+  stopReason,
   onFunding,
   historyControls,
   readonly,
@@ -224,6 +226,7 @@ function Inspector({
   onRoot: (e: Event) => void;
   onClose: () => void;
   onHide: (id: string) => void;
+  stopReason?: string;
   onCurate: (signature: string, only: boolean) => void;
   onFunding: (address: string) => void;
   historyControls: HistoryControls;
@@ -238,7 +241,10 @@ function Inspector({
       .flatMap((t) => t.actions)
       .find((a) => a.id === selection || a.id === e?.actionId),
     tx = s.transactions.find(
-      (t) => t.signature === e?.signature || t.signature === action?.signature,
+      (t) =>
+        t.signature === selection ||
+        t.signature === e?.signature ||
+        t.signature === action?.signature,
     );
   const leg = e && tx ? swapLegs(tx).get(e.id) : undefined;
   const swapAmount = (ids: string[]) =>
@@ -273,6 +279,7 @@ function Inspector({
         ),
     );
   useEffect(() => {
+    if (tx?.signature === selection) setTab('Sources & raw');
     setRaw(null);
     setRawError('');
   }, [selection]);
@@ -293,13 +300,16 @@ function Inspector({
                   : 'Transfer'
                 : action
                   ? action.protocol
-                  : (label?.label ?? 'Account')}
+                  : tx
+                    ? 'Transaction'
+                    : (label?.label ?? 'Account')}
           </h2>
         </div>
         <IconButton label="Close inspector" onClick={onClose}>
           <X size={18} />
         </IconButton>
       </div>
+      {stopReason && <p className="notice">Branch boundary · {stopReason}</p>}
       {tx && !readonly && (
         <div className="curation-actions">
           <button onClick={() => onCurate(tx.signature, false)}>Hide transaction</button>
@@ -463,7 +473,12 @@ function Inspector({
                       </a>
                     )}
                     <p>Recipient: {action.bridge.recipient ?? 'Not available'}</p>
-                    <p>Solana execution recorded. Destination evidence is separate.</p>
+                    <p>
+                      Solana execution recorded.{' '}
+                      {action.protocol === 'deBridge DLN'
+                        ? 'Check the destination receipt separately.'
+                        : 'Destination receipt lookup is unavailable for this bridge.'}
+                    </p>
                     {!readonly && action.protocol === 'deBridge DLN' && (
                       <BridgeReceipt key={action.id} action={action} traceId={s.id} />
                     )}
@@ -471,6 +486,11 @@ function Inspector({
                 )}
                 <pre>{JSON.stringify(action.args, null, 2)}</pre>
               </>
+            ) : tx ? (
+              <p>
+                {tx.failed ? 'Failed transaction' : 'Recorded transaction'} · slot {tx.slot}{' '}
+                <CopyValue value={tx.signature} />
+              </p>
             ) : (
               <>
                 <CopyValue value={selection} />
@@ -1233,8 +1253,20 @@ export function App() {
   const proceedsAddress = proceedsOwners.size === 1 ? [...proceedsOwners][0] : undefined;
   const walletOverview = !!s?.view.walletAddress && !s.rootEventId && !s.view.focusEvents?.length;
   const [walletPageSize, setWalletPageSize] = useState(20);
-  const walletWindow =
-    s?.coverage[0]?.address === s?.view.walletAddress ? s?.coverage[0] : undefined;
+  const walletWindow = s ? walletWindowFor(s) : undefined;
+  const originEvent = useMemo(
+    () => s?.transactions.flatMap((t) => t.events).find((e) => e.id === s.rootEventId),
+    [s?.transactions, s?.rootEventId],
+  );
+  const unknownPrices = useMemo(
+    () =>
+      walletOverview && s && s.view.minimumUsd
+        ? walletTransfers(s).filter(
+            (e) => usdValue(s, e) === null && !s.view.hiddenTransactions?.includes(e.signature),
+          ).length
+        : 0,
+    [walletOverview, s],
+  );
   const current = events[step],
     activeJob = jobs.find((j) => ['queued', 'running'].includes(j.state)),
     latestJob = jobs[0];
@@ -1544,6 +1576,18 @@ export function App() {
               )}
             </div>
           </div>
+          {originEvent && (
+            <section className="wallet-scope" aria-label="Active attribution source">
+              <button onClick={() => setModal('sourceHistory')}>
+                Source ·{' '}
+                {formatAmount(s.rootAmount, originEvent.asset.decimals, originEvent.asset.decimals)}{' '}
+                {originEvent.asset.symbol} · {short(originEvent.signature, 8)}
+              </button>
+              {!!s.authorEvidence?.length && (
+                <button onClick={() => setModal('sourceHistory')}>Imported evidence</button>
+              )}
+            </section>
+          )}
           {walletOverview && walletWindow && (
             <section className="wallet-scope" aria-label="Wallet activity">
               <div aria-live="polite">
@@ -1556,7 +1600,9 @@ export function App() {
                       ' – ' +
                       new Date(walletWindow.toTime * 1000).toISOString().slice(0, 10) +
                       ' UTC · '
-                    : 'Latest '}
+                    : s.authorEvidence?.length
+                      ? 'Imported · '
+                      : 'Latest '}
                   {walletWindow.transactions} wallet transactions checked
                 </span>
                 {!readonly && (
@@ -1579,6 +1625,19 @@ export function App() {
                 </button>
               </div>
               <div>
+                {unknownPrices > 0 && (
+                  <button
+                    aria-pressed={!!s.view.showUnpriced}
+                    onClick={() => {
+                      setView({ showUnpriced: !s.view.showUnpriced });
+                      setStep(0);
+                      setProgress(1);
+                      setPlaying(false);
+                    }}
+                  >
+                    {s.view.showUnpriced ? 'Hide' : 'Show'} {unknownPrices} unpriced
+                  </button>
+                )}
                 {!readonly &&
                   (walletWindow.cursor ? (
                     <>
@@ -1599,7 +1658,9 @@ export function App() {
                       </button>
                     </>
                   ) : (
-                    <span>End of available history</span>
+                    <span>
+                      {s.authorEvidence?.length ? 'Imported history' : 'End of available history'}
+                    </span>
                   ))}
                 {s.view.walletAddress && !readonly && (
                   <button
@@ -2058,6 +2119,10 @@ export function App() {
                     setView({ hidden: [...s.view.hidden, id] });
                     setSelection('');
                   }}
+                  stopReason={
+                    jobs.find((j) => j.kind === 'trace' && j.progress?.boundaries?.[selection])
+                      ?.progress.boundaries[selection]
+                  }
                   onCurate={(signature, only) => {
                     if (!only) return hideTransaction(signature);
                     const hidden = s.transactions
@@ -2117,6 +2182,7 @@ export function App() {
               {
                 period: 'Open wallet activity by date',
                 curate: 'Transactions hidden from this view',
+                sourceHistory: 'Attribution sources and evidence',
                 wallet: 'Wallet transactions',
                 origin: 'Choose an origin',
                 root: 'Start tracing',
@@ -2303,13 +2369,64 @@ export function App() {
               ))}
             </>
           )}
+          {modal === 'sourceHistory' && s && (
+            <>
+              {(s.originHistory?.length
+                ? s.originHistory
+                : originEvent
+                  ? [{ eventId: originEvent.id, amount: s.rootAmount, revision: s.revision }]
+                  : []
+              ).map((entry, i) => {
+                const event = s.transactions
+                  .flatMap((t) => t.events)
+                  .find((e) => e.id === entry.eventId);
+                return (
+                  event && (
+                    <p key={i}>
+                      Revision {entry.revision} ·{' '}
+                      {formatAmount(entry.amount, event.asset.decimals, event.asset.decimals)}{' '}
+                      {event.asset.symbol} ·{' '}
+                      <a
+                        href={'https://solscan.io/tx/' + event.signature}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        {short(event.sourceOwner ?? event.source)} →{' '}
+                        {short(event.targetOwner ?? event.target)}
+                      </a>
+                    </p>
+                  )
+                );
+              })}
+              {s.authorEvidence?.map((a, i) => (
+                <section key={i}>
+                  <h3>Author’s record · revision {a.revision}</h3>
+                  <p>
+                    {a.calculation} · {a.coverage.length} recorded intervals
+                  </p>
+                  {a.coverage.map((c, j) => (
+                    <p key={j}>
+                      {short(c.address)} · slots {c.fromSlot}–{c.toSlot} · {c.status} (author)
+                    </p>
+                  ))}
+                </section>
+              ))}
+              {!!s.authorEvidence?.length && (
+                <p>
+                  Independent checks in this workspace:{' '}
+                  {s.coverage.filter((c) => c.status === 'complete').length}. Historical valuations
+                  come from the imported file.
+                </p>
+              )}
+            </>
+          )}
           {modal === 'wallet' && wallet && (
             <>
               <p className="muted">
                 <RiskLabels address={wallet.address} index={wallet.addressWarnings} />
                 {wallet.accountNames?.[wallet.address] ?? short(wallet.address, 10)} · Choose a
-                transaction to open its graph. All loaded transactions, including amounts below the
-                graph minimum. Newest first · UTC.
+                transaction to inspect on this map. All loaded transactions, including amounts below
+                the graph minimum. Newest first · UTC.
               </p>
               {!readonly && s && (
                 <div className="curation-actions">
@@ -2398,7 +2515,17 @@ export function App() {
                       )}
                       <button
                         disabled={busy}
-                        onClick={() => void run(() => openTransaction(tx.signature))}
+                        onClick={() => {
+                          if (!s) return;
+                          const idx = events.findIndex(
+                            (e) => e.signature === tx.signature && e.kind === 'transfer',
+                          );
+                          setPlaying(false);
+                          setProgress(1);
+                          if (idx >= 0) setStep(idx);
+                          setSelection(idx >= 0 ? events[idx].id : tx.signature);
+                          setModal('');
+                        }}
                       >
                         <div>
                           {first ? (
@@ -2637,7 +2764,9 @@ export function App() {
                 disabled={busy || !!activeJob || (useBranchOrigin && !followOrigin)}
               >
                 <GitBranch size={16} />
-                Extend map
+                {useBranchOrigin && s.rootEventId && s.rootEventId !== followOrigin?.id
+                  ? 'Switch source and extend map'
+                  : 'Extend map'}
               </button>
             </form>
           )}
@@ -2941,7 +3070,7 @@ export function App() {
             <>
               <p className="muted">
                 A link includes this revision, model, graph settings and comments. Anyone with the
-                link can read it.
+                link can read it, including the underlying evidence for hidden transfers.
               </p>
               <button className="secondary full" onClick={() => setModal('export')}>
                 <Download size={16} />
@@ -3015,6 +3144,12 @@ export function App() {
               </p>
               {activeJob?.kind === 'trace' && (
                 <p>Trace in progress. HTML and JSON use saved revision {s.revision}.</p>
+              )}
+              {format === 'json' && (
+                <p>
+                  Evidence JSON includes all loaded transactions, including hidden ones, addresses
+                  and notes.
+                </p>
               )}
               <label>
                 Format

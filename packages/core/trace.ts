@@ -72,10 +72,10 @@ export function calculate(
   let started = false,
     stop = false;
   const sorted = ordered(snapshot.transactions);
+  const slotCounts = new Map<number, number>();
+  for (const tx of sorted) slotCounts.set(tx.slot, (slotCounts.get(tx.slot) ?? 0) + 1);
   const ambiguousSlots = new Set(
-    sorted
-      .filter((t) => t.index === null && sorted.filter((x) => x.slot === t.slot).length > 1)
-      .map((t) => t.slot),
+    sorted.filter((t) => t.index === null && slotCounts.get(t.slot)! > 1).map((t) => t.slot),
   );
   for (const tx of sorted) {
     if (tx.slot < root.slot) continue;

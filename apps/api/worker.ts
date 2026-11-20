@@ -41,6 +41,8 @@ async function trace(id: string) {
     total = 0,
     fetchedAddresses = 0,
     reason = '';
+  let boundaries = new Map<string, string>();
+  let lastAddress = p.address;
   const deadline = Date.now() + (p.maxSeconds ?? 180) * 1000,
     stops = new Set<string>();
   await updateJob(id, 'running', { phase: 'Fetching history', pages: 0, requests: 0 });
@@ -54,6 +56,7 @@ async function trace(id: string) {
       break;
     }
     const node = frontier.shift()!;
+    lastAddress = node.address;
     if (visited.has(node.address) || node.address.startsWith('system:')) continue;
     visited.add(node.address);
     const stop = serviceBoundary(s, node.address);
@@ -163,9 +166,11 @@ async function trace(id: string) {
       p.depth,
     );
     frontier = discovered.frontier;
+    boundaries = discovered.boundaries;
     stops.clear();
     discovered.stops.forEach((reason) => stops.add(reason));
   }
+  if (reason) boundaries.set(lastAddress, reason);
   if (!reason) {
     if (s.coverage.some((c) => visited.has(c.address) && c.status === 'partial'))
       stops.add('Some account history windows remain partial');
@@ -190,6 +195,7 @@ async function trace(id: string) {
     id,
     reason ? (reason.includes('Cancelled') ? 'cancelled' : 'partial') : 'completed',
     {
+      boundaries: Object.fromEntries(boundaries),
       phase: reason || 'Trace complete within requested depth',
       pages,
       requests: provider.calls,
@@ -200,7 +206,7 @@ async function trace(id: string) {
     reason || null,
   );
 }
-await boss.work<{ id: string }>('trace', { localConcurrency: 1 }, async (jobs) => {
+await boss.work<{ id: string }>('trace', { localConcurrency: 2 }, async (jobs) => {
   for (const job of jobs) {
     try {
       await trace(job.data.id);
