@@ -1,4 +1,5 @@
 import type { Snapshot } from '../../packages/core/types.js';
+import { swapProceedsAtAuthority } from '../../packages/core/swap-proceeds.js';
 import { serviceBoundary } from '../../packages/core/entities.js';
 import { migrate, db, getTrace, saveTrace, updateJob } from './store.js';
 import { boss, startQueue } from './queue.js';
@@ -34,15 +35,17 @@ async function trace(id: string) {
   await db.query('UPDATE jobs SET params=$2 WHERE id=$1', [id, JSON.stringify(p)]);
   const endTime = root.time === null ? undefined : root.time + p.days * 86400;
   const added = new Map<string, Snapshot['transactions'][number]>();
-  let frontier: { address: string; depth: number }[] = [{ address: p.address, depth: 1 }];
+  const proceeds = swapProceedsAtAuthority(s, p.address);
+  const startAddress = proceeds?.owner ?? p.address;
+  let frontier: { address: string; depth: number }[] = [{ address: startAddress, depth: 1 }];
   const visited = new Set<string>(),
-    depths = new Map<string, number>([[p.address, 1]]);
+    depths = new Map<string, number>([[startAddress, 1]]);
   let pages = 0,
     total = 0,
     fetchedAddresses = 0,
     reason = '';
   let boundaries = new Map<string, string>();
-  let lastAddress = p.address;
+  let lastAddress = startAddress;
   const deadline = Date.now() + (p.maxSeconds ?? 180) * 1000,
     stops = new Set<string>();
   await updateJob(id, 'running', { phase: 'Fetching history', pages: 0, requests: 0 });
@@ -60,7 +63,7 @@ async function trace(id: string) {
     if (visited.has(node.address) || node.address.startsWith('system:')) continue;
     visited.add(node.address);
     const stop = serviceBoundary(s, node.address);
-    if (stop && node.address !== p.address) continue;
+    if (stop && node.address !== startAddress) continue;
     const previous = s.coverage.find(
       (c) =>
         c.scope === 'research-window' &&
@@ -170,6 +173,8 @@ async function trace(id: string) {
     stops.clear();
     discovered.stops.forEach((reason) => stops.add(reason));
   }
+  if (proceeds)
+    boundaries.set(p.address, proceeds.protocol + ' swap output received by ' + proceeds.owner);
   if (reason) boundaries.set(lastAddress, reason);
   if (!reason) {
     if (s.coverage.some((c) => visited.has(c.address) && c.status === 'partial'))
@@ -196,6 +201,7 @@ async function trace(id: string) {
     reason ? (reason.includes('Cancelled') ? 'cancelled' : 'partial') : 'completed',
     {
       boundaries: Object.fromEntries(boundaries),
+      ...(proceeds ? { proceeds } : {}),
       phase: reason || 'Trace complete within requested depth',
       pages,
       requests: provider.calls,

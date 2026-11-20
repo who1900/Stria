@@ -1,3 +1,4 @@
+import { swapProceedsAtAuthority } from '../../../packages/core/swap-proceeds';
 import { swapAccounts, swapLegs } from './swap-legs';
 import { usdValue } from '../../../packages/core/valuation';
 import { walletTransfers } from './Graph';
@@ -1252,7 +1253,15 @@ export function App() {
       .filter((e) => seedSwap?.swap?.output.includes(e.id))
       .map((e) => e.targetOwner ?? e.target),
   );
-  const proceedsAddress = proceedsOwners.size === 1 ? [...proceedsOwners][0] : undefined;
+  const routed = useMemo(
+    () =>
+      modal === 'trace' && s && !useBranchOrigin
+        ? swapProceedsAtAuthority(s, expandAddress, fullResult(s))
+        : undefined,
+    [modal, s, expandAddress, useBranchOrigin],
+  );
+  const proceedsAddress =
+    routed?.owner ?? (proceedsOwners.size === 1 ? [...proceedsOwners][0] : undefined);
   const walletOverview = !!s?.view.walletAddress && !s.rootEventId && !s.view.focusEvents?.length;
   const [walletPageSize, setWalletPageSize] = useState(20);
   const walletWindow = s ? walletWindowFor(s) : undefined;
@@ -1943,7 +1952,9 @@ export function App() {
                         <span>
                           {latestJob.kind === 'export'
                             ? 'Download your saved replay.'
-                            : `${latestJob.progress?.transactions ?? s.transactions.length} transactions / ${latestJob.progress?.addresses ?? 0} accounts checked.`}
+                            : latestJob.progress?.proceeds
+                              ? `${latestJob.progress.proceeds.protocol} swap output followed to ${short(latestJob.progress.proceeds.owner)}.`
+                              : `${latestJob.progress?.transactions ?? s.transactions.length} transactions / ${latestJob.progress?.addresses ?? 0} accounts checked.`}
                         </span>
                       </div>
                       {latestJob.artifact ? (
@@ -2682,7 +2693,7 @@ export function App() {
                   } else if (dirty || s.days !== windowDays || s.view.focusEvents?.length)
                     trace = await save({ days: windowDays, view: continuationView(s) });
                   await post('/traces/' + trace.id + '/expand', {
-                    address: proceedsAddress ?? expandAddress,
+                    address: routed ? expandAddress : (proceedsAddress ?? expandAddress),
                     depth,
                     maxCalls: 150,
                     maxTransactions: 1500,
@@ -2736,7 +2747,8 @@ export function App() {
                 ))}
               {proceedsAddress && (
                 <p className="notice">
-                  {seedSwap?.protocol} swap input. Follow the output at {short(proceedsAddress)}.
+                  {routed?.protocol ?? seedSwap?.protocol} swap input. Follow the output at{' '}
+                  {short(proceedsAddress)}.
                 </p>
               )}
               <label htmlFor="depth">Depth</label>
