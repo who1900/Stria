@@ -36,8 +36,18 @@ healthy(){
   [ "$(docker inspect stria-worker-1 --format '{{.State.Running}}')" = true ] &&
   python3 deploy/check-live.py "$3"
 }
+verify_candidate(){
+  healthy "$new_id" "$new_id" "$revision" || return 1
+  # An operator can arm one post-switch failure for this exact commit on the host.
+  marker="$home_dir/.rollback-drill-$revision"
+  if [ -f "$marker" ]; then
+    rm -f "$marker" || return 1
+    echo "Rollback drill: candidate $revision served over HTTPS; rejecting after switch." >&2
+    return 1
+  fi
+}
 mv "$compose_tmp" "$home_dir/compose.yaml"
-if compose up -d --no-build --wait --wait-timeout 180 api worker && healthy "$new_id" "$new_id" "$revision"; then
+if compose up -d --no-build --wait --wait-timeout 180 api worker && verify_candidate; then
   rm -f "$backup"
   echo "Released and verified $revision"
 else
