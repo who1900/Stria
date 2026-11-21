@@ -1,25 +1,47 @@
 #!/bin/sh
-# Run from the extracted git archive on the Stria host.
+# Run from a checkout of the source commit on the Stria host.
 set -eu
 revision=${1:?pass the full source commit}
 home_dir=${2:-/opt/stria}
 case "$revision" in *[!0-9a-f]*|'') exit 2;; esac
-[ "${#revision}" -eq 40 ]
+[ "${#revision}" -eq 40 ] || exit 2
+compose(){ docker compose --project-directory "$home_dir" -f "$home_dir/compose.yaml" "$@"; }
 image="stria-local:$revision"
 docker build -f deploy/Dockerfile --build-arg "STRIA_RELEASE=$revision" -t "$image" .
 previous=$(docker inspect stria-api-1 --format '{{.Image}}')
-backup_tag="stria-local:before-$revision"
-docker tag "$previous" "$backup_tag"
-running=$(docker compose --project-directory "$home_dir" -f "$home_dir/compose.yaml" exec -T db psql -U stria -Atc "select count(*) from jobs where state='running'")
-[ "$running" = 0 ] || { echo "Active tasks: $running. Retry after they finish."; exit 3; }
-apply_image(){
-  sed "s|\${STRIA_IMAGE:-stria-local:production}|$1|g" deploy/compose.yaml > "$home_dir/compose.release.tmp"
-  mv "$home_dir/compose.release.tmp" "$home_dir/compose.yaml"
-  docker compose --project-directory "$home_dir" -f "$home_dir/compose.yaml" up -d --no-build --wait api worker
+previous_worker=$(docker inspect stria-worker-1 --format '{{.Image}}')
+prior_release=$(docker inspect stria-api-1 --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+new_id=$(docker image inspect "$image" --format '{{.Id}}')
+docker tag "$previous" "stria-local:before-$revision"
+backup=$(mktemp "$home_dir/compose.previous.XXXXXX")
+cp -p "$home_dir/compose.yaml" "$backup"
+compose_tmp=$(mktemp "$home_dir/compose.next.XXXXXX")
+trap 'rm -f "$compose_tmp"' EXIT
+sed "s|\${STRIA_IMAGE:-stria-local:production}|$image|g" deploy/compose.yaml > "$compose_tmp"
+# Existing investigators can finish before the worker is replaced.
+for attempt in $(seq 1 61); do
+  running=$(compose exec -T db psql -U stria -Atc "select count(*) from jobs where state='running'")
+  [ "$running" = 0 ] && break
+  [ "$attempt" -lt 61 ] || { echo "Active tasks: $running. Release deferred." >&2; exit 3; }
+  sleep 10
+done
+healthy(){
+  [ "$(docker inspect stria-api-1 --format '{{.Image}}')" = "$1" ] &&
+  [ "$(docker inspect stria-worker-1 --format '{{.Image}}')" = "$2" ] &&
+  [ "$(docker inspect stria-worker-1 --format '{{.State.Running}}')" = true ] &&
+  python3 deploy/check-live.py "$3"
 }
-if apply_image "$image" && docker exec stria-api-1 node -e "fetch('http://127.0.0.1:4310/api/health').then(r=>r.json()).then(x=>process.exit(x.release==='$revision'&&x.ok?0:1)).catch(()=>process.exit(1))"; then
-  echo "Released $revision. Rollback image: $backup_tag"
+mv "$compose_tmp" "$home_dir/compose.yaml"
+if compose up -d --no-build --wait --wait-timeout 180 api worker && healthy "$new_id" "$new_id" "$revision"; then
+  rm -f "$backup"
+  echo "Released and verified $revision"
 else
-  apply_image "$backup_tag"
+  echo 'Deployment failed. Restoring previous compose configuration.' >&2
+  mv "$backup" "$home_dir/compose.yaml"
+  if compose up -d --no-build --wait --wait-timeout 180 api worker && healthy "$previous" "$previous_worker" "$prior_release"; then
+    echo "Rollback verified: $prior_release" >&2
+  else
+    echo 'Rollback did not pass verification. Inspect api, worker and public HTTPS.' >&2
+  fi
   exit 1
 fi

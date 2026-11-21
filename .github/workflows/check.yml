@@ -1,4 +1,4 @@
-name: Check
+name: Check and deploy
 on: [push, pull_request]
 permissions:
   contents: read
@@ -14,3 +14,31 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+
+  deploy:
+    name: Deploy Stria
+    needs: core
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    concurrency:
+      group: stria-production
+      cancel-in-progress: false
+    steps:
+      - name: Release tested commit on Contabo
+        shell: bash
+        env:
+          DEPLOY_KEY: ${{ secrets.STRIA_DEPLOY_KEY }}
+          HOST_KEY: ${{ vars.STRIA_DEPLOY_KNOWN_HOST }}
+          REPO_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$dir/key"
+          printf '%s\n' "$HOST_KEY" > "$dir/known_hosts"
+          printf '%s\n' "$REPO_TOKEN" | ssh -i "$dir/key" -o BatchMode=yes \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$dir/known_hosts" -o ServerAliveInterval=20 \
+            root@161.97.126.166 "release $GITHUB_SHA"
