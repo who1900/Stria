@@ -15,6 +15,7 @@ export async function migrate(pool = db) {
     );
   await pool.query(`
     CREATE TABLE IF NOT EXISTS traces(id text PRIMARY KEY,title text NOT NULL,latest integer NOT NULL,created_at timestamptz NOT NULL DEFAULT now());
+    ALTER TABLE traces ADD COLUMN IF NOT EXISTS trashed_at timestamptz;
     CREATE TABLE IF NOT EXISTS revisions(trace_id text REFERENCES traces(id),revision integer NOT NULL,snapshot jsonb NOT NULL,created_at timestamptz DEFAULT now(),PRIMARY KEY(trace_id,revision));
     CREATE TABLE IF NOT EXISTS raw_transactions(signature text PRIMARY KEY,payload jsonb NOT NULL,source text NOT NULL,fetched_at timestamptz DEFAULT now());
     CREATE TABLE IF NOT EXISTS parsed_evidence(signature text PRIMARY KEY,payload jsonb NOT NULL,fetched_at timestamptz DEFAULT now());
@@ -75,7 +76,11 @@ export async function saveTrace(
       throw Object.assign(new Error('Investigation changed. Reload before saving.'), {
         statusCode: 409,
       });
-    const next = { ...withCatalog(s), revision: row.rowCount ? expected + 1 : 1 };
+    const next = {
+      ...withCatalog(s),
+      savedAt: new Date().toISOString(),
+      revision: row.rowCount ? expected + 1 : 1,
+    };
     if (!row.rowCount)
       await client.query('INSERT INTO traces(id,title,latest,workspace) VALUES($1,$2,$3,$4)', [
         s.id,

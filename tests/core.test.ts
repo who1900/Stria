@@ -1,3 +1,4 @@
+import { findConnections } from '../packages/core/connections.js';
 import {
   directIncident,
   incidentAddress,
@@ -472,4 +473,22 @@ test('History verification recomputes all models after a missing outflow and ref
     ['0', '50', '12'],
   );
   assert.ok(results().every((a) => a.status === 'calculated' && !a.historyGap));
+});
+
+test('Connection search respects chronological direction and distinguishes shared recipients', () => {
+  const records = [
+    event('early', 'B', 'C', '8', 1),
+    event('first', 'A', 'B', '10', 2),
+    event('later', 'B', 'C', '6', 3),
+    event('other', 'D', 'B', '4', 4),
+  ];
+  const s = snapshot(records.map((e) => tx([e])));
+  assert.deepEqual(
+    findConnections(s, ['A', 'B', 'C'], true, 0, 10).routes.map((r) => r.events.map((e) => e.id)),
+    [['first', 'later']],
+  );
+  const shared = findConnections(s, ['D', 'A'], false, 0, 10);
+  assert.equal(shared.routes.length, 0);
+  assert.equal(shared.common[0][0], 'B');
+  assert.equal(findConnections(s, ['A', 'C'], true, 0, 2).routes.length, 0);
 });

@@ -1,3 +1,4 @@
+import { Connections } from './Connections';
 import { swapProceedsAtAuthority } from '../../../packages/core/swap-proceeds';
 import { swapAccounts, swapLegs } from './swap-legs';
 import { usdValue } from '../../../packages/core/valuation';
@@ -262,14 +263,18 @@ function Inspector({
     () => (e ? fullResult(s) : calculate(s, events[Math.min(step, events.length - 1)]?.id)),
     [s, step, e],
   );
-  const related = e
-    ? [e]
-    : events.filter(
-        (e) =>
-          (e.sourceOwner ?? e.source) === selection ||
-          (e.targetOwner ?? e.target) === selection ||
-          e.actionId === selection,
-      );
+  const [newest, sortNewest] = useState(false),
+    [whole, allEvents] = useState(false);
+  const related = whole
+    ? events
+    : e
+      ? [e]
+      : events.filter(
+          (e) =>
+            (e.sourceOwner ?? e.source) === selection ||
+            (e.targetOwner ?? e.target) === selection ||
+            e.actionId === selection,
+        );
   const swapEvidence = swapAccounts(s.transactions).get(selection);
   const label = accountLabel(s, selection),
     balances = result.balances.filter(
@@ -632,8 +637,21 @@ function Inspector({
         )}
         {tab === 'Timeline' && (
           <>
+            <label>
+              <select
+                aria-label="Timeline scope"
+                value={whole ? 'all' : 'selection'}
+                onChange={(e) => allEvents(e.target.value === 'all')}
+              >
+                <option value="selection">Selection</option>
+                <option value="all">Whole map</option>
+              </select>
+            </label>
+            <button onClick={() => sortNewest(!newest)}>
+              {newest ? 'Newest first' : 'Oldest first'}
+            </button>
             <p className="muted">{related.length} loaded events</p>
-            {related.map((event) => (
+            {(newest ? [...related].reverse() : related).map((event) => (
               <button
                 key={event.id}
                 className={`timeline-event ${events[step]?.id === event.id ? 'current' : ''}`}
@@ -777,6 +795,19 @@ export function App() {
     [error, setError] = useState(''),
     [taskStatusError, setTaskStatusError] = useState(''),
     [message, setMessage] = useState('');
+  const [editing, setEditing] = useState(false),
+    [linkSeeds, setLinkSeeds] = useState<string[]>([]),
+    [trash, setTrash] = useState(false),
+    [saving, setSaving] = useState(false);
+  const undoStack = useRef<Snapshot['view'][]>([]),
+    redoStack = useRef<Snapshot['view'][]>([]);
+  const [boardVersion, touchBoard] = useState(0);
+  const pendingDownload = useRef(new Set<string>());
+  useEffect(() => {
+    setEditing(false);
+    undoStack.current = [];
+    redoStack.current = [];
+  }, [s?.id]);
   const [selection, setSelection] = useState(''),
     [modal, setModal] = useState(''),
     [recent, setRecent] = useState<any[]>([]),
@@ -1071,15 +1102,10 @@ export function App() {
     },
     [s?.days],
   );
-  const move = useCallback((id: string, x: number, y: number) => {
-    setS((v) =>
-      v ? { ...v, view: { ...v.view, positions: { ...v.view.positions, [id]: { x, y } } } } : null,
-    );
-    setDirty(true);
-  }, []);
   const manual = useCallback(() => setFollow(false), []);
   async function save(p: Record<string, unknown> = {}) {
     if (!s) throw new Error('Open an investigation');
+    if (saving) throw new Error('Saving the map. Try again when saving completes.');
     if (jobs.some((j) => j.kind === 'trace' && ['queued', 'running'].includes(j.state)))
       throw new Error('Wait for tracing to finish before saving. Your local edits are retained.');
     const { snapshot: latest } = await api<{ snapshot: Snapshot }>('/traces/' + s.id);
@@ -1128,9 +1154,123 @@ export function App() {
     }
     setDirty(true);
   };
+  function boardChange(p: Partial<Snapshot['view']>) {
+    if (!s || readonly) return;
+    undoStack.current = [...undoStack.current.slice(-39), s.view];
+    redoStack.current = [];
+    setView(p);
+    touchBoard((v) => v + 1);
+  }
+  function undoBoard(redo = false) {
+    const stack = redo ? redoStack : undoStack,
+      other = redo ? undoStack : redoStack;
+    const view = stack.current.pop();
+    if (!s || !view) return;
+    other.current.push(s.view);
+    setS({ ...s, view });
+    setDirty(true);
+    touchBoard((v) => v + 1);
+  }
+  useEffect(() => {
+    if (!editing) return;
+    const handle = (e: KeyboardEvent) => {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === 'z' &&
+        !(e.target as HTMLElement).closest('textarea,input,[contenteditable]')
+      ) {
+        e.preventDefault();
+        undoBoard(e.shiftKey);
+      }
+    };
+    window.addEventListener('keydown', handle);
+    return () => window.removeEventListener('keydown', handle);
+  }, [editing, s]);
+  useEffect(() => {
+    if (
+      !boardVersion ||
+      !dirty ||
+      !s ||
+      readonly ||
+      busy ||
+      saving ||
+      jobs.some((j) => j.kind === 'trace' && ['queued', 'running'].includes(j.state))
+    )
+      return;
+    const local = s;
+    const timer = setTimeout(async () => {
+      setSaving(true);
+      try {
+        const next = await api<Pick<Snapshot, 'revision' | 'savedAt' | 'comments'>>(
+          '/traces/' + local.id + '?receipt=1',
+          {
+            method: 'PATCH',
+            body: JSON.stringify({
+              revision: local.revision,
+              title: local.title,
+              view: local.view,
+            }),
+          },
+        );
+        if (draft.current.s?.id === local.id) {
+          if (draft.current.s === local) {
+            setS({ ...local, ...next });
+            setDirty(false);
+            touchBoard(0);
+          } else
+            setS((v) =>
+              v && v.id === local.id ? { ...v, revision: next.revision, savedAt: next.savedAt } : v,
+            );
+        }
+      } catch (e) {
+        setError(String(e));
+        touchBoard(0);
+      } finally {
+        setSaving(false);
+      }
+    }, 750);
+    return () => clearTimeout(timer);
+  }, [
+    s,
+    dirty,
+    boardVersion,
+    busy,
+    saving,
+    readonly,
+    jobs.some((j) => j.kind === 'trace' && ['queued', 'running'].includes(j.state)),
+  ]);
+  function downloadArtifact(id: string) {
+    const a = document.createElement('a');
+    a.href = '/api/artifacts/' + id;
+    a.download = '';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+  useEffect(() => {
+    for (const j of jobs)
+      if (j.artifact && pendingDownload.current.delete(j.id)) downloadArtifact(j.artifact);
+  }, [jobs]);
+  async function png() {
+    if (!s) return;
+    const saved = await save();
+    const j = await post('/traces/' + saved.id + '/export', {
+      format: 'png',
+      revision: saved.revision,
+      width: 1600,
+      height: 900,
+    });
+    pendingDownload.current.add(j.id);
+    setJobs(await api('/traces/' + saved.id + '/jobs'));
+    setMessage('Preparing PNG…');
+  }
+  const findLinks = (addresses: string[] = []) => {
+    setLinkSeeds(addresses);
+    setModal('connections');
+  };
   function hideTransaction(signature: string) {
     if (!s || readonly) return;
-    setView({
+    boardChange({
       hiddenTransactions: [...new Set([...(s.view.hiddenTransactions ?? []), signature])],
     });
     setSelection('');
@@ -1480,6 +1620,9 @@ export function App() {
               </button>
             </div>
           </form>
+          <button className="link" onClick={() => findLinks()}>
+            Find connection
+          </button>
           {busy && <p role="status">Opening investigation…</p>}
         </main>
       ) : (
@@ -1552,6 +1695,22 @@ export function App() {
                     <GitBranch size={15} />
                     Auto-trace
                   </button>
+                  <div className="case-actions">
+                    <button aria-pressed={editing} onClick={() => setEditing(!editing)}>
+                      {editing ? 'Finish editing' : 'Edit map'}
+                    </button>
+                    <button
+                      disabled={saving || dirty}
+                      title={dirty ? 'Save changes before searching' : undefined}
+                      onClick={() => findLinks()}
+                    >
+                      Find connection
+                    </button>
+                    <button onClick={() => setModal('export')}>Export</button>
+                    <button disabled={busy || saving || !!activeJob} onClick={() => run(png)}>
+                      PNG
+                    </button>
+                  </div>
                   <IconButton
                     label="Save investigation"
                     onClick={() =>
@@ -1560,7 +1719,7 @@ export function App() {
                         setMessage('Revision saved');
                       })
                     }
-                    disabled={busy || syncingTrace || activeJob?.kind === 'trace'}
+                    disabled={busy || saving || syncingTrace || activeJob?.kind === 'trace'}
                   >
                     <Save size={17} />
                   </IconButton>
@@ -1581,7 +1740,7 @@ export function App() {
                     }
                   >
                     <Link2 size={15} />
-                    Share / export
+                    Share
                   </button>
                 </>
               )}
@@ -1736,7 +1895,14 @@ export function App() {
                   onSelect={select}
                   onExpand={expand}
                   onHideTransaction={hideTransaction}
-                  onPosition={move}
+                  onPosition={(id, x, y) =>
+                    boardChange({ positions: { ...s.view.positions, [id]: { x, y } } })
+                  }
+                  editing={editing}
+                  change={boardChange}
+                  undo={() => undoBoard()}
+                  openNotes={() => setModal('notes')}
+                  findLinks={findLinks}
                   readonly={readonly}
                   follow={follow && motion}
                   onManual={manual}
@@ -1911,7 +2077,7 @@ export function App() {
                         Date.now() - Date.parse(activeJob.created_at) > 30000 && (
                           <span>
                             Worker has not picked up this task. Saved evidence is available under
-                            Share / export.
+                            Share.
                           </span>
                         )}
                       {activeJob.updated_at && (
@@ -2193,6 +2359,7 @@ export function App() {
           title={
             (
               {
+                connections: 'Find connection',
                 period: 'Open wallet activity by date',
                 curate: 'Transactions hidden from this view',
                 sourceHistory: 'Attribution sources and evidence',
@@ -2231,6 +2398,29 @@ export function App() {
             <p role="status" className="muted">
               Loading…
             </p>
+          )}
+          {modal === 'connections' && (
+            <Connections
+              s={s}
+              initial={linkSeeds}
+              loaded={(next) => {
+                setS(next);
+                setStep(Math.max(0, eventList(next).length - 1));
+                history.replaceState({}, '', '/?trace=' + next.id);
+              }}
+              apply={(ids) => {
+                if (s) {
+                  const keep = eventList(s).map((e) => e.id);
+                  boardChange({
+                    focusEvents: [...new Set([...keep, ...ids])],
+                    hiddenTransactions: (s.view.hiddenTransactions ?? []).filter(
+                      (sig) => !ids.some((id) => id.startsWith(sig + ':')),
+                    ),
+                  });
+                }
+                setModal('');
+              }}
+            />
           )}
           {modal === 'saleEvidence' && s && (
             <div className="settings">
@@ -3060,24 +3250,71 @@ export function App() {
               <button onClick={() => upload.current?.click()}>
                 <Upload size={16} /> Import investigation JSON
               </button>
-              {recent.length ? (
-                recent.map((r) => (
-                  <button key={r.id} onClick={() => openSaved(r.id)}>
-                    <FolderOpen size={18} />
+              <button onClick={() => setTrash(!trash)}>
+                {trash ? 'Back to investigations' : 'Trash'}
+              </button>
+              {recent
+                .filter((r) => !!r.trashed_at === trash)
+                .map((r) => (
+                  <div className="recent-item" data-case-id={r.id} key={r.id}>
+                    <button disabled={trash} onClick={() => openSaved(r.id)}>
+                      {r.title}
+                    </button>
+                    <small>Revision {r.latest}</small>
                     <div>
-                      <b>{r.title}</b>
-                      <span>
-                        Revision {r.latest} · {new Date(r.created_at).toLocaleDateString()}
-                      </span>
+                      {!trash && (
+                        <>
+                          <button
+                            onClick={() =>
+                              run(async () => {
+                                const copy = await post('/traces/' + r.id + '/copy');
+                                await openSaved(copy.id);
+                              })
+                            }
+                          >
+                            Copy
+                          </button>
+                          <button
+                            onClick={() =>
+                              run(async () => {
+                                const name = window.prompt('Investigation title', r.title)?.trim();
+                                if (!name) return;
+                                const next = await api<Snapshot>('/traces/' + r.id, {
+                                  method: 'PATCH',
+                                  body: JSON.stringify({ revision: r.latest, title: name }),
+                                });
+                                if (s?.id === r.id) setS(next);
+                                setRecent(await api('/traces'));
+                              })
+                            }
+                          >
+                            Rename
+                          </button>
+                          <button
+                            onClick={() =>
+                              run(async () => {
+                                await openSaved(r.id);
+                                setModal('export');
+                              })
+                            }
+                          >
+                            Export
+                          </button>
+                        </>
+                      )}
+                      <button
+                        onClick={() =>
+                          run(async () => {
+                            await post('/traces/' + r.id + '/trash', { trash: !trash });
+                            setRecent(await api('/traces'));
+                          })
+                        }
+                      >
+                        {trash ? 'Restore' : 'Move to trash'}
+                      </button>
                     </div>
-                    <ChevronRight size={16} />
-                  </button>
-                ))
-              ) : (
-                <p className="muted">
-                  No saved investigations yet. Start with a transaction or address.
-                </p>
-              )}
+                  </div>
+                ))}
             </div>
           )}
           {modal === 'share' && s && (
@@ -3216,13 +3453,15 @@ export function App() {
                       a.click();
                       URL.revokeObjectURL(url);
                     } else {
-                      await post('/traces/' + s.id + '/export', {
+                      const submitted = await post('/traces/' + s.id + '/export', {
                         format,
                         duration: 12,
                         fps: 15,
                         width: 1280,
                         height: 720,
                       });
+                      pendingDownload.current.add(submitted.id);
+                      setModal('');
                       setJobs(await api('/traces/' + s.id + '/jobs'));
                     }
                     if (format === 'json' || format === 'html') setModal('');
@@ -3329,23 +3568,57 @@ export function App() {
                   Add note
                 </button>
               </form>
-              {s.comments.map((c) => (
-                <div className="comment" key={c.id}>
-                  <strong>{c.kind ?? 'Investigator note'}</strong>
-                  <p>{c.text}</p>
-                  {c.eventId && (
-                    <button
-                      onClick={() => {
-                        setSelection(c.eventId!);
-                        setModal('');
-                      }}
-                    >
-                      Open evidence
-                    </button>
-                  )}
-                  <small>{new Date(c.createdAt).toLocaleString()}</small>
+              {(s.view.canvasNotes ?? []).map((n) => (
+                <div className="comment" key={n.id}>
+                  <strong>{n.kind} · on canvas</strong>
+                  <p>{n.text}</p>
                 </div>
               ))}
+              {s.comments
+                .filter((c) => !s.view.canvasNotes?.some((n) => n.commentId === c.id))
+                .map((c) => (
+                  <div className="comment" key={c.id}>
+                    <strong>{c.kind ?? 'Investigator note'}</strong>
+                    <p>{c.text}</p>
+                    {!readonly && !s.view.canvasNotes?.some((n) => n.commentId === c.id) && (
+                      <button
+                        onClick={() => {
+                          boardChange({
+                            canvasNotes: [
+                              ...(s.view.canvasNotes ?? []),
+                              {
+                                id: 'note:' + crypto.randomUUID(),
+                                text: c.text,
+                                commentId: c.id,
+                                anchor: c.eventId ?? undefined,
+                                kind: c.kind ?? 'Observation',
+                                x: 40,
+                                y: 40 + (s.view.canvasNotes?.length ?? 0) * 80,
+                                width: 240,
+                                height: 140,
+                              },
+                            ],
+                          });
+                          setEditing(true);
+                          setModal('');
+                        }}
+                      >
+                        Place on canvas
+                      </button>
+                    )}
+                    {c.eventId && (
+                      <button
+                        onClick={() => {
+                          setSelection(c.eventId!);
+                          setModal('');
+                        }}
+                      >
+                        Open evidence
+                      </button>
+                    )}
+                    <small>{new Date(c.createdAt).toLocaleString()}</small>
+                  </div>
+                ))}
               <details>
                 <summary>Add an address label</summary>
                 <form

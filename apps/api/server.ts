@@ -80,6 +80,33 @@ const signature = z.string().refine((v) => {
   }
 }, 'Invalid transaction signature');
 const viewSchema = z.object({
+  canvasNotes: z
+    .array(
+      z.object({
+        id: z.string().max(100),
+        text: z.string().max(4000),
+        x: z.number().finite(),
+        y: z.number().finite(),
+        width: z.number().min(140).max(1200),
+        height: z.number().min(70).max(1400),
+        anchor: z.string().max(300).optional(),
+        kind: z.enum(['Observation', 'Model estimate', 'Hypothesis']),
+        commentId: z.string().max(100).optional(),
+      }),
+    )
+    .max(1000)
+    .optional(),
+  manualGroups: z
+    .array(
+      z.object({
+        id: z.string().regex(/^group:[a-zA-Z0-9-]+$/),
+        name: z.string().trim().min(1).max(100),
+        members: z.array(pubkey).min(2).max(2000),
+      }),
+    )
+    .max(500)
+    .optional(),
+
   walletAddress: pubkey.optional(),
   minimumUsd: z.number().finite().nonnegative().optional(),
   showUnpriced: z.boolean().optional(),
@@ -255,11 +282,34 @@ app.get(
   async (req) =>
     (
       await db.query(
-        'SELECT id,title,latest,created_at FROM traces WHERE workspace IS NOT DISTINCT FROM $1 ORDER BY created_at DESC LIMIT 100',
+        'SELECT id,title,latest,created_at,trashed_at FROM traces WHERE workspace IS NOT DISTINCT FROM $1 ORDER BY created_at DESC LIMIT 100',
         [workspace(req)],
       )
     ).rows,
 );
+app.post('/api/traces/:id/copy', async (req) => {
+  const s = await getTrace((req.params as { id: string }).id);
+  const copy = await saveTrace(
+    {
+      ...s,
+      id: uid(),
+      revision: 0,
+      createdAt: new Date().toISOString(),
+      title: s.title.slice(0, 110) + ' - copy',
+    },
+    0,
+    workspace(req),
+  );
+  return { id: copy.id };
+});
+app.post('/api/traces/:id/trash', async (req) => {
+  const { trash } = z.object({ trash: z.boolean() }).parse(req.body);
+  await db.query('UPDATE traces SET trashed_at=CASE WHEN $2 THEN now() ELSE NULL END WHERE id=$1', [
+    (req.params as { id: string }).id,
+    trash,
+  ]);
+  return { ok: true };
+});
 app.get('/api/traces/:id', readBudget, async (req) => {
   const { id } = req.params as any;
   const rev = (req.query as any).revision;
@@ -876,6 +926,77 @@ app.post('/api/import', async (req) => {
     authorEvidence: receipts,
   });
 });
+const connectionHistoryInput = z
+  .object({
+    addresses: z.array(pubkey).min(2).max(6),
+    start: z.iso.date(),
+    end: z.iso.date(),
+    revision: z.number().int().optional(),
+  })
+  .refine((x) => x.start <= x.end, 'Invalid date range');
+async function connectionHistory(req: FastifyRequest) {
+  const input = connectionHistoryInput.parse(req.body);
+  const id = (req.params as { id?: string }).id,
+    s = id ? await getTrace(id) : undefined;
+  if (s && input.revision !== s.revision)
+    throw fail('Investigation changed. Reopen before adding history.', 409);
+  const provider = new Provider(100),
+    from = Date.parse(input.start) / 1000,
+    through = Date.parse(input.end) / 1000 + 86399;
+  const matches = (c: Snapshot['coverage'][number], address: string) =>
+    c.address === address &&
+    c.fromTime === from &&
+    c.toTime === through &&
+    c.provider === 'helius' &&
+    c.fromSlot === 0;
+  const coverage = [...(s?.coverage ?? [])],
+    txs = new Map((s?.transactions ?? []).map((t) => [t.signature, t]));
+  const cutoff = await provider.rpc('getSlot', [{ commitment: 'finalized' }]);
+  for (const address of new Set(input.addresses)) {
+    const i = coverage.findIndex((c) => matches(c, address)),
+      prev = coverage[i];
+    if (prev && (prev.status === 'complete' || !prev.cursor)) continue;
+    const h = await provider.history(
+      address,
+      0,
+      prev?.toSlot ?? cutoff,
+      prev?.cursor,
+      through,
+      50,
+      'desc',
+      from,
+    );
+    for (const t of h.transactions) if (!txs.has(t.signature)) txs.set(t.signature, t);
+    const c = { ...h.coverage, transactions: (prev?.transactions ?? 0) + h.transactions.length };
+    if (i < 0) coverage.push(c);
+    else coverage[i] = c;
+  }
+  if (!s)
+    return newTrace(
+      req,
+      [...txs.values()],
+      'Connections ' + input.addresses[0].slice(0, 8),
+      coverage,
+    );
+  const next = {
+    ...s,
+    coverage,
+    transactions: [...txs.values()],
+    cutoffSlot: Math.max(s.cutoffSlot, cutoff),
+  };
+  next.groups = coordination(next);
+  return saveTrace(next);
+}
+app.post(
+  '/api/connections/history',
+  { config: { rateLimit: { max: 12, timeWindow: '1 minute' } } },
+  connectionHistory,
+);
+app.post(
+  '/api/traces/:id/connections/history',
+  { config: { rateLimit: { max: 12, timeWindow: '1 minute' } } },
+  connectionHistory,
+);
 app.patch('/api/traces/:id', async (req) => {
   const p = z
     .object({
@@ -891,6 +1012,14 @@ app.patch('/api/traces/:id', async (req) => {
   const s = await getTrace((req.params as any).id);
   if (p.revision !== s.revision) throw fail('Revision conflict. Reload investigation.', 409);
   const next = { ...s, ...p };
+  const placed = new Map(
+    p.view?.canvasNotes?.filter((n) => n.commentId).map((n) => [n.commentId, n]),
+  );
+  if (placed.size)
+    next.comments = s.comments.map((c) => {
+      const n = placed.get(c.id);
+      return n ? { ...c, text: n.text, kind: n.kind } : c;
+    });
   if (
     next.rootEventId &&
     !next.transactions.some((t) => t.events.some((e) => e.id === next.rootEventId))
@@ -909,7 +1038,10 @@ app.patch('/api/traces/:id', async (req) => {
     ];
   }
   calculate(next);
-  return saveTrace(next);
+  const saved = await saveTrace(next);
+  return (req.query as { receipt?: string }).receipt === '1'
+    ? { revision: saved.revision, savedAt: saved.savedAt, comments: saved.comments }
+    : saved;
 });
 app.post('/api/traces/:id/comments', async (req) => {
   const p = z
@@ -1217,6 +1349,7 @@ app.post('/api/traces/:id/export', async (req) => {
   const p = z
     .object({
       format: z.enum(['mp4', 'webm', 'gif', 'png']),
+      revision: z.number().int().positive().optional(),
       fps: z.number().int().min(5).max(30).default(15),
       duration: z.number().min(2).max(60).default(12),
       width: z.number().int().min(640).max(1920).default(1280),
@@ -1224,6 +1357,8 @@ app.post('/api/traces/:id/export', async (req) => {
     })
     .parse(req.body);
   const s = await getTrace((req.params as any).id);
+  if (p.revision !== undefined && p.revision !== s.revision)
+    throw fail('Case changed before export. Retry with the current revision.', 409);
   return enqueue(s.id, 'export', { ...p, revision: s.revision, renderToken: token() });
 });
 app.get('/api/render/:token', async (req) => {

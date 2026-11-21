@@ -1,3 +1,5 @@
+import { CanvasNoteNode, NoteForm } from './BoardNote';
+import type { CanvasNote, ViewSettings } from '../../../packages/core/types';
 import { swapAccounts, swapLegs } from './swap-legs';
 import { usdValue } from '../../../packages/core/valuation';
 import { assetTotals, screenEvents } from '../../../packages/core/flow-analysis';
@@ -25,6 +27,7 @@ import {
 import {
   ReactFlow,
   ReactFlowProvider,
+  ViewportPortal,
   Controls,
   Handle,
   Position,
@@ -33,6 +36,7 @@ import {
   getBezierPath,
   EdgeLabelRenderer,
   useReactFlow,
+  useViewport,
   type Viewport,
   useNodesInitialized,
   type Node,
@@ -254,6 +258,7 @@ function TraceEdge(props: EdgeProps) {
       )}
       <EdgeLabelRenderer>
         <button
+          data-route-label={props.id}
           className={`edge-label nodrag nopan ${d.labelSide ? 'lane-label' : ''} ${d.active ? 'active' : ''}`}
           style={{
             transform: `translate(-50%,${below ? '0' : '-100%'}) translate(${lx}px,${ly + (below ? 3 : -6)}px)`,
@@ -301,7 +306,7 @@ function TraceEdge(props: EdgeProps) {
     </>
   );
 }
-const nodeTypes = { wallet: WalletNode };
+const nodeTypes = { wallet: WalletNode, note: CanvasNoteNode };
 const edgeTypes = { trace: TraceEdge };
 export function allGraphEvents(s: Snapshot) {
   return ordered(s.transactions)
@@ -361,6 +366,43 @@ export function contextEvents(s: Snapshot) {
   }
   return events;
 }
+function TransferPointer({ route }: { route: string }) {
+  const viewport = useViewport();
+  const ref = useRef<SVGSVGElement>(null);
+  const [line, setLine] = useState('');
+  useLayoutEffect(() => {
+    const svg = ref.current,
+      canvas = svg?.parentElement;
+    const tag = canvas?.querySelector<HTMLElement>(
+      '[data-route-label="' + CSS.escape(route) + '"]',
+    );
+    const card = canvas?.querySelector('.transfer-callout');
+    if (!svg || !tag || !card) {
+      setLine('');
+      return;
+    }
+    const measure = () => {
+      const frame = svg.getBoundingClientRect(),
+        a = tag.getBoundingClientRect(),
+        b = card.getBoundingClientRect();
+      const x = a.left + a.width / 2 - frame.left,
+        y = a.bottom - frame.top,
+        rx = b.left - frame.left,
+        ry = b.top + 22 - frame.top;
+      setLine('M ' + x + ' ' + y + ' Q ' + rx + ' ' + y + ' ' + rx + ' ' + ry);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(card);
+    observer.observe(svg);
+    return () => observer.disconnect();
+  }, [route, viewport.x, viewport.y, viewport.zoom]);
+  return (
+    <svg className="transfer-pointer" ref={ref} aria-hidden="true">
+      <path d={line} />
+    </svg>
+  );
+}
 export function eventList(s: Snapshot) {
   const cached = replayEvents.get(s);
   if (cached) return cached;
@@ -407,10 +449,20 @@ function Canvas({
   onExpand,
   onPosition,
   onHideTransaction,
+  editing = false,
+  change,
+  findLinks,
+  openNotes,
+  undo,
   readonly,
   follow,
   onManual,
 }: {
+  editing?: boolean;
+  change?: (patch: Partial<ViewSettings>) => void;
+  findLinks?: (addresses: string[]) => void;
+  openNotes?: () => void;
+  undo?: () => void;
   snapshot: Snapshot;
   step: number;
   progress: number;
@@ -422,6 +474,44 @@ function Canvas({
   follow: boolean;
   onManual: () => void;
 }) {
+  const [inside, enter] = useState(''),
+    [picks, pick] = useState<string[]>([]),
+    [selectedRoute, chooseRoute] = useState<{
+      members: Event[];
+      index: number;
+      source: string;
+      target: string;
+    } | null>(null),
+    [note, setNote] = useState<CanvasNote | null>(null),
+    [groupName, nameGroup] = useState(''),
+    [nodeMenu, setNodeMenu] = useState('');
+  const groups = snapshot.view.manualGroups ?? [],
+    notes = snapshot.view.canvasNotes ?? [];
+  const openGroup = groups.find((g) => g.id === inside);
+  const updateNote = (n: CanvasNote) => {
+    change?.({ canvasNotes: [...notes.filter((old) => old.id !== n.id), n] });
+    setNote(null);
+  };
+  const coordinate = (x: number, y: number) => rf.screenToFlowPosition({ x, y });
+  function composeNote(anchor?: string, pos?: { x: number; y: number }) {
+    const box = document.querySelector('.canvas-area')?.getBoundingClientRect();
+    const position =
+      pos ??
+      coordinate(
+        (box?.left ?? 0) + (box?.width ?? 600) * 0.55,
+        (box?.top ?? 0) + (box?.height ?? 400) * 0.4,
+      );
+    setNote({
+      id: 'note:' + crypto.randomUUID(),
+      text: '',
+      ...position,
+      width: 230,
+      height: 130,
+      kind: 'Observation',
+      anchor,
+    });
+    setNodeMenu('');
+  }
   const events = eventList(snapshot),
     active = events[Math.min(step, events.length - 1)];
   const result = useMemo(() => calculate(snapshot, active?.id), [snapshot, active?.id]);
@@ -480,6 +570,7 @@ function Canvas({
     const observed = swapAccounts(snapshot.transactions);
     const addNode = (address: string, action?: Action) => {
       if (map.has(address)) return;
+      const manual = groups.find((g) => g.id === address);
       const label = accountLabel(snapshot, address);
       const evidence = observed.get(address)?.[0];
       const role = label && labelRole(label);
@@ -492,19 +583,24 @@ function Canvas({
         position: { x: 0, y: 0 },
         data: {
           address,
-          label: action
-            ? action.protocol
-            : (label?.label ??
-              (evidence && evidence.role !== 'Swap counterparty' ? evidence.protocol : undefined) ??
-              (address === 'system:mint'
-                ? 'Token mint'
-                : address === 'system:burn'
-                  ? 'Token burn'
-                  : short(address))),
+          label: manual
+            ? manual.name
+            : action
+              ? action.protocol
+              : (label?.label ??
+                (evidence && evidence.role !== 'Swap counterparty'
+                  ? evidence.protocol
+                  : undefined) ??
+                (address === 'system:mint'
+                  ? 'Token mint'
+                  : address === 'system:burn'
+                    ? 'Token burn'
+                    : short(address))),
           category: label?.category,
           tone,
-          entityRole:
-            address === snapshot.view.walletAddress
+          entityRole: manual
+            ? 'Author group · ' + manual.members.length + ' addresses'
+            : address === snapshot.view.walletAddress
               ? 'Investigated wallet'
               : action?.bridge
                 ? 'Solana → ' + bridgeDestination(action).name
@@ -531,7 +627,7 @@ function Canvas({
             !!action?.eventIds.includes(snapshot.rootEventId ?? '') ||
             origin?.target === address ||
             origin?.targetOwner === address,
-          readonly,
+          readonly: readonly || !!manual,
           expand: (address: string) => {
             if (focus) leaveFocus();
             onExpand(address);
@@ -544,6 +640,12 @@ function Canvas({
       snapshot.transactions.map((tx) => [tx.signature, transactionServices(snapshot, tx)]),
     );
     const addEdge = (e: Event, source: string, target: string, label?: string) => {
+      if (openGroup) {
+        if (!openGroup.members.includes(source) || !openGroup.members.includes(target)) return;
+      } else {
+        source = groups.find((g) => g.members.includes(source))?.id ?? source;
+        target = groups.find((g) => g.members.includes(target))?.id ?? target;
+      }
       if (
         source === target ||
         (!snapshot.view.focusEvents?.length &&
@@ -576,7 +678,8 @@ function Canvas({
         },
       });
     };
-    if (snapshot.view.collapseSwaps)
+    if (openGroup) for (const member of openGroup.members) addNode(member);
+    if (snapshot.view.collapseSwaps && !openGroup)
       for (const a of snapshot.transactions.flatMap((t) => t.actions).filter((a) => a.swap)) {
         const swap = a.swap!;
         addNode(a.id, a);
@@ -714,6 +817,7 @@ function Canvas({
     snapshot.groups,
     snapshot.rootEventId,
     snapshot.view,
+    inside,
     events,
     readonly,
     onExpand,
@@ -855,13 +959,17 @@ function Canvas({
             ? shelves.get(peer)
             : undefined;
         const inspect = () => {
-          if (!readonly) {
-            if (!focus) originalView.current = rf.getViewport();
-            restoreView.current = false;
-            onManual();
-            setFocus({ source: e.source, target: e.target, eventId: d.event.id, index: d.index });
-          }
-          onSelect(d.event.id);
+          onManual();
+          chooseRoute({
+            members: group.map((edge) => edge.data!.event as Event),
+            index: Math.max(
+              0,
+              group.findIndex((edge) => edge.id === e.id),
+            ),
+            source: e.source,
+            target: e.target,
+          });
+          setNodeMenu('');
         };
         return {
           ...e,
@@ -915,7 +1023,11 @@ function Canvas({
                   ? 'source'
                   : undefined,
             count: group.length,
-            active: focus ? focus.eventId === d.event.id : d.index === step,
+            active: selectedRoute
+              ? selectedRoute.source === e.source && selectedRoute.target === e.target
+              : focus
+                ? focus.eventId === d.event.id
+                : d.index === step,
             progress: focus ? 1 : progress,
             future: d.index > step,
             tracked: a && BigInt(a.amount) > 0n,
@@ -924,6 +1036,7 @@ function Canvas({
         };
       }),
     [
+      selectedRoute,
       projection.timeRows,
       projection.routes,
       routeTotals,
@@ -989,9 +1102,44 @@ function Canvas({
   useEffect(() => {
     if (focus) setFocus(null);
   }, [step]);
+  const noteNodes: Node[] = notes.map((n) => ({
+    id: n.id,
+    type: 'note',
+    position: drag[n.id] ?? { x: n.x, y: n.y },
+    style: { width: n.width, height: n.height },
+    data: {
+      note: n,
+      editable: editing,
+      edit: () => setNote(n),
+      resize: editing
+        ? (width: number, height: number) => updateNote({ ...n, width, height })
+        : undefined,
+    },
+  }));
+  const nodePoint = (id: string) => {
+    const n = nodes.find((n) => n.id === id);
+    return n ? { x: n.position.x + 78, y: n.position.y + 24 } : null;
+  };
+  const selected = selectedRoute?.members[selectedRoute.index];
+  const showPrint = async (all: boolean) => {
+    const prev = rf.getViewport();
+    if (all) await rf.fitView({ duration: 0, minZoom: 0.01, maxZoom: 1 });
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        window.addEventListener(
+          'afterprint',
+          () => {
+            void rf.setViewport(prev);
+          },
+          { once: true },
+        );
+        window.print();
+      }),
+    );
+  };
   return (
     <ReactFlow
-      nodes={nodes}
+      nodes={[...nodes.map((n) => ({ ...n, selected: picks.includes(n.id) })), ...noteNodes]}
       edges={edges}
       nodeTypes={nodeTypes}
       edgeTypes={edgeTypes}
@@ -1000,7 +1148,45 @@ function Canvas({
       minZoom={0.15}
       maxZoom={1.8}
       onEdgeClick={(_, edge) => (edge.data?.inspect as (() => void) | undefined)?.()}
-      onNodeClick={(_, n) => onSelect(n.id)}
+      onNodeClick={(ev, n) => {
+        if (n.type === 'note') return;
+        chooseRoute(null);
+        if (editing && ev.shiftKey) {
+          pick((list) => (list.includes(n.id) ? list.filter((a) => a !== n.id) : [...list, n.id]));
+          return;
+        }
+        if (groups.some((g) => g.id === n.id)) {
+          setNodeMenu(n.id);
+          return;
+        }
+        onSelect(n.id);
+      }}
+      onSelectionEnd={() => {
+        if (editing) {
+          const ids = rf
+            .getNodes()
+            .filter((n) => n.selected && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(n.id))
+            .map((n) => n.id);
+          if (ids.length) pick(ids);
+        }
+      }}
+      onNodeContextMenu={(e, n) => {
+        if (!readonly) {
+          e.preventDefault();
+          setNodeMenu(n.id);
+        }
+      }}
+      onNodeDoubleClick={(_, n) => {
+        if (groups.some((g) => g.id === n.id)) {
+          enter(n.id);
+          setNodeMenu('');
+          pick([]);
+        }
+      }}
+      onDoubleClick={(e) => {
+        if (editing && (e.target as Element).classList.contains('react-flow__pane'))
+          composeNote(undefined, coordinate(e.clientX, e.clientY));
+      }}
       onNodesChange={(changes) => {
         const dimensions = changes.getByType('dimensions').filter((c) => c.dimensions);
         if (dimensions.length)
@@ -1026,7 +1212,9 @@ function Canvas({
           }));
       }}
       onNodeDragStop={(_, n) => {
-        onPosition(n.id, n.position.x, n.position.y);
+        const sticky = notes.find((x) => x.id === n.id);
+        if (sticky) updateNote({ ...sticky, ...n.position });
+        else onPosition(n.id, n.position.x, n.position.y);
         setDrag({});
       }}
       onMoveStart={(e) => {
@@ -1035,12 +1223,238 @@ function Canvas({
           onManual();
         }
       }}
-      nodesDraggable={!readonly && !focus}
+      nodesDraggable={editing && !readonly && !focus}
       nodesConnectable={false}
-      onPaneClick={() => onSelect('')}
+      onPaneClick={() => {
+        onSelect('');
+        chooseRoute(null);
+        setNodeMenu('');
+        pick([]);
+      }}
       proOptions={{ hideAttribution: true }}
       onlyRenderVisibleElements={!readonly}
     >
+      <div className="print-notes">
+        <h2>{snapshot.title}</h2>
+        {[
+          ...notes,
+          ...snapshot.comments.filter((c) => !notes.some((n) => n.commentId === c.id)),
+        ].map((n) => (
+          <p key={n.id}>
+            <strong>{n.kind}</strong> {n.text}
+          </p>
+        ))}
+      </div>
+      <div className="canvas-stamp">
+        Stria ·{' '}
+        {new Date(snapshot.savedAt ?? snapshot.createdAt)
+          .toISOString()
+          .replace('T', ' ')
+          .slice(0, 19)}{' '}
+        UTC
+      </div>
+      <ViewportPortal>
+        {notes.map((n) => {
+          if (!n.anchor) return null;
+          let target = nodePoint(n.anchor);
+          if (!target) {
+            const edge = projection.edges.find((e) => (e.data?.event as Event)?.id === n.anchor);
+            if (edge) {
+              const a = nodePoint(edge.source),
+                b = nodePoint(edge.target);
+              if (a && b) target = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+            }
+          }
+          return (
+            target && (
+              <svg key={n.id} className="note-leader">
+                <line x1={n.x + 12} y1={n.y + 12} x2={target.x} y2={target.y} />
+              </svg>
+            )
+          );
+        })}
+      </ViewportPortal>
+      {openGroup && (
+        <button className="board-tools" onClick={() => enter('')}>
+          ← All addresses / {openGroup.name}
+        </button>
+      )}
+      {editing && !openGroup && (
+        <div className="board-tools">
+          <button onClick={() => composeNote()}>+ Note</button>
+          <button onClick={openNotes}>Note index</button>
+          <button onClick={undo}>Undo</button>
+          {picks.length >= 2 && (
+            <>
+              <button onClick={() => findLinks?.(picks)}>Find connection</button>
+              <input
+                aria-label="Group name"
+                placeholder="Group name"
+                value={groupName}
+                onChange={(e) => nameGroup(e.target.value)}
+              />
+              <button
+                disabled={
+                  !groupName.trim() ||
+                  picks.some(
+                    (a) =>
+                      groups.some((g) => g.members.includes(a)) ||
+                      !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a),
+                  )
+                }
+                onClick={() => {
+                  change?.({
+                    manualGroups: [
+                      ...groups,
+                      {
+                        id: 'group:' + crypto.randomUUID(),
+                        members: picks,
+                        name: groupName.trim(),
+                      },
+                    ],
+                  });
+                  pick([]);
+                  nameGroup('');
+                }}
+              >
+                Group {picks.length}
+              </button>
+            </>
+          )}
+        </div>
+      )}
+      {nodeMenu && (
+        <div className="board-pop">
+          <strong>{groups.find((g) => g.id === nodeMenu)?.name ?? short(nodeMenu)}</strong>
+          {groups.some((g) => g.id === nodeMenu) ? (
+            <>
+              <button
+                onClick={() => {
+                  enter(nodeMenu);
+                  setNodeMenu('');
+                }}
+              >
+                Open group
+              </button>
+              {editing && (
+                <button
+                  onClick={() => {
+                    change?.({ manualGroups: groups.filter((g) => g.id !== nodeMenu) });
+                    setNodeMenu('');
+                  }}
+                >
+                  Ungroup
+                </button>
+              )}
+            </>
+          ) : (
+            <button onClick={() => composeNote(nodeMenu)}>Attach note</button>
+          )}
+          <button onClick={() => setNodeMenu('')}>Close</button>
+        </div>
+      )}
+      {selectedRoute && selected && !note && (
+        <>
+          <TransferPointer route={'route:' + selectedRoute.source + '>' + selectedRoute.target} />
+          <div className="board-pop transfer-callout" role="region" aria-label="Transfer detail">
+            {selectedRoute.members.length > 1 && (
+              <select
+                aria-label="Choose movement"
+                value={selectedRoute.index}
+                onChange={(e) => chooseRoute({ ...selectedRoute, index: Number(e.target.value) })}
+              >
+                {selectedRoute.members.map((e, i) => (
+                  <option key={i} value={i}>
+                    {formatAmount(e.amount, e.asset.decimals, e.asset.decimals)} {e.asset.symbol} ·{' '}
+                    {short(e.signature)} / {e.path}
+                  </option>
+                ))}
+              </select>
+            )}
+            <strong>
+              {formatAmount(selected.amount, selected.asset.decimals, selected.asset.decimals)}{' '}
+              {selected.asset.symbol}
+            </strong>
+            <span>
+              {short(selected.sourceOwner ?? selected.source)} →{' '}
+              {short(selected.targetOwner ?? selected.target)}
+            </span>
+            <small>
+              {selected.time
+                ? new Date(selected.time * 1000).toISOString().replace('T', ' ').slice(0, 19) +
+                  ' UTC'
+                : 'Slot ' + selected.slot}
+            </small>
+            <div>
+              <code title={selected.signature}>{short(selected.signature, 8)}</code>{' '}
+              <button onClick={() => void navigator.clipboard.writeText(selected.signature)}>
+                Copy signature
+              </button>
+            </div>
+            <div>
+              <a
+                target="_blank"
+                rel="noreferrer"
+                href={'https://solscan.io/tx/' + selected.signature}
+              >
+                Solscan ↗
+              </a>{' '}
+              ·{' '}
+              <a
+                target="_blank"
+                rel="noreferrer"
+                href={'https://explorer.solana.com/tx/' + selected.signature}
+              >
+                Solana Explorer ↗
+              </a>
+            </div>
+            <div>
+              <button
+                onClick={() => {
+                  onSelect(selected.id);
+                  chooseRoute(null);
+                }}
+              >
+                Details
+              </button>
+              {!readonly && <button onClick={() => composeNote(selected.id)}>Note</button>}
+              <button
+                onClick={() => {
+                  originalView.current = rf.getViewport();
+                  setFocus({
+                    source: selectedRoute.source,
+                    target: selectedRoute.target,
+                    eventId: selected.id,
+                    index: events.findIndex((e) => e.id === selected.id),
+                  });
+                  chooseRoute(null);
+                }}
+              >
+                Isolate
+              </button>
+              <button onClick={() => chooseRoute(null)}>Close</button>
+            </div>
+          </div>
+        </>
+      )}
+      {note && (
+        <NoteForm
+          key={note.id}
+          note={note}
+          close={() => setNote(null)}
+          save={updateNote}
+          remove={() => {
+            change?.({ canvasNotes: notes.filter((n) => n.id !== note.id) });
+            setNote(null);
+          }}
+        />
+      )}
+      {!readonly && (
+        <div className="board-print">
+          <button onClick={() => showPrint(false)}>Print view</button>
+          <button onClick={() => showPrint(true)}>Print full map</button>
+        </div>
+      )}
       {menu && onHideTransaction && (
         <div
           ref={menuRef}

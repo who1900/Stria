@@ -2561,3 +2561,232 @@ dialog:has(.fund-outcome) {
   display: block;
   color: var(--muted);
 }
+
+.case-actions,
+.board-tools,
+.board-print,
+.recent-item > div,
+.path-sketch {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+.case-actions button,
+.board-tools button,
+.board-print button,
+.board-pop button,
+.recent-item button,
+.paper-note button {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 0.42rem 0.65rem;
+  cursor: pointer;
+}
+.case-actions button[aria-pressed='true'],
+.react-flow__node.selected .station {
+  outline: 2px solid var(--accent);
+}
+.board-tools,
+.board-print,
+.board-pop,
+.canvas-stamp {
+  position: absolute;
+  z-index: 8;
+}
+.board-tools {
+  left: 76px;
+  top: 15px;
+  max-width: calc(100% - 95px);
+  padding: 5px;
+  background: var(--glass);
+  border-radius: 9px;
+}
+.board-tools input {
+  width: 9rem;
+}
+.board-print {
+  bottom: 53px;
+  right: 16px;
+}
+.board-print button {
+  font-size: 11px;
+}
+.canvas-stamp {
+  bottom: 13px;
+  right: 155px;
+  color: var(--subtle);
+  font-size: 10px;
+  pointer-events: none;
+}
+.board-pop {
+  top: 62px;
+  right: 16px;
+  max-width: min(340px, 90%);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px;
+  box-shadow: var(--shadow);
+  display: grid;
+  gap: 9px;
+  max-height: 75%;
+  overflow: auto;
+}
+.board-pop label,
+.board-pop textarea {
+  display: block;
+  width: 100%;
+}
+.board-pop textarea {
+  min-height: 90px;
+}
+.board-pop > div {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.paper-note {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--amber);
+  background: var(--surface);
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  overflow-wrap: anywhere;
+}
+.paper-note small {
+  color: var(--amber);
+}
+.paper-note p {
+  white-space: pre-wrap;
+  overflow: auto;
+  flex: 1;
+  margin: 0.4em 0;
+}
+.paper-note button {
+  align-self: flex-start;
+}
+.note-leader {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  overflow: visible;
+  pointer-events: none;
+}
+.note-leader line {
+  stroke: var(--subtle);
+  stroke-dasharray: 4 5;
+}
+.recent-item {
+  display: grid;
+  gap: 6px;
+  border-bottom: 1px solid var(--border);
+  padding: 0.7rem 0;
+}
+.recent-item > button {
+  text-align: left;
+  font-weight: 600;
+}
+.path-sketch {
+  background: var(--raised);
+  padding: 0.8rem;
+  border-radius: 8px;
+  color: var(--accent);
+}
+.print-notes {
+  display: none;
+}
+@media (max-width: 760px) {
+  .workspace-actions,
+  .workspace-bar {
+    flex-wrap: wrap;
+  }
+  .case-actions {
+    max-width: 100%;
+  }
+  .board-tools {
+    left: 56px;
+  }
+  .board-print {
+    bottom: 50px;
+  }
+  .canvas-stamp {
+    right: 115px;
+    font-size: 8px;
+  }
+}
+@media print {
+  @page {
+    size: A4 landscape;
+    margin: 10mm;
+  }
+  body,
+  #root {
+    height: auto !important;
+    overflow: visible !important;
+  }
+  body * {
+    visibility: hidden;
+  }
+  .canvas-area,
+  .canvas-area * {
+    visibility: visible;
+  }
+  .canvas-area {
+    position: absolute !important;
+    inset: 0 !important;
+    height: 175mm !important;
+    width: 100% !important;
+  }
+  .canvas-area .react-flow {
+    height: 100% !important;
+  }
+  .canvas-area :is(button, .board-tools, .board-pop, .board-print, .react-flow__controls, .player) {
+    visibility: hidden !important;
+  }
+  .print-notes {
+    display: block;
+    position: absolute;
+    top: 180mm;
+    width: 100%;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .canvas-stamp {
+    right: 10px;
+  }
+  * {
+    print-color-adjust: exact;
+  }
+}
+
+.transfer-pointer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 7;
+}
+.transfer-pointer path {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1;
+  stroke-dasharray: 3 5;
+}
+@media print {
+  .transfer-pointer {
+    display: none;
+  }
+  .canvas-area,
+  .canvas-area > .react-flow {
+    overflow: visible !important;
+  }
+}

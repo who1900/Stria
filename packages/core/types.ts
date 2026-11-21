@@ -141,7 +141,21 @@ export interface Group {
   signatures: string[];
   reasons: string[];
 }
+export interface CanvasNote {
+  id: string;
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  anchor?: string;
+  kind: 'Observation' | 'Model estimate' | 'Hypothesis';
+  commentId?: string;
+}
 export interface ViewSettings {
+  canvasNotes?: CanvasNote[];
+  manualGroups?: { id: string; name: string; members: string[] }[];
+
   walletAddress?: string;
   minimumUsd?: number;
   showUnpriced?: boolean;
@@ -175,6 +189,7 @@ export interface AuthorEvidence {
   coverage: Coverage[];
 }
 export interface Snapshot {
+  savedAt?: string;
   calculationVersion?: string;
   originHistory?: OriginChange[];
   authorEvidence?: AuthorEvidence[];
