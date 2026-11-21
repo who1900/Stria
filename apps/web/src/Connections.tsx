@@ -1,3 +1,4 @@
+import { swapLegs } from './swap-legs';
 import { useMemo, useState } from 'react';
 import { calculate } from '../../../packages/core/trace';
 import {
@@ -18,8 +19,9 @@ export function Connections({
   s: Snapshot | null;
   initial: string[];
   loaded: (s: Snapshot) => void;
-  apply: (ids: string[]) => void;
+  apply: (ids: string[], fresh: boolean) => void;
 }) {
+  const [fresh] = useState(!s);
   const [fields, setFields] = useState(initial.length >= 2 ? initial : ['', '']),
     [ordered, setOrdered] = useState(false),
     [error, setError] = useState(''),
@@ -80,13 +82,30 @@ export function Connections({
         : null,
     [query, s, ordered, start, end],
   );
+  const legLabels = useMemo(() => {
+    if (!s || !pick) return new Map<string, string>();
+    const sigs = new Set(pick.events.map((e) => e.signature));
+    return new Map(
+      s.transactions
+        .filter((t) => sigs.has(t.signature))
+        .flatMap((t) =>
+          [...swapLegs(t)].map(
+            ([id, leg]) => [id, 'Swap ' + leg.side + ' · ' + leg.action.protocol] as const,
+          ),
+        ),
+    );
+  }, [s?.transactions, pick]);
   const estimates = useMemo(() => {
     if (!s || !pick || pick.events.length < 2) return null;
     const first = pick.events[0],
       last = pick.events.at(-1)!;
+    const permitted = new Set(pick.events.map((e) => e.id));
     return (['LIFO', 'FIFO', 'HAIRCUT'] as const).map((model) => {
-      const r = calculate({ ...s, model, rootEventId: first.id, rootAmount: first.amount }, last.id)
-        .allocations[last.id];
+      const r = calculate(
+        { ...s, model, rootEventId: first.id, rootAmount: first.amount },
+        last.id,
+        permitted,
+      ).allocations[last.id];
       return (
         model +
         ' ' +
@@ -100,7 +119,7 @@ export function Connections({
     });
   }, [s, pick]);
   return (
-    <section className="settings">
+    <section className="settings connection-search">
       <label>Wallets</label>
       {fields.map((v, i) => (
         <input
@@ -114,6 +133,17 @@ export function Connections({
           }}
         />
       ))}
+      {fields.length > 2 && (
+        <button
+          onClick={() => {
+            setFields(fields.slice(0, -1));
+            setQuery(null);
+            setPick(null);
+          }}
+        >
+          Remove last wallet
+        </button>
+      )}
       {fields.length < 6 && <button onClick={() => setFields([...fields, ''])}>+ Wallet</button>}
       <select
         aria-label="Route mode"
@@ -148,7 +178,7 @@ export function Connections({
           }}
         />
       </label>
-      <button disabled={busy} onClick={() => search(false)}>
+      <button className="primary" disabled={busy} onClick={() => search(false)}>
         Find paths
       </button>
       {s && (
@@ -177,11 +207,30 @@ export function Connections({
               </small>
             );
           })}
-          {results.routes.map((r, i) => (
-            <button key={i} onClick={() => setPick(r)}>
-              {r.wallets.map((a) => short(a)).join(' → ')} · {r.events.length} movements
-            </button>
-          ))}
+          <div className="path-results">
+            {results.routes.map((r, i) => {
+              const leg = r.events.length > 2 ? r.events[1] : r.events.at(-1)!;
+              return (
+                <button
+                  key={i}
+                  aria-pressed={pick === r}
+                  onClick={() => {
+                    setPick(r);
+                    requestAnimationFrame(() =>
+                      document.getElementById('path-evidence')?.scrollIntoView({ block: 'start' }),
+                    );
+                  }}
+                >
+                  <b>{r.wallets.map((a) => short(a)).join(' → ')}</b>
+                  <small>
+                    {formatAmount(leg.amount, leg.asset.decimals, 6)} {leg.asset.symbol} ·{' '}
+                    {short(leg.signature)} · {r.events.length}{' '}
+                    {r.events.length === 1 ? 'movement' : 'movements'}
+                  </small>
+                </button>
+              );
+            })}
+          </div>
           {results.common.length > 0 && (
             <details>
               <summary>Shared recipients ({results.common.length})</summary>
@@ -196,7 +245,7 @@ export function Connections({
       )}
       {pick && (
         <div>
-          <h3>Path evidence</h3>
+          <h3 id="path-evidence">Path evidence</h3>
           <div className="path-sketch">
             {pick.wallets.map((a, i) => (
               <span key={a} title={a}>
@@ -207,6 +256,10 @@ export function Connections({
           </div>
           {pick.events.map((e) => (
             <p key={e.id}>
+              <strong>
+                {e.kind === 'unwrap' ? 'Unwrap WSOL → SOL' : (legLabels.get(e.id) ?? 'Transfer')}
+              </strong>
+              <br />
               {short(sender(e))} → {short(recipient(e))} ·{' '}
               {formatAmount(e.amount, e.asset.decimals, e.asset.decimals)} {e.asset.symbol}
               <br />
@@ -217,9 +270,18 @@ export function Connections({
             </p>
           ))}
           {estimates && (
-            <p>From first transfer to last across loaded evidence: {estimates.join(' · ')}</p>
+            <p>Estimated from the first transfer through this path: {estimates.join(' · ')}</p>
           )}
-          <button onClick={() => apply(pick.events.map((e) => e.id))}>Add path to map</button>
+          <button
+            onClick={() =>
+              apply(
+                pick.events.map((e) => e.id),
+                fresh,
+              )
+            }
+          >
+            Add path to map
+          </button>
         </div>
       )}
     </section>

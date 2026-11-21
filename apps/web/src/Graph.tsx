@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import { printBoard } from './print-board';
 import { CanvasNoteNode, NoteForm } from './BoardNote';
 import type { CanvasNote, ViewSettings } from '../../../packages/core/types';
@@ -496,12 +497,34 @@ function Canvas({
   const coordinate = (x: number, y: number) => rf.screenToFlowPosition({ x, y });
   function composeNote(anchor?: string, pos?: { x: number; y: number }) {
     const box = document.querySelector('.canvas-area')?.getBoundingClientRect();
-    const position =
+    let position =
       pos ??
       coordinate(
         (box?.left ?? 0) + (box?.width ?? 600) * 0.55,
         (box?.top ?? 0) + (box?.height ?? 400) * 0.4,
       );
+    if (!pos && box) {
+      const occupied = rf
+        .getNodes()
+        .map((n) => ({ ...n.position, w: n.measured?.width ?? 156, h: n.measured?.height ?? 95 }));
+      const min = coordinate(box.left + 22, box.top + 60),
+        max = coordinate(box.right - 16, box.bottom - 48);
+      const candidates = [position];
+      for (let y = min.y; y + 130 <= max.y; y += 75)
+        for (let x = min.x; x + 230 <= max.x; x += 120) candidates.push({ x, y });
+      candidates.sort(
+        (a, b) =>
+          Math.hypot(a.x - position.x, a.y - position.y) -
+          Math.hypot(b.x - position.x, b.y - position.y),
+      );
+      position =
+        candidates.find((p) =>
+          occupied.every(
+            (n) =>
+              p.x + 245 < n.x || p.y + 145 < n.y || n.x + n.w + 15 < p.x || n.y + n.h + 15 < p.y,
+          ),
+        ) ?? position;
+    }
     setNote({
       id: 'note:' + crypto.randomUUID(),
       text: '',
@@ -640,12 +663,17 @@ function Canvas({
     const services = new Map(
       snapshot.transactions.map((tx) => [tx.signature, transactionServices(snapshot, tx)]),
     );
+    const internalGroups = new Set<string>();
     const addEdge = (e: Event, source: string, target: string, label?: string) => {
       if (openGroup) {
         if (!openGroup.members.includes(source) || !openGroup.members.includes(target)) return;
       } else {
         source = groups.find((g) => g.members.includes(source))?.id ?? source;
         target = groups.find((g) => g.members.includes(target))?.id ?? target;
+      }
+      if (source === target && groups.some((g) => g.id === source)) {
+        addNode(source);
+        internalGroups.add(source);
       }
       if (
         source === target ||
@@ -748,7 +776,14 @@ function Canvas({
     }
     const hub = snapshot.view.walletAddress;
     const used = new Set([...routes.values()].flatMap(([e]) => [e.source, e.target]));
-    for (const id of map.keys()) if (!used.has(id) && !isolatedBridges.has(id)) map.delete(id);
+    for (const id of map.keys())
+      if (
+        !used.has(id) &&
+        !isolatedBridges.has(id) &&
+        !internalGroups.has(id) &&
+        !openGroup?.members.includes(id)
+      )
+        map.delete(id);
     const outgoing = new Map<string, string[]>(),
       incoming = new Map<string, string[]>();
     for (const [edge] of routes.values()) {
@@ -1265,55 +1300,63 @@ function Canvas({
           );
         })}
       </ViewportPortal>
-      {openGroup && (
-        <button className="board-tools" onClick={() => enter('')}>
-          ← All addresses / {openGroup.name}
-        </button>
-      )}
-      {editing && !openGroup && (
-        <div className="board-tools">
-          <button onClick={() => composeNote()}>+ Note</button>
-          <button onClick={openNotes}>Note index</button>
-          <button onClick={undo}>Undo</button>
-          {picks.length >= 2 && (
-            <>
-              <button onClick={() => findLinks?.(picks)}>Find connection</button>
-              <input
-                aria-label="Group name"
-                placeholder="Group name"
-                value={groupName}
-                onChange={(e) => nameGroup(e.target.value)}
-              />
-              <button
-                disabled={
-                  !groupName.trim() ||
-                  picks.some(
-                    (a) =>
-                      groups.some((g) => g.members.includes(a)) ||
-                      !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a),
-                  )
-                }
-                onClick={() => {
-                  change?.({
-                    manualGroups: [
-                      ...groups,
-                      {
-                        id: 'group:' + crypto.randomUUID(),
-                        members: picks,
-                        name: groupName.trim(),
-                      },
-                    ],
-                  });
-                  pick([]);
-                  nameGroup('');
-                }}
-              >
-                Group {picks.length}
+      {document.getElementById('board-controls') &&
+        createPortal(
+          <>
+            {' '}
+            {openGroup && (
+              <button className="board-tools" onClick={() => enter('')}>
+                ← All addresses / {openGroup.name}
               </button>
-            </>
-          )}
-        </div>
-      )}
+            )}
+            {editing && !openGroup && (
+              <div className="board-tools">
+                <button onClick={() => composeNote()}>+ Note</button>
+                <button onClick={openNotes}>Note index</button>
+                <button onClick={undo}>Undo</button>
+                {picks.length < 2 && <small>Shift-click addresses to group them</small>}
+                {picks.length >= 2 && (
+                  <>
+                    <button onClick={() => findLinks?.(picks)}>Find connection</button>
+                    <input
+                      aria-label="Group name"
+                      placeholder="Group name"
+                      value={groupName}
+                      onChange={(e) => nameGroup(e.target.value)}
+                    />
+                    <button
+                      disabled={
+                        !groupName.trim() ||
+                        picks.some(
+                          (a) =>
+                            groups.some((g) => g.members.includes(a)) ||
+                            !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a),
+                        )
+                      }
+                      onClick={() => {
+                        change?.({
+                          manualGroups: [
+                            ...groups,
+                            {
+                              id: 'group:' + crypto.randomUUID(),
+                              members: picks,
+                              name: groupName.trim(),
+                            },
+                          ],
+                        });
+                        pick([]);
+                        nameGroup('');
+                      }}
+                    >
+                      Group {picks.length}
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </>,
+          document.getElementById('board-controls')!,
+        )}
       {nodeMenu && (
         <div className="board-pop">
           <strong>{groups.find((g) => g.id === nodeMenu)?.name ?? short(nodeMenu)}</strong>

@@ -2792,3 +2792,54 @@ dialog:has(.fund-outcome) {
     print-color-adjust: exact;
   }
 }
+
+#board-controls:empty {
+  display: none;
+}
+#board-controls {
+  flex: none;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 5px clamp(8px, 2vw, 30px);
+}
+#board-controls .board-tools {
+  position: static;
+  max-width: 100%;
+  padding: 0;
+}
+.board-tools small,
+.connection-search small {
+  color: var(--subtle);
+}
+.connection-search {
+  display: grid;
+  gap: 9px;
+}
+.connection-search p {
+  margin: 0.35em 0;
+}
+.connection-search > small {
+  display: block;
+}
+.path-results {
+  display: grid;
+  gap: 4px;
+  max-height: 210px;
+  overflow: auto;
+}
+.path-results button {
+  text-align: left;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 7px;
+  background: var(--surface);
+  color: var(--text);
+  display: grid;
+  gap: 3px;
+}
+.path-results [aria-pressed='true'] {
+  border-color: var(--accent);
+}
+#path-evidence {
+  scroll-margin-top: 8px;
+}

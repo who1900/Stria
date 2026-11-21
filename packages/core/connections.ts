@@ -63,24 +63,28 @@ export function findConnections(
               next.asset.mint === 'SOL' &&
               unwrapped.has(c.output.id))),
       )
-      .map((c) => [c.input, c.output]);
+      .map((c) => {
+        const unwrap = unwrapped.get(c.output.id);
+        return c.output.asset.id !== next.asset.id && unwrap
+          ? [c.input, c.output, unwrap]
+          : [c.input, c.output];
+      });
   }
-  const unwrapped = new Set<string>();
+  const unwrapped = new Map<string, Event>();
   for (const tx of s.transactions)
     for (const a of tx.actions)
       for (const id of a.swap?.output ?? []) {
         const out = tx.events.find((e) => e.id === id);
-        if (
+        const unwrap =
           out &&
-          tx.events.some(
+          tx.events.find(
             (e) =>
               e.kind === 'unwrap' &&
               e.source === out.target &&
               e.target === recipient(out) &&
               e.ordinal > out.ordinal,
-          )
-        )
-          unwrapped.add(id);
+          );
+        if (unwrap) unwrapped.set(id, unwrap);
       }
   const routes: Connection[] = [],
     peers = new Map<string, Set<string>>();

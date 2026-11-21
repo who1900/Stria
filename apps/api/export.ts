@@ -17,14 +17,18 @@ async function browserPage(renderToken: string, width: number, height: number) {
       return u.origin === origin ? route.continue() : route.abort();
     });
     await page.goto(`${origin}/render/${renderToken}`, {
-      waitUntil: 'networkidle',
+      waitUntil: 'domcontentloaded',
       timeout: 30000,
     });
     await page.waitForFunction(
-      () => typeof (window as any).striaSeek === 'function',
+      () =>
+        typeof (window as any).striaSeek === 'function' ||
+        !!document.querySelector('.render-stage > p')?.textContent,
       {},
-      { timeout: 20000 },
+      { timeout: 180000 },
     );
+    const failure = await page.locator('.render-stage > p').allTextContents();
+    if (failure.length) throw new Error('Render failed: ' + failure.join(' '));
     return { browser, page };
   } catch (e) {
     await browser.close();
