@@ -8,6 +8,11 @@ case "$revision" in *[!0-9a-f]*|'') exit 2;; esac
 compose(){ docker compose --project-directory "$home_dir" -f "$home_dir/compose.yaml" "$@"; }
 image="stria-local:$revision"
 docker build -f deploy/Dockerfile --build-arg "STRIA_RELEASE=$revision" -t "$image" .
+docker run --rm --network none --entrypoint node "$image" --import tsx -e "
+  const fs = require('node:fs');
+  for (const file of ['apps/api/server.ts', 'apps/api/worker.ts', 'packages/core/trace.ts', 'dist/web/index.html'])
+    fs.accessSync(file, fs.constants.R_OK);
+"
 previous=$(docker inspect stria-api-1 --format '{{.Image}}')
 previous_worker=$(docker inspect stria-worker-1 --format '{{.Image}}')
 prior_release=$(docker inspect stria-api-1 --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')

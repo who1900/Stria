@@ -22,5 +22,7 @@ if [[ $(git -C "$stage" rev-parse FETCH_HEAD) != "$revision" ]]; then
   echo 'Skipped superseded commit. A newer push owns master.'
   exit 0
 fi
+# The staging directory stays private. Files copied into the container must be readable by pwuser.
+umask 022
 git -C "$stage" checkout -q --detach FETCH_HEAD
 (cd "$stage" && sh deploy/release.sh "$revision")
