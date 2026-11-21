@@ -1,3 +1,4 @@
+import { printBoard } from './print-board';
 import { CanvasNoteNode, NoteForm } from './BoardNote';
 import type { CanvasNote, ViewSettings } from '../../../packages/core/types';
 import { swapAccounts, swapLegs } from './swap-legs';
@@ -1133,7 +1134,8 @@ function Canvas({
           },
           { once: true },
         );
-        window.print();
+        const canvas = document.querySelector<HTMLElement>('.canvas-area');
+        if (canvas) printBoard(canvas, snapshot);
       }),
     );
   };
@@ -1234,17 +1236,6 @@ function Canvas({
       proOptions={{ hideAttribution: true }}
       onlyRenderVisibleElements={!readonly}
     >
-      <div className="print-notes">
-        <h2>{snapshot.title}</h2>
-        {[
-          ...notes,
-          ...snapshot.comments.filter((c) => !notes.some((n) => n.commentId === c.id)),
-        ].map((n) => (
-          <p key={n.id}>
-            <strong>{n.kind}</strong> {n.text}
-          </p>
-        ))}
-      </div>
       <div className="canvas-stamp">
         Stria ·{' '}
         {new Date(snapshot.savedAt ?? snapshot.createdAt)

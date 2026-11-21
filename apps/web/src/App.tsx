@@ -276,14 +276,14 @@ function Inspector({
             e.actionId === selection,
         );
   const swapEvidence = swapAccounts(s.transactions).get(selection);
-  const label = accountLabel(s, selection),
-    balances = result.balances.filter(
-      (b) =>
-        b.account === selection ||
-        s.transactions.some((t) =>
-          t.balances.some((x) => x.account === b.account && x.owner === selection),
-        ),
-    );
+  const label = accountLabel(s, selection);
+  const balances = useMemo(() => {
+    if (e || action || tx) return [];
+    const accounts = new Set([selection]);
+    for (const t of s.transactions)
+      for (const b of t.balances) if (b.owner === selection) accounts.add(b.account);
+    return result.balances.filter((b) => accounts.has(b.account));
+  }, [e, action, tx, selection, s.transactions, result]);
   useEffect(() => {
     if (tx?.signature === selection) setTab('Sources & raw');
     setRaw(null);

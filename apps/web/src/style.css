@@ -2722,51 +2722,6 @@ dialog:has(.fund-outcome) {
     font-size: 8px;
   }
 }
-@media print {
-  @page {
-    size: A4 landscape;
-    margin: 10mm;
-  }
-  body,
-  #root {
-    height: auto !important;
-    overflow: visible !important;
-  }
-  body * {
-    visibility: hidden;
-  }
-  .canvas-area,
-  .canvas-area * {
-    visibility: visible;
-  }
-  .canvas-area {
-    position: absolute !important;
-    inset: 0 !important;
-    height: 175mm !important;
-    width: 100% !important;
-  }
-  .canvas-area .react-flow {
-    height: 100% !important;
-  }
-  .canvas-area :is(button, .board-tools, .board-pop, .board-print, .react-flow__controls, .player) {
-    visibility: hidden !important;
-  }
-  .print-notes {
-    display: block;
-    position: absolute;
-    top: 180mm;
-    width: 100%;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-  .canvas-stamp {
-    right: 10px;
-  }
-  * {
-    print-color-adjust: exact;
-  }
-}
-
 .transfer-pointer {
   position: absolute;
   inset: 0;
@@ -2781,12 +2736,59 @@ dialog:has(.fund-outcome) {
   stroke-width: 1;
   stroke-dasharray: 3 5;
 }
+
+#printed-investigation {
+  display: none;
+}
 @media print {
-  .transfer-pointer {
-    display: none;
+  @page {
+    size: A4 landscape;
+    margin: 10mm;
   }
-  .canvas-area,
-  .canvas-area > .react-flow {
+  body:has(#printed-investigation) {
     overflow: visible !important;
+    height: auto !important;
+    display: block;
+    background: white;
+    color: #171a20;
+  }
+  body:has(#printed-investigation) > :not(#printed-investigation) {
+    display: none !important;
+  }
+  #printed-investigation {
+    display: block;
+    width: 100%;
+    font-size: 11pt;
+    color: #171a20;
+  }
+  #printed-investigation h1 {
+    margin: 0 0 3mm;
+    font-size: 16pt;
+  }
+  .print-figure {
+    position: relative;
+    width: 100%;
+    height: 156mm;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--text);
+  }
+  #printed-investigation footer {
+    margin: 2mm 0 6mm;
+    color: #445;
+  }
+  #printed-investigation section {
+    break-inside: avoid;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  #printed-investigation section:first-of-type {
+    break-before: page;
+  }
+  #printed-investigation section p {
+    margin: 2mm 0 6mm;
+  }
+  #printed-investigation * {
+    print-color-adjust: exact;
   }
 }
