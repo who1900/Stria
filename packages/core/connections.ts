@@ -6,15 +6,27 @@ export interface Connection {
   events: Event[];
   wallets: string[];
 }
+export const maxConnectionIntermediaries = 4;
+export const defaultConnectionIntermediaries = 2;
 export function findConnections(
   s: Snapshot,
   addresses: string[],
   orderedRoute: boolean,
   start: number,
   end: number,
+  maxIntermediaries = defaultConnectionIntermediaries,
 ) {
+  if (
+    !Number.isInteger(maxIntermediaries) ||
+    maxIntermediaries < 0 ||
+    maxIntermediaries > maxConnectionIntermediaries
+  ) {
+    throw new RangeError('Unsupported connection search depth');
+  }
   const bySource = new Map<string, Event[]>(),
     authorities = new Set<string>();
+  const incoming = new Map<string, Set<string>>();
+  const unwrapped = new Map<string, Event>();
   const conversions = new Map<string, { input: Event; output: Event }[]>();
 
   for (const tx of ordered(s.transactions)) {
@@ -25,11 +37,26 @@ export function findConnections(
       const wallet = sender(e);
       if (!bySource.has(wallet)) bySource.set(wallet, []);
       bySource.get(wallet)!.push(e);
+      const dest = recipient(e);
+      if (!incoming.has(dest)) incoming.set(dest, new Set());
+      incoming.get(dest)!.add(wallet);
     }
     for (const a of tx.actions) {
       if (a.accounts.programAuthority) authorities.add(a.accounts.programAuthority);
       if (!a.swap) continue;
       const owner = a.swap.owner;
+      for (const id of a.swap.output) {
+        const out = byId.get(id);
+        if (out?.asset.mint !== 'So11111111111111111111111111111111111111112') continue;
+        const unwrap = tx.events.find(
+          (e) =>
+            e.kind === 'unwrap' &&
+            e.source === out.target &&
+            e.target === recipient(out) &&
+            e.ordinal > out.ordinal,
+        );
+        if (unwrap) unwrapped.set(id, unwrap);
+      }
       for (const i of a.swap.input)
         for (const o of a.swap.output) {
           const input = byId.get(i),
@@ -49,43 +76,28 @@ export function findConnections(
         : a.transactionIndex !== null &&
           b.transactionIndex !== null &&
           a.transactionIndex < b.transactionIndex));
-  function connect(first: Event, next: Event): Event[][] {
-    if (!later(first, next)) return [];
-    if (first.asset.id === next.asset.id) return [[]];
-    return (conversions.get(recipient(first)) ?? [])
-      .filter(
-        (c) =>
-          later(first, c.input) &&
-          later(c.output, next) &&
-          first.asset.id === c.input.asset.id &&
-          (c.output.asset.id === next.asset.id ||
-            (c.output.asset.mint === 'So11111111111111111111111111111111111111112' &&
-              next.asset.mint === 'SOL' &&
-              unwrapped.has(c.output.id))),
-      )
-      .map((c) => {
-        const unwrap = unwrapped.get(c.output.id);
-        return c.output.asset.id !== next.asset.id && unwrap
-          ? [c.input, c.output, unwrap]
-          : [c.input, c.output];
-      });
-  }
-  const unwrapped = new Map<string, Event>();
-  for (const tx of s.transactions)
-    for (const a of tx.actions)
-      for (const id of a.swap?.output ?? []) {
-        const out = tx.events.find((e) => e.id === id);
-        const unwrap =
-          out &&
-          tx.events.find(
-            (e) =>
-              e.kind === 'unwrap' &&
-              e.source === out.target &&
-              e.target === recipient(out) &&
-              e.ordinal > out.ordinal,
-          );
-        if (unwrap) unwrapped.set(id, unwrap);
+  function* connect(first: Event | undefined, next: Event): Generator<Event[]> {
+    if (!first) {
+      yield [];
+      return;
+    }
+    if (!later(first, next)) return;
+    if (first.asset.id === next.asset.id) {
+      yield [];
+      return;
+    }
+    for (const { input, output } of conversions.get(recipient(first)) ?? []) {
+      if (!budget()) return;
+      if (first.asset.id !== input.asset.id || !later(first, input) || !later(output, next))
+        continue;
+      if (output.asset.id === next.asset.id) {
+        yield [input, output];
+        continue;
       }
+      const unwrap = unwrapped.get(output.id);
+      if (next.asset.mint === 'SOL' && unwrap && later(unwrap, next)) yield [input, output, unwrap];
+    }
+  }
   const routes: Connection[] = [],
     peers = new Map<string, Set<string>>();
   let checks = 0,
@@ -103,41 +115,67 @@ export function findConnections(
       if (!peers.has(b)) peers.set(b, new Set());
       peers.get(b)!.add(a);
     }
+  // Reverse reachability is a lower bound. Chronology and asset continuity are
+  // checked against the actual movements during forward traversal.
+  const distances = new Map<string, Map<string, number>>();
+  function distancesTo(target: string) {
+    const cached = distances.get(target);
+    if (cached) return cached;
+    const result = new Map([[target, 0]]);
+    let frontier = [target];
+    for (let hops = 1; hops <= maxIntermediaries + 1 && frontier.length; hops++) {
+      const next: string[] = [];
+      for (const wallet of frontier) {
+        for (const source of incoming.get(wallet) ?? []) {
+          if (result.has(source)) continue;
+          result.set(source, hops);
+          if (
+            !authorities.has(source) &&
+            !serviceBoundary(s, source) &&
+            !addresses.includes(source)
+          )
+            next.push(source);
+        }
+      }
+      frontier = next;
+    }
+    distances.set(target, result);
+    return result;
+  }
   function visit(
     wallet: string,
     targets: string[],
     events: Event[],
     wallets: string[],
-    via: boolean,
+    remaining: number,
   ) {
+    const distance = distancesTo(targets[0]);
+    if ((distance.get(wallet) ?? Infinity) > remaining + 1) return;
     for (const e of bySource.get(wallet) ?? []) {
       if (!budget()) return;
       const dest = recipient(e);
-      if (wallets.includes(dest)) continue;
-      const last = events.at(-1),
-        alternatives = last ? connect(last, e) : [[]];
-      for (const conversion of alternatives) {
+      if (wallets.includes(dest) || (distance.get(dest) ?? Infinity) > remaining) continue;
+      const arrived = dest === targets[0];
+      if (
+        !arrived &&
+        (addresses.includes(dest) || authorities.has(dest) || serviceBoundary(s, dest))
+      )
+        continue;
+      for (const conversion of connect(events.at(-1), e)) {
         if (!budget()) return;
         const nextEvents = [...events, ...conversion, e],
           nextWallets = [...wallets, dest];
-        if (dest === targets[0]) {
-          if (targets.length === 1) routes.push({ events: nextEvents, wallets: nextWallets });
-          else if (!authorities.has(dest) && !serviceBoundary(s, dest))
-            visit(dest, targets.slice(1), nextEvents, nextWallets, true);
-        } else if (
-          via &&
-          !addresses.includes(dest) &&
-          bySource.has(dest) &&
-          !authorities.has(dest) &&
-          !serviceBoundary(s, dest)
-        ) {
-          visit(dest, targets, nextEvents, nextWallets, false);
-        }
+        if (!arrived) visit(dest, targets, nextEvents, nextWallets, remaining - 1);
+        else if (targets.length === 1) routes.push({ events: nextEvents, wallets: nextWallets });
+        else if (!authorities.has(dest) && !serviceBoundary(s, dest))
+          visit(dest, targets.slice(1), nextEvents, nextWallets, maxIntermediaries);
       }
     }
   }
-  if (orderedRoute) visit(addresses[0], addresses.slice(1), [], [addresses[0]], true);
+  if (orderedRoute) visit(addresses[0], addresses.slice(1), [], [addresses[0]], maxIntermediaries);
   else
-    for (const a of addresses) for (const b of addresses) if (a !== b) visit(a, [b], [], [a], true);
+    for (const a of addresses)
+      for (const b of addresses) if (a !== b) visit(a, [b], [], [a], maxIntermediaries);
+  routes.sort((a, b) => a.wallets.length - b.wallets.length);
   return { routes, common: [...peers].filter(([, owners]) => owners.size > 1), limited };
 }

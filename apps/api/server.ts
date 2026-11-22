@@ -1,3 +1,8 @@
+import {
+  maxConnectionIntermediaries,
+  defaultConnectionIntermediaries,
+} from '../../packages/core/connections.js';
+import { historyCandidates } from './connection-history.js';
 import { resolveTokenSymbols } from './token-metadata.js';
 import { decodedSales, upstreamTransfers } from '../../packages/core/sale-alerts.js';
 import { poolMovements, withdrawalWindow } from '../../packages/core/liquidity.js';
@@ -115,6 +120,7 @@ const viewSchema = z.object({
   hideTips: z.boolean().optional(),
   hiddenTransactions: z.array(signature).max(20000).optional(),
   contextEventIds: z.array(z.string().max(256)).max(100000).optional(),
+  connectionPath: z.array(z.string().max(256)).max(128).optional(),
   focusEvents: z.array(z.string().max(256)).max(20000).optional(),
   comparisonInputs: z.array(z.string().max(256)).max(12).optional(),
   showContext: z.boolean().optional(),
@@ -929,6 +935,13 @@ app.post('/api/import', async (req) => {
 const connectionHistoryInput = z
   .object({
     addresses: z.array(pubkey).min(2).max(6),
+    expand: z.boolean().default(false),
+    maxIntermediaries: z
+      .number()
+      .int()
+      .min(0)
+      .max(maxConnectionIntermediaries)
+      .default(defaultConnectionIntermediaries),
     start: z.iso.date(),
     end: z.iso.date(),
     revision: z.number().int().optional(),
@@ -951,18 +964,29 @@ async function connectionHistory(req: FastifyRequest) {
     c.fromSlot === 0;
   const coverage = [...(s?.coverage ?? [])],
     txs = new Map((s?.transactions ?? []).map((t) => [t.signature, t]));
+  const candidates =
+    input.expand && s
+      ? historyCandidates(s, input.addresses, input.maxIntermediaries, from, through)
+      : [...new Set(input.addresses)];
+  const prior = new Map(coverage.filter((c) => matches(c, c.address)).map((c) => [c.address, c]));
+  const pending = candidates.filter((address) => {
+    const previous = prior.get(address);
+    return !previous || (previous.status !== 'complete' && !!previous.cursor);
+  });
+  // Give newly discovered accounts a first page before paging prolific accounts again.
+  pending.sort((a, b) => (prior.get(a)?.transactions ?? 0) - (prior.get(b)?.transactions ?? 0));
+  if (!pending.length && s) return s;
   const cutoff = await provider.rpc('getSlot', [{ commitment: 'finalized' }]);
-  for (const address of new Set(input.addresses)) {
+  for (const address of pending.slice(0, input.expand ? 4 : 6)) {
     const i = coverage.findIndex((c) => matches(c, address)),
-      prev = coverage[i];
-    if (prev && (prev.status === 'complete' || !prev.cursor)) continue;
+      prev = prior.get(address);
     const h = await provider.history(
       address,
       0,
       prev?.toSlot ?? cutoff,
       prev?.cursor,
       through,
-      50,
+      input.expand ? 25 : 50,
       'desc',
       from,
     );

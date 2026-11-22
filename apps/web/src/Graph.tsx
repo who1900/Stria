@@ -1,3 +1,5 @@
+import { Scan } from 'lucide-react';
+import { CompactSlot } from './CompactSlot';
 import { createPortal } from 'react-dom';
 import { printBoard } from './print-board';
 import { CanvasNoteNode, NoteForm } from './BoardNote';
@@ -141,6 +143,11 @@ const WalletNode = memo(({ data }: NodeProps) => {
       {(d.incident || d.warnings?.length || d.category === 'investigation') &&
         d.label !== short(d.address) &&
         !d.action && <small>{short(d.address)}</small>}
+      {d.internalSteps?.map((label: string) => (
+        <small className="found-path-step" key={label}>
+          {label}
+        </small>
+      ))}
       {d.entityRole && <small className="entity-role">{d.entityRole}</small>}
       {d.amount && (
         <span className="station-balance" title="Attributed balance">
@@ -274,7 +281,12 @@ function TraceEdge(props: EdgeProps) {
           onContextMenu={d.openMenu}
           onClick={() => d.inspect()}
         >
-          {(d.active || d.largest) && d.event.kind === 'transfer' ? (
+          {d.pathStep && (
+            <small className="found-path-step">
+              Path {d.pathStep}/{d.pathLength}
+            </small>
+          )}
+          {(d.active || d.largest || d.pathStep) && d.event.kind === 'transfer' ? (
             <>
               <b>
                 {formatAmount(d.event.amount, d.event.asset.decimals, d.event.asset.decimals)}{' '}
@@ -444,6 +456,9 @@ function largestTransfer(snapshot: Snapshot, transfers: Event[]) {
   return { root, allocations, value, sameAsset, unpriced };
 }
 function Canvas({
+  compactTools,
+  compactDetail,
+  compactDock,
   snapshot,
   step,
   progress,
@@ -460,6 +475,9 @@ function Canvas({
   follow,
   onManual,
 }: {
+  compactTools?: HTMLElement | null;
+  compactDetail?: HTMLElement | null;
+  compactDock?: HTMLElement | null;
   editing?: boolean;
   change?: (patch: Partial<ViewSettings>) => void;
   findLinks?: (addresses: string[]) => void;
@@ -578,6 +596,10 @@ function Canvas({
   const [drag, setDrag] = useState<Record<string, { x: number; y: number }>>({});
   // Controlled nodes must retain measurements across animation frames.
   const [measured, setMeasured] = useState<Record<string, { width: number; height: number }>>({});
+  const pathSteps = useMemo(
+    () => new Map((snapshot.view.connectionPath ?? []).map((id, i) => [id, i + 1])),
+    [snapshot.view.connectionPath],
+  );
   const projection = useMemo(() => {
     const map = new Map<string, any>(),
       edges: Edge[] = [],
@@ -670,6 +692,18 @@ function Canvas({
       } else {
         source = groups.find((g) => g.members.includes(source))?.id ?? source;
         target = groups.find((g) => g.members.includes(target))?.id ?? target;
+      }
+      if (source === target && pathSteps.has(e.id)) {
+        addNode(source);
+        const data = map.get(source).data;
+        const label =
+          'Path ' +
+          pathSteps.get(e.id) +
+          '/' +
+          pathSteps.size +
+          ' · ' +
+          (groups.some((g) => g.id === source) ? 'inside group' : e.kind);
+        data.internalSteps = [...(data.internalSteps ?? []), label];
       }
       if (source === target && groups.some((g) => g.id === source)) {
         addNode(source);
@@ -964,6 +998,7 @@ function Canvas({
   const edges = useMemo(
     () =>
       [...projection.routes.values()].map((group) => {
+        const pathEdge = group.find((edge) => pathSteps.has((edge.data!.event as Event).id));
         const rootEdge = group.find((edge) => (edge.data!.event as Event).id === largest?.root.id);
         const attributedEdge =
           largest &&
@@ -973,6 +1008,7 @@ function Canvas({
         const e =
           group.find((edge) => focus && (edge.data?.event as Event).id === focus.eventId) ??
           group.find((edge) => edge.data?.index === step) ??
+          pathEdge ??
           rootEdge ??
           attributedEdge ??
           group.reduce<Edge | undefined>(
@@ -1034,6 +1070,8 @@ function Canvas({
           data: {
             ...d,
             inspect,
+            pathStep: pathSteps.get(d.event.id),
+            pathLength: pathSteps.size,
             openMenu:
               !readonly && onHideTransaction
                 ? (ev: ReactMouseEvent) => {
@@ -1088,6 +1126,7 @@ function Canvas({
       projection.incoming,
       layoutPositions,
       drag,
+      pathSteps,
       snapshot.view.positions,
       snapshot.model,
       result,
@@ -1101,14 +1140,15 @@ function Canvas({
       void rf.setViewport(originalView.current);
       return;
     }
-    const current = projection.timeRows
-      ? projection.edges.find((e) => e.data?.index === step)
-      : undefined;
+    const current =
+      (projection.timeRows || compactDock !== undefined) && !focus
+        ? projection.edges.find((e) => e.data?.index === step)
+        : undefined;
     void rf.fitView({
       nodes: current ? [{ id: current.source }, { id: current.target }] : undefined,
       padding: 0.08,
       maxZoom: 1,
-      minZoom: projection.timeRows ? 0.95 : 0.15,
+      minZoom: projection.timeRows ? 0.95 : current && compactDock !== undefined ? 0.62 : 0.15,
       duration: 0,
     });
   }, [
@@ -1118,6 +1158,7 @@ function Canvas({
     snapshot.view.collapseSwaps,
     snapshot.view.groupOwners,
     projection.timeRows,
+    compactTools !== undefined,
   ]);
   useEffect(() => {
     if (initialized && follow && active) {
@@ -1188,7 +1229,10 @@ function Canvas({
       onNodeClick={(ev, n) => {
         if (n.type === 'note') return;
         chooseRoute(null);
-        if (editing && ev.shiftKey) {
+        if (
+          editing &&
+          (ev.shiftKey || (compactDock !== undefined && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(n.id)))
+        ) {
           pick((list) => (list.includes(n.id) ? list.filter((a) => a !== n.id) : [...list, n.id]));
           return;
         }
@@ -1303,7 +1347,6 @@ function Canvas({
       {document.getElementById('board-controls') &&
         createPortal(
           <>
-            {' '}
             {openGroup && (
               <button className="board-tools" onClick={() => enter('')}>
                 ← All addresses / {openGroup.name}
@@ -1314,7 +1357,13 @@ function Canvas({
                 <button onClick={() => composeNote()}>+ Note</button>
                 <button onClick={openNotes}>Note index</button>
                 <button onClick={undo}>Undo</button>
-                {picks.length < 2 && <small>Shift-click addresses to group them</small>}
+                {picks.length < 2 && (
+                  <small>
+                    {compactDock !== undefined
+                      ? 'Tap addresses to group them'
+                      : 'Shift-click addresses to group them'}
+                  </small>
+                )}
                 {picks.length >= 2 && (
                   <>
                     <button onClick={() => findLinks?.(picks)}>Find connection</button>
@@ -1357,138 +1406,146 @@ function Canvas({
           </>,
           document.getElementById('board-controls')!,
         )}
-      {nodeMenu && (
-        <div className="board-pop">
-          <strong>{groups.find((g) => g.id === nodeMenu)?.name ?? short(nodeMenu)}</strong>
-          {groups.some((g) => g.id === nodeMenu) ? (
-            <>
-              <button
-                onClick={() => {
-                  enter(nodeMenu);
-                  setNodeMenu('');
-                }}
-              >
-                Open group
-              </button>
-              {editing && (
+      <CompactSlot host={compactDetail}>
+        {nodeMenu && !note && (
+          <div className="board-pop">
+            <strong>{groups.find((g) => g.id === nodeMenu)?.name ?? short(nodeMenu)}</strong>
+            {groups.some((g) => g.id === nodeMenu) ? (
+              <>
                 <button
                   onClick={() => {
-                    change?.({ manualGroups: groups.filter((g) => g.id !== nodeMenu) });
+                    enter(nodeMenu);
                     setNodeMenu('');
                   }}
                 >
-                  Ungroup
+                  Open group
                 </button>
-              )}
-            </>
-          ) : (
-            <button onClick={() => composeNote(nodeMenu)}>Attach note</button>
-          )}
-          <button onClick={() => setNodeMenu('')}>Close</button>
-        </div>
-      )}
-      {selectedRoute && selected && !note && (
-        <>
-          <TransferPointer route={'route:' + selectedRoute.source + '>' + selectedRoute.target} />
-          <div className="board-pop transfer-callout" role="region" aria-label="Transfer detail">
-            {selectedRoute.members.length > 1 && (
-              <select
-                aria-label="Choose movement"
-                value={selectedRoute.index}
-                onChange={(e) => chooseRoute({ ...selectedRoute, index: Number(e.target.value) })}
-              >
-                {selectedRoute.members.map((e, i) => (
-                  <option key={i} value={i}>
-                    {formatAmount(e.amount, e.asset.decimals, e.asset.decimals)} {e.asset.symbol} ·{' '}
-                    {short(e.signature)} / {e.path}
-                  </option>
-                ))}
-              </select>
+                {editing && (
+                  <button
+                    onClick={() => {
+                      change?.({ manualGroups: groups.filter((g) => g.id !== nodeMenu) });
+                      setNodeMenu('');
+                    }}
+                  >
+                    Ungroup
+                  </button>
+                )}
+              </>
+            ) : (
+              <button onClick={() => composeNote(nodeMenu)}>Attach note</button>
             )}
-            <strong>
-              {formatAmount(selected.amount, selected.asset.decimals, selected.asset.decimals)}{' '}
-              {selected.asset.symbol}
-            </strong>
-            <span>
-              {short(selected.sourceOwner ?? selected.source)} →{' '}
-              {short(selected.targetOwner ?? selected.target)}
-            </span>
-            <small>
-              {selected.time
-                ? new Date(selected.time * 1000).toISOString().replace('T', ' ').slice(0, 19) +
-                  ' UTC'
-                : 'Slot ' + selected.slot}
-            </small>
-            <div>
-              <code title={selected.signature}>{short(selected.signature, 8)}</code>{' '}
-              <button onClick={() => void navigator.clipboard.writeText(selected.signature)}>
-                Copy signature
-              </button>
-            </div>
-            <div>
-              <a
-                target="_blank"
-                rel="noreferrer"
-                href={'https://solscan.io/tx/' + selected.signature}
-              >
-                Solscan ↗
-              </a>{' '}
-              ·{' '}
-              <a
-                target="_blank"
-                rel="noreferrer"
-                href={'https://explorer.solana.com/tx/' + selected.signature}
-              >
-                Solana Explorer ↗
-              </a>
-            </div>
-            <div>
-              <button
-                onClick={() => {
-                  onSelect(selected.id);
-                  chooseRoute(null);
-                }}
-              >
-                Details
-              </button>
-              {!readonly && <button onClick={() => composeNote(selected.id)}>Note</button>}
-              <button
-                onClick={() => {
-                  originalView.current = rf.getViewport();
-                  setFocus({
-                    source: selectedRoute.source,
-                    target: selectedRoute.target,
-                    eventId: selected.id,
-                    index: events.findIndex((e) => e.id === selected.id),
-                  });
-                  chooseRoute(null);
-                }}
-              >
-                Isolate
-              </button>
-              <button onClick={() => chooseRoute(null)}>Close</button>
-            </div>
+            <button onClick={() => setNodeMenu('')}>Close</button>
           </div>
-        </>
-      )}
-      {note && (
-        <NoteForm
-          key={note.id}
-          note={note}
-          close={() => setNote(null)}
-          save={updateNote}
-          remove={() => {
-            change?.({ canvasNotes: notes.filter((n) => n.id !== note.id) });
-            setNote(null);
-          }}
-        />
-      )}
-      {!readonly && (
-        <div className="board-print">
-          <button onClick={() => showPrint(false)}>Print view</button>
-          <button onClick={() => showPrint(true)}>Print full map</button>
-        </div>
-      )}
+        )}
+        {selectedRoute && selected && !note && (
+          <>
+            {compactDetail === undefined && (
+              <TransferPointer
+                route={'route:' + selectedRoute.source + '>' + selectedRoute.target}
+              />
+            )}
+            <div className="board-pop transfer-callout" role="region" aria-label="Transfer detail">
+              {selectedRoute.members.length > 1 && (
+                <select
+                  aria-label="Choose movement"
+                  value={selectedRoute.index}
+                  onChange={(e) => chooseRoute({ ...selectedRoute, index: Number(e.target.value) })}
+                >
+                  {selectedRoute.members.map((e, i) => (
+                    <option key={i} value={i}>
+                      {formatAmount(e.amount, e.asset.decimals, e.asset.decimals)} {e.asset.symbol}{' '}
+                      · {short(e.signature)} / {e.path}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <strong>
+                {formatAmount(selected.amount, selected.asset.decimals, selected.asset.decimals)}{' '}
+                {selected.asset.symbol}
+              </strong>
+              <span>
+                {short(selected.sourceOwner ?? selected.source)} →{' '}
+                {short(selected.targetOwner ?? selected.target)}
+              </span>
+              <small>
+                {selected.time
+                  ? new Date(selected.time * 1000).toISOString().replace('T', ' ').slice(0, 19) +
+                    ' UTC'
+                  : 'Slot ' + selected.slot}
+              </small>
+              <div>
+                <code title={selected.signature}>{short(selected.signature, 8)}</code>{' '}
+                <button onClick={() => void navigator.clipboard.writeText(selected.signature)}>
+                  Copy signature
+                </button>
+              </div>
+              <div>
+                <a
+                  target="_blank"
+                  rel="noreferrer"
+                  href={'https://solscan.io/tx/' + selected.signature}
+                >
+                  Solscan ↗
+                </a>{' '}
+                ·{' '}
+                <a
+                  target="_blank"
+                  rel="noreferrer"
+                  href={'https://explorer.solana.com/tx/' + selected.signature}
+                >
+                  Solana Explorer ↗
+                </a>
+              </div>
+              <div>
+                <button
+                  onClick={() => {
+                    onSelect(selected.id);
+                    chooseRoute(null);
+                  }}
+                >
+                  Details
+                </button>
+                {!readonly && <button onClick={() => composeNote(selected.id)}>Note</button>}
+                <button
+                  onClick={() => {
+                    originalView.current = rf.getViewport();
+                    setFocus({
+                      source: selectedRoute.source,
+                      target: selectedRoute.target,
+                      eventId: selected.id,
+                      index: events.findIndex((e) => e.id === selected.id),
+                    });
+                    chooseRoute(null);
+                  }}
+                >
+                  Isolate
+                </button>
+                <button onClick={() => chooseRoute(null)}>Close</button>
+              </div>
+            </div>
+          </>
+        )}
+        {note && (
+          <NoteForm
+            key={note.id}
+            note={note}
+            close={() => setNote(null)}
+            save={updateNote}
+            remove={() => {
+              change?.({ canvasNotes: notes.filter((n) => n.id !== note.id) });
+              setNote(null);
+            }}
+          />
+        )}
+      </CompactSlot>
+      <CompactSlot host={compactTools}>
+        {!readonly && (
+          <div className="board-print">
+            <button onClick={() => showPrint(false)}>Print view</button>
+            <button onClick={() => showPrint(true)}>Print full map</button>
+          </div>
+        )}
+      </CompactSlot>
       {menu && onHideTransaction && (
         <div
           ref={menuRef}
@@ -1542,47 +1599,61 @@ function Canvas({
           })()}
         </div>
       )}
-      {!focus && largest && !readonly && (
-        <button
-          className="largest-key secondary nodrag nopan"
-          title={`Largest visible transfer${largest.sameAsset ? ' in this asset' : ' by historical USD value'}. ${largest.sameAsset ? '' : largest.unpriced + ' unpriced transfers excluded. '}${snapshot.model} estimates onward flow in loaded history; dashed lines indicate uncertainty. Open transfer.`}
-          onClick={() => {
-            const chainNodes = new Set(
-              edges
-                .filter((e) => e.data.chain || e.data.largest)
-                .flatMap((e) => [e.source, e.target]),
-            );
-            onManual();
-            onSelect(largest.root.id);
-            void rf.fitView({
-              nodes: [...chainNodes].map((id) => ({ id })),
-              padding: 0.16,
-              maxZoom: 1,
-            });
-          }}
-        >
-          <span aria-hidden="true">━</span> {largest.sameAsset ? 'Largest' : 'Largest priced'} ·{' '}
-          {Number.isFinite(largest.value) && !largest.sameAsset
-            ? new Intl.NumberFormat('en-US', {
-                style: 'currency',
-                currency: 'USD',
-                maximumFractionDigits: 2,
-              }).format(largest.value)
-            : formatAmount(largest.root.amount, largest.root.asset.decimals, 4) +
-              ' ' +
-              largest.root.asset.symbol}
-          {' · '}
-          {edges.some((e) => e.data.chain && !e.data.largest)
-            ? snapshot.model + ' chain'
-            : 'No onward link shown'}
-        </button>
-      )}
-      {focus && (
-        <button className="branch-back secondary nodrag nopan" onClick={leaveFocus}>
-          ← Back to map
-        </button>
-      )}
-      {!readonly && (
+      <CompactSlot host={compactTools}>
+        {!focus && largest && !readonly && (
+          <button
+            className="largest-key secondary nodrag nopan"
+            title={`Largest visible transfer${largest.sameAsset ? ' in this asset' : ' by historical USD value'}. ${largest.sameAsset ? '' : largest.unpriced + ' unpriced transfers excluded. '}${snapshot.model} estimates onward flow in loaded history; dashed lines indicate uncertainty. Open transfer.`}
+            onClick={() => {
+              const chainNodes = new Set(
+                edges
+                  .filter((e) => e.data.chain || e.data.largest)
+                  .flatMap((e) => [e.source, e.target]),
+              );
+              onManual();
+              onSelect(largest.root.id);
+              void rf.fitView({
+                nodes: [...chainNodes].map((id) => ({ id })),
+                padding: 0.16,
+                maxZoom: 1,
+              });
+            }}
+          >
+            <span aria-hidden="true">━</span> {largest.sameAsset ? 'Largest' : 'Largest priced'} ·{' '}
+            {Number.isFinite(largest.value) && !largest.sameAsset
+              ? new Intl.NumberFormat('en-US', {
+                  style: 'currency',
+                  currency: 'USD',
+                  maximumFractionDigits: 2,
+                }).format(largest.value)
+              : formatAmount(largest.root.amount, largest.root.asset.decimals, 4) +
+                ' ' +
+                largest.root.asset.symbol}
+            {' · '}
+            {edges.some((e) => e.data.chain && !e.data.largest)
+              ? snapshot.model + ' chain'
+              : 'No onward link shown'}
+          </button>
+        )}
+      </CompactSlot>
+      <CompactSlot host={compactDock}>
+        {focus && (
+          <button className="branch-back secondary nodrag nopan" onClick={leaveFocus}>
+            ← Back to map
+          </button>
+        )}
+      </CompactSlot>
+      {compactDock &&
+        createPortal(
+          <button
+            aria-label="Fit map"
+            onClick={() => rf.fitView({ padding: 0.1, maxZoom: 1, minZoom: 0.15 })}
+          >
+            <Scan size={17} />
+          </button>,
+          compactDock,
+        )}
+      {compactDock === undefined && !readonly && (
         <Controls
           showInteractive={false}
           orientation="horizontal"

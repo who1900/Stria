@@ -1,3 +1,4 @@
+import { historyCandidates } from '../apps/api/connection-history.js';
 import { findConnections } from '../packages/core/connections.js';
 import {
   directIncident,
@@ -491,4 +492,62 @@ test('Connection search respects chronological direction and distinguishes share
   assert.equal(shared.routes.length, 0);
   assert.equal(shared.common[0][0], 'B');
   assert.equal(findConnections(s, ['A', 'C'], true, 0, 2).routes.length, 0);
+});
+
+test('Connection depth counts intermediary wallets per requested segment and preserves chronology', () => {
+  const s = snapshot([
+    tx([event('ab', 'A', 'B', '10', 1)]),
+    tx([event('cd-early', 'C', 'D', '5', 2)]),
+    tx([event('bc', 'B', 'C', '8', 3)]),
+    tx([event('cd', 'C', 'D', '7', 4)]),
+    tx([event('de', 'D', 'E', '6', 5)]),
+    tx([event('ef', 'E', 'F', '5', 6)]),
+    tx([event('fg', 'F', 'G', '4', 7)]),
+  ]);
+  const paths = (addresses: string[], depth: number) =>
+    findConnections(s, addresses, true, 0, 10, depth).routes.map((r) => r.events.map((e) => e.id));
+  assert.deepEqual(paths(['A', 'B'], 0), [['ab']]);
+  assert.deepEqual(paths(['A', 'C'], 0), []);
+  assert.deepEqual(paths(['A', 'D'], 1), []);
+  assert.deepEqual(paths(['A', 'D'], 2), [['ab', 'bc', 'cd']]);
+  assert.deepEqual(paths(['A', 'D', 'G'], 2), [['ab', 'bc', 'cd', 'de', 'ef', 'fg']]);
+  assert.deepEqual(paths(['A', 'G'], 4), []);
+  assert.throws(() => paths(['A', 'D'], -1), RangeError);
+  s.labels.push({
+    address: 'B',
+    label: 'Exchange',
+    category: 'cex',
+    source: 'test',
+    updatedAt: '2026-01-01',
+  });
+  const withBoundary = { ...s, labels: [...s.labels] };
+  assert.equal(findConnections(withBoundary, ['A', 'D'], true, 0, 10, 2).routes.length, 0);
+  assert.equal(findConnections(withBoundary, ['A', 'B'], true, 0, 10, 2).routes.length, 1);
+});
+
+test('History expansion advances wallet frontiers in both directions without crossing services or dates', () => {
+  const [start, end, a, b, c, d, service, past] = Array.from({ length: 8 }, (_, i) =>
+    bs58.encode(Buffer.alloc(32, i + 1)),
+  );
+  const s = snapshot([
+    tx([event('one', start, a, '5', 1)]),
+    tx([event('two', a, b, '4', 2)]),
+    tx([event('backTwo', c, d, '3', 3)]),
+    tx([event('backOne', d, end, '2', 4)]),
+    tx([event('toService', start, service, '2', 5)]),
+    tx([event('outside', start, past, '2', 9)]),
+  ]);
+  s.labels = [
+    {
+      address: service,
+      label: 'Exchange',
+      category: 'cex',
+      source: 'test',
+      updatedAt: '2026-01-01',
+    },
+  ];
+  const frontier = (depth: number) => new Set(historyCandidates(s, [start, end], depth, 0, 8));
+  assert.deepEqual(frontier(0), new Set([start, end]));
+  assert.deepEqual(frontier(1), new Set([start, end, a, d]));
+  assert.deepEqual(frontier(2), new Set([start, end, a, b, c, d]));
 });

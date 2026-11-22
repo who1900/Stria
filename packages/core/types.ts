@@ -165,6 +165,7 @@ export interface ViewSettings {
   hiddenTransactions?: string[];
   contextEventIds?: string[];
   focusEvents?: string[];
+  connectionPath?: string[];
   comparisonInputs?: string[];
   showContext?: boolean;
   groupOwners: boolean;

@@ -1,8 +1,10 @@
 import { swapLegs } from './swap-legs';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { calculate } from '../../../packages/core/trace';
 import {
   findConnections,
+  defaultConnectionIntermediaries,
+  maxConnectionIntermediaries,
   sender,
   recipient,
   type Connection,
@@ -13,21 +15,33 @@ import { parseSearch } from '../../../packages/core/search';
 export function Connections({
   s,
   initial,
+  historyBlocked,
   loaded,
   apply,
 }: {
   s: Snapshot | null;
   initial: string[];
+  historyBlocked: boolean;
   loaded: (s: Snapshot) => void;
   apply: (ids: string[], fresh: boolean) => void;
 }) {
   const [fresh] = useState(!s);
   const [fields, setFields] = useState(initial.length >= 2 ? initial : ['', '']),
+    [editSearch, setEditSearch] = useState(true),
+    [depth, setDepth] = useState(defaultConnectionIntermediaries),
     [ordered, setOrdered] = useState(false),
     [error, setError] = useState(''),
     [busy, setBusy] = useState(false),
     [pick, setPick] = useState<Connection | null>(null),
     [query, setQuery] = useState<string[] | null>(null);
+  const active = useRef(false);
+  const previousResult = useRef(0);
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
   const dates = useMemo(() => s?.transactions.flatMap((t) => (t.time ? [t.time] : [])) ?? [], [s]);
   const date = (t: number) => new Date(t * 1000).toISOString().slice(0, 10),
     now = Date.now() / 1000;
@@ -53,20 +67,24 @@ export function Connections({
     setBusy(true);
     try {
       const a = validate();
-      if (!s || fetchHistory)
-        loaded(
-          await post((s ? '/traces/' + s.id : '') + '/connections/history', {
-            addresses: a,
-            start,
-            end,
-            revision: s?.revision,
-          }),
-        );
+      if (!s || fetchHistory) {
+        const next = await post<Snapshot>((s ? '/traces/' + s.id : '') + '/connections/history', {
+          addresses: a,
+          start,
+          end,
+          revision: s?.revision,
+          maxIntermediaries: depth,
+          expand: fetchHistory,
+        });
+        if (!active.current) return;
+        loaded(next);
+      }
       setQuery(a);
+      setEditSearch(false);
     } catch (e) {
-      setError(String(e));
+      if (active.current) setError(String(e));
     } finally {
-      setBusy(false);
+      if (active.current) setBusy(false);
     }
   }
   const results = useMemo(
@@ -78,10 +96,39 @@ export function Connections({
             ordered,
             Date.parse(start) / 1000,
             Date.parse(end) / 1000 + 86399,
+            depth,
           )
         : null,
-    [query, s, ordered, start, end],
+    [query, s, ordered, start, end, depth],
   );
+  const routePreviews = useMemo(() => {
+    const sameWallets = new Map<string, Connection[]>();
+    for (const route of results?.routes ?? []) {
+      const key = route.wallets.join('>');
+      const siblings = sameWallets.get(key);
+      if (siblings) siblings.push(route);
+      else sameWallets.set(key, [route]);
+    }
+    const preview = new Map<Connection, Connection['events'][number]>();
+    for (const siblings of sameWallets.values()) {
+      const frequency = new Map<string, number>();
+      for (const r of siblings)
+        for (const e of r.events) frequency.set(e.id, (frequency.get(e.id) ?? 0) + 1);
+      for (const r of siblings) {
+        // Parallel swaps often share the first two transfers and the cash-out.
+        // Surface the operation that best distinguishes this candidate.
+        const initial = r.events.length > 2 ? r.events[1] : r.events[r.events.length - 1];
+        preview.set(
+          r,
+          r.events.reduce(
+            (best, e) => (frequency.get(e.id)! < frequency.get(best.id)! ? e : best),
+            initial,
+          ),
+        );
+      }
+    }
+    return preview;
+  }, [results]);
   const legLabels = useMemo(() => {
     if (!s || !pick) return new Map<string, string>();
     const sigs = new Set(pick.events.map((e) => e.signature));
@@ -118,81 +165,196 @@ export function Connections({
       );
     });
   }, [s, pick]);
-  return (
-    <section className="settings connection-search">
-      <label>Wallets</label>
-      {fields.map((v, i) => (
-        <input
-          key={i}
-          aria-label={'Wallet ' + (i + 1)}
-          value={v}
-          onChange={(e) => {
-            setFields(fields.map((x, j) => (i === j ? e.target.value : x)));
-            setQuery(null);
-            setPick(null);
-          }}
-        />
-      ))}
-      {fields.length > 2 && (
-        <button
-          onClick={() => {
-            setFields(fields.slice(0, -1));
-            setQuery(null);
-            setPick(null);
-          }}
-        >
-          Remove last wallet
-        </button>
-      )}
-      {fields.length < 6 && <button onClick={() => setFields([...fields, ''])}>+ Wallet</button>}
+  const depthControl = (
+    <label>
+      Search depth
       <select
-        aria-label="Route mode"
-        value={ordered ? 'ordered' : 'any'}
+        disabled={busy}
+        aria-label="Maximum intermediaries per segment"
+        value={depth}
         onChange={(e) => {
-          setOrdered(e.target.value === 'ordered');
+          setDepth(Number(e.target.value));
           setPick(null);
         }}
       >
-        <option value="any">Any pair · both directions</option>
-        <option value="ordered">In the order entered</option>
+        {Array.from({ length: maxConnectionIntermediaries + 1 }, (_, n) => (
+          <option key={n} value={n}>
+            {n === 0
+              ? 'Direct transfers only'
+              : n === 1
+                ? 'Up to 1 intermediary'
+                : 'Up to ' + n + ' intermediaries'}
+          </option>
+        ))}
       </select>
-      <label>
-        From (UTC)
-        <input
-          type="date"
-          value={start}
-          onChange={(e) => {
-            S(e.target.value);
-            setPick(null);
-          }}
-        />
-      </label>
-      <label>
-        Through (UTC)
-        <input
-          type="date"
-          value={end}
-          onChange={(e) => {
-            E(e.target.value);
-            setPick(null);
-          }}
-        />
-      </label>
-      <button className="primary" disabled={busy} onClick={() => search(false)}>
-        Find paths
-      </button>
+    </label>
+  );
+  if (pick)
+    return (
+      <section className="settings connection-search connection-evidence">
+        <div className="connection-actions">
+          <button
+            onClick={() => {
+              setPick(null);
+              requestAnimationFrame(() =>
+                document.getElementById('connection-result-' + previousResult.current)?.focus(),
+              );
+            }}
+          >
+            ← Back to results
+          </button>{' '}
+          <button
+            className="primary"
+            onClick={() =>
+              apply(
+                pick.events.map((e) => e.id),
+                fresh,
+              )
+            }
+          >
+            Add path to map
+          </button>
+        </div>
+        <h3 id="path-evidence">Path evidence</h3>
+        <div className="path-sketch">
+          {pick.wallets.map((a, i) => (
+            <span key={a} title={a}>
+              {i > 0 && ' → '}
+              {short(a)}
+            </span>
+          ))}
+        </div>
+        {pick.events.map((e) => (
+          <p key={e.id}>
+            <strong>
+              {e.kind === 'unwrap' ? 'Unwrap WSOL → SOL' : (legLabels.get(e.id) ?? 'Transfer')}
+            </strong>
+            <br />
+            {short(sender(e))} → {short(recipient(e))} ·{' '}
+            {formatAmount(e.amount, e.asset.decimals, e.asset.decimals)} {e.asset.symbol}
+            <br />
+            <a href={'https://solscan.io/tx/' + e.signature} target="_blank" rel="noreferrer">
+              {short(e.signature)} ·{' '}
+              {e.time ? new Date(e.time * 1000).toISOString() : 'Slot ' + e.slot}
+            </a>
+          </p>
+        ))}
+        {estimates && (
+          <p>Estimated from the first transfer through this path: {estimates.join(' · ')}</p>
+        )}
+      </section>
+    );
+  return (
+    <section className="settings connection-search">
+      {editSearch && (
+        <>
+          <label>Wallets</label>
+          {fields.map((v, i) => (
+            <input
+              key={i}
+              disabled={busy}
+              aria-label={'Wallet ' + (i + 1)}
+              value={v}
+              onChange={(e) => {
+                setFields(fields.map((x, j) => (i === j ? e.target.value : x)));
+                setQuery(null);
+                setPick(null);
+              }}
+            />
+          ))}
+          {fields.length > 2 && (
+            <button
+              disabled={busy}
+              onClick={() => {
+                setFields(fields.slice(0, -1));
+                setQuery(null);
+                setPick(null);
+              }}
+            >
+              Remove last wallet
+            </button>
+          )}
+          {fields.length < 6 && (
+            <button disabled={busy} onClick={() => setFields([...fields, ''])}>
+              + Wallet
+            </button>
+          )}
+          <select
+            disabled={busy}
+            aria-label="Route mode"
+            value={ordered ? 'ordered' : 'any'}
+            onChange={(e) => {
+              setOrdered(e.target.value === 'ordered');
+              setPick(null);
+            }}
+          >
+            <option value="any">Any pair · both directions</option>
+            <option value="ordered">In the order entered</option>
+          </select>
+          {depthControl}
+          <label>
+            From (UTC)
+            <input
+              disabled={busy}
+              type="date"
+              value={start}
+              onChange={(e) => {
+                S(e.target.value);
+                setPick(null);
+              }}
+            />
+          </label>
+          <label>
+            Through (UTC)
+            <input
+              disabled={busy}
+              type="date"
+              value={end}
+              onChange={(e) => {
+                E(e.target.value);
+                setPick(null);
+              }}
+            />
+          </label>
+          <button className="primary" disabled={busy} onClick={() => search(false)}>
+            Find paths
+          </button>
+        </>
+      )}
+      {!editSearch && results && (
+        <>
+          <button onClick={() => setEditSearch(true)}>Change wallets or dates</button>
+          {depthControl}
+        </>
+      )}
       {s && (
-        <button disabled={busy} onClick={() => search(true)}>
-          Load next history pages into case
+        <button disabled={busy || historyBlocked} onClick={() => search(true)}>
+          {historyBlocked
+            ? 'Waiting for the case to finish saving or tracing'
+            : 'Load more evidence'}
         </button>
+      )}
+      {s && (
+        <small>
+          {depth > 0
+            ? 'Each load checks up to 4 wallet histories, including reachable intermediaries, with up to 25 transactions per wallet.'
+            : 'Each load checks up to 4 selected wallets with up to 25 transactions per wallet.'}{' '}
+          Paths depend on the history loaded.
+        </small>
       )}
       {busy && <p role="status">Checking history…</p>}
       {error && <p role="alert">{error}</p>}
-      {results && s && (
+      {!editSearch && results && s && (
         <>
           <p>
             {results.routes.length} candidate paths in loaded evidence ·{' '}
-            {results.limited ? 'result limit reached' : 'up to one intermediary per segment'}
+            {depth === 0
+              ? 'direct only'
+              : 'up to ' +
+                depth +
+                (depth === 1 ? ' intermediary' : ' intermediaries') +
+                (ordered && fields.length > 2 ? ' per segment' : '')}
+            {results.limited && ' · Search limit reached. Narrow the period or reduce depth.'}
           </p>
           {query?.map((a) => {
             const c = s.coverage.find(
@@ -209,15 +371,19 @@ export function Connections({
           })}
           <div className="path-results">
             {results.routes.map((r, i) => {
-              const leg = r.events.length > 2 ? r.events[1] : r.events.at(-1)!;
+              const leg = routePreviews.get(r)!;
               return (
                 <button
                   key={i}
-                  aria-pressed={pick === r}
+                  id={'connection-result-' + i}
                   onClick={() => {
+                    previousResult.current = i;
                     setPick(r);
                     requestAnimationFrame(() =>
-                      document.getElementById('path-evidence')?.scrollIntoView({ block: 'start' }),
+                      document
+                        .getElementById('path-evidence')
+                        ?.closest('dialog')
+                        ?.scrollTo({ top: 0 }),
                     );
                   }}
                 >
@@ -242,47 +408,6 @@ export function Connections({
             </details>
           )}
         </>
-      )}
-      {pick && (
-        <div>
-          <h3 id="path-evidence">Path evidence</h3>
-          <div className="path-sketch">
-            {pick.wallets.map((a, i) => (
-              <span key={a} title={a}>
-                {i > 0 && ' → '}
-                {short(a)}
-              </span>
-            ))}
-          </div>
-          {pick.events.map((e) => (
-            <p key={e.id}>
-              <strong>
-                {e.kind === 'unwrap' ? 'Unwrap WSOL → SOL' : (legLabels.get(e.id) ?? 'Transfer')}
-              </strong>
-              <br />
-              {short(sender(e))} → {short(recipient(e))} ·{' '}
-              {formatAmount(e.amount, e.asset.decimals, e.asset.decimals)} {e.asset.symbol}
-              <br />
-              <a href={'https://solscan.io/tx/' + e.signature} target="_blank" rel="noreferrer">
-                {short(e.signature)} ·{' '}
-                {e.time ? new Date(e.time * 1000).toISOString() : 'Slot ' + e.slot}
-              </a>
-            </p>
-          ))}
-          {estimates && (
-            <p>Estimated from the first transfer through this path: {estimates.join(' · ')}</p>
-          )}
-          <button
-            onClick={() =>
-              apply(
-                pick.events.map((e) => e.id),
-                fresh,
-              )
-            }
-          >
-            Add path to map
-          </button>
-        </div>
       )}
     </section>
   );

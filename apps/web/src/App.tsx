@@ -1,3 +1,4 @@
+import { CompactSlot, useCompactLayout } from './CompactSlot';
 import { Connections } from './Connections';
 import { swapProceedsAtAuthority } from '../../../packages/core/swap-proceeds';
 import { swapAccounts, swapLegs } from './swap-legs';
@@ -150,8 +151,12 @@ function Modal({
   useEffect(() => {
     ref.current?.showModal();
   }, []);
+  useEffect(() => {
+    ref.current?.scrollTo(0, 0);
+  }, [title]);
   return (
     <dialog
+      aria-label={title}
       ref={ref}
       onCancel={(e) => {
         e.preventDefault();
@@ -782,6 +787,11 @@ function Inspector({
 }
 
 export function App() {
+  const compact = useCompactLayout();
+  const [caseTools, setCaseTools] = useState<HTMLDivElement | null>(null);
+  const [mapTools, setMapTools] = useState<HTMLDivElement | null>(null);
+  const [mapDetail, setMapDetail] = useState<HTMLDivElement | null>(null);
+  const [mapDock, setMapDock] = useState<HTMLDivElement | null>(null);
   const path = location.pathname,
     shareToken = path.startsWith('/share/') ? path.split('/')[2] : null,
     renderToken = path.startsWith('/render/') ? path.split('/')[2] : null,
@@ -1133,7 +1143,14 @@ export function App() {
     return next;
   }
   const setView = (p: Partial<Snapshot['view']>) => {
-    setS((v) => (v ? { ...v, view: { ...v.view, ...p } } : null));
+    setS((v) =>
+      v
+        ? {
+            ...v,
+            view: { ...v.view, ...(p.focusEvents ? { connectionPath: undefined } : {}), ...p },
+          }
+        : null,
+    );
     if (
       Object.keys(p).some((k) =>
         [
@@ -1644,107 +1661,115 @@ export function App() {
               )}
               {dirty && <span className="revision">Unsaved changes</span>}
             </div>
-            <div className="workspace-actions">
-              {!walletOverview && (
-                <label className="model-control">
-                  MODEL
-                  <select
-                    value={s.model}
-                    disabled={readonly || !!activeJob}
-                    onChange={(e) =>
-                      run(async () => {
-                        const next = await save({ model: e.target.value as Model });
-                        const timeline = eventList(next);
-                        const index = timeline.findIndex((event) => event.id === current?.id);
-                        setStep(index < 0 ? 0 : index);
-                        setProgress(1);
-                        setPlaying(false);
-                      })
-                    }
-                  >
-                    <option>LIFO</option>
-                    <option>FIFO</option>
-                    <option value="HAIRCUT">Haircut</option>
-                  </select>
-                </label>
-              )}
-              {!readonly && (
-                <>
-                  <button
-                    className="primary"
-                    disabled={busy || !!activeJob}
-                    onClick={() => {
-                      if (!s.rootEventId) {
-                        setModal('origin');
-                        return;
+            {compact && (
+              <button className="compact-tools-trigger" onClick={() => setModal('mapTools')}>
+                <Settings2 size={17} /> Tools
+              </button>
+            )}
+            <CompactSlot host={compact ? caseTools : undefined}>
+              <div className="workspace-actions">
+                {!walletOverview && (
+                  <label className="model-control">
+                    MODEL
+                    <select
+                      value={s.model}
+                      disabled={readonly || !!activeJob}
+                      onChange={(e) =>
+                        run(async () => {
+                          const next = await save({ model: e.target.value as Model });
+                          const timeline = eventList(next);
+                          const index = timeline.findIndex((event) => event.id === current?.id);
+                          setStep(index < 0 ? 0 : index);
+                          setProgress(1);
+                          setPlaying(false);
+                        })
                       }
-                      const origin = s.transactions
-                        .flatMap((tx) => tx.events)
-                        .find((e) => e.id === s.rootEventId);
-                      const swap = s.transactions
-                        .flatMap((t) => t.actions)
-                        .find((a) => a.swap?.input.includes(origin?.id ?? ''));
-                      setExpandAddress(
-                        swap?.swap?.owner ?? origin?.targetOwner ?? origin?.target ?? '',
-                      );
-                      setWindowDays(s.days);
-                      setDepth(3);
-                      setModal('trace');
-                    }}
-                  >
-                    <GitBranch size={15} />
-                    Auto-trace
-                  </button>
-                  <div className="case-actions">
-                    <button aria-pressed={editing} onClick={() => setEditing(!editing)}>
-                      {editing ? 'Finish editing' : 'Edit map'}
-                    </button>
-                    <button
-                      disabled={saving || dirty}
-                      title={dirty ? 'Save changes before searching' : undefined}
-                      onClick={() => findLinks()}
                     >
-                      Find connection
-                    </button>
-                    <button onClick={() => setModal('export')}>Export</button>
-                    <button disabled={busy || saving || !!activeJob} onClick={() => run(png)}>
-                      PNG
-                    </button>
-                  </div>
-                  <IconButton
-                    label="Save investigation"
-                    onClick={() =>
-                      run(async () => {
-                        await save();
-                        setMessage('Revision saved');
-                      })
-                    }
-                    disabled={busy || saving || syncingTrace || activeJob?.kind === 'trace'}
-                  >
-                    <Save size={17} />
-                  </IconButton>
-                  <button
-                    className="secondary"
-                    disabled={busy || syncingTrace}
-                    onClick={() =>
-                      run(async () => {
-                        if (activeJob?.kind === 'trace') {
-                          setModal('export');
-                          setFormat('html');
+                      <option>LIFO</option>
+                      <option>FIFO</option>
+                      <option value="HAIRCUT">Haircut</option>
+                    </select>
+                  </label>
+                )}
+                {!readonly && (
+                  <>
+                    <button
+                      className="primary"
+                      disabled={busy || !!activeJob}
+                      onClick={() => {
+                        if (!s.rootEventId) {
+                          setModal('origin');
                           return;
                         }
-                        await save();
-                        setShares(await api('/traces/' + s.id + '/shares'));
-                        setModal('share');
-                      })
-                    }
-                  >
-                    <Link2 size={15} />
-                    Share
-                  </button>
-                </>
-              )}
-            </div>
+                        const origin = s.transactions
+                          .flatMap((tx) => tx.events)
+                          .find((e) => e.id === s.rootEventId);
+                        const swap = s.transactions
+                          .flatMap((t) => t.actions)
+                          .find((a) => a.swap?.input.includes(origin?.id ?? ''));
+                        setExpandAddress(
+                          swap?.swap?.owner ?? origin?.targetOwner ?? origin?.target ?? '',
+                        );
+                        setWindowDays(s.days);
+                        setDepth(3);
+                        setModal('trace');
+                      }}
+                    >
+                      <GitBranch size={15} />
+                      Auto-trace
+                    </button>
+                    <div className="case-actions">
+                      <button aria-pressed={editing} onClick={() => setEditing(!editing)}>
+                        {editing ? 'Finish editing' : 'Edit map'}
+                      </button>
+                      <button
+                        className="connection-command"
+                        disabled={saving || dirty}
+                        title={dirty ? 'Save changes before searching' : undefined}
+                        onClick={() => findLinks()}
+                      >
+                        Find connection
+                      </button>
+                      <button onClick={() => setModal('export')}>Export</button>
+                      <button disabled={busy || saving || !!activeJob} onClick={() => run(png)}>
+                        PNG
+                      </button>
+                    </div>
+                    <IconButton
+                      label="Save investigation"
+                      onClick={() =>
+                        run(async () => {
+                          await save();
+                          setMessage('Revision saved');
+                        })
+                      }
+                      disabled={busy || saving || syncingTrace || activeJob?.kind === 'trace'}
+                    >
+                      <Save size={17} />
+                    </IconButton>
+                    <button
+                      className="secondary"
+                      disabled={busy || syncingTrace}
+                      onClick={() =>
+                        run(async () => {
+                          if (activeJob?.kind === 'trace') {
+                            setModal('export');
+                            setFormat('html');
+                            return;
+                          }
+                          await save();
+                          setShares(await api('/traces/' + s.id + '/shares'));
+                          setModal('share');
+                        })
+                      }
+                    >
+                      <Link2 size={15} />
+                      Share
+                    </button>
+                  </>
+                )}
+              </div>
+            </CompactSlot>
           </div>
           {originEvent && (
             <section className="wallet-scope" aria-label="Active attribution source">
@@ -1891,6 +1916,9 @@ export function App() {
                 <div className="canvas-area">
                   <Graph
                     key={s.id}
+                    compactTools={compact ? mapTools : undefined}
+                    compactDetail={compact ? mapDetail : undefined}
+                    compactDock={compact ? mapDock : undefined}
                     snapshot={s}
                     step={step}
                     progress={motion ? progress : 1}
@@ -1909,160 +1937,166 @@ export function App() {
                     follow={follow && motion}
                     onManual={manual}
                   />
-                  <div className="graph-toolbar">
-                    <IconButton
-                      label="Graph filters"
-                      active={modal === 'filters'}
-                      onClick={() => setModal('filters')}
-                    >
-                      <Settings2 size={18} />
-                    </IconButton>
-                    {!!s.view.hiddenTransactions?.length && (
-                      <button onClick={() => setModal('curate')}>
-                        {s.view.hiddenTransactions.length} hidden
-                      </button>
-                    )}
-                    <IconButton label="Analyze flows" onClick={() => setModal('flows')}>
-                      <GitBranch size={18} />
-                    </IconButton>
-                    {!!s.view.focusEvents?.length && (
-                      <button className="secondary" onClick={() => setView({ focusEvents: [] })}>
-                        Clear focus
-                      </button>
-                    )}
-                    <IconButton label="Search graph" onClick={() => setModal('find')}>
-                      <Search size={18} />
-                    </IconButton>
-                    <IconButton
-                      label="Follow camera"
-                      active={follow}
-                      onClick={() => setFollow(!follow)}
-                    >
-                      <LocateFixed size={18} />
-                    </IconButton>
-
-                    <IconButton label="Graph legend" onClick={() => setModal('legend')}>
-                      <CircleHelp size={18} />
-                    </IconButton>
-                    {!readonly && (
-                      <details
-                        className="more-tools"
-                        onBlur={(e) => {
-                          if (!e.currentTarget.contains(e.relatedTarget as Node | null))
-                            e.currentTarget.open = false;
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Escape') {
-                            e.currentTarget.open = false;
-                            e.currentTarget.querySelector('summary')?.focus();
-                          }
-                        }}
+                  <CompactSlot host={compact ? mapTools : undefined}>
+                    <div className="graph-toolbar">
+                      <IconButton
+                        label="Graph filters"
+                        active={modal === 'filters'}
+                        onClick={() => setModal('filters')}
                       >
-                        <summary aria-label="Investigation tools" title="Investigation tools">
-                          •••
-                        </summary>
-                        <div
-                          className="tools-list"
-                          onClick={(e) => {
-                            const menu = e.currentTarget.closest('details');
-                            if (menu) menu.open = false;
+                        <Settings2 size={18} />
+                      </IconButton>
+                      {!!s.view.hiddenTransactions?.length && (
+                        <button onClick={() => setModal('curate')}>
+                          {s.view.hiddenTransactions.length} hidden
+                        </button>
+                      )}
+                      <IconButton label="Analyze flows" onClick={() => setModal('flows')}>
+                        <GitBranch size={18} />
+                      </IconButton>
+                      {!!s.view.focusEvents?.length && (
+                        <button className="secondary" onClick={() => setView({ focusEvents: [] })}>
+                          Clear focus
+                        </button>
+                      )}
+                      <IconButton label="Search graph" onClick={() => setModal('find')}>
+                        <Search size={18} />
+                      </IconButton>
+                      <IconButton
+                        label="Follow camera"
+                        active={follow}
+                        onClick={() => setFollow(!follow)}
+                      >
+                        <LocateFixed size={18} />
+                      </IconButton>
+
+                      <IconButton label="Graph legend" onClick={() => setModal('legend')}>
+                        <CircleHelp size={18} />
+                      </IconButton>
+                      {!readonly && (
+                        <details
+                          className="more-tools"
+                          open={compact || undefined}
+                          onBlur={(e) => {
+                            if (!e.currentTarget.contains(e.relatedTarget as Node | null))
+                              e.currentTarget.open = false;
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.currentTarget.open = false;
+                              e.currentTarget.querySelector('summary')?.focus();
+                            }
                           }}
                         >
-                          <IconButton
-                            label="Choose origin transfer"
-                            disabled={activeJob?.kind === 'trace'}
-                            onClick={() => setModal('origin')}
+                          <summary aria-label="Investigation tools" title="Investigation tools">
+                            •••
+                          </summary>
+                          <div
+                            className="tools-list"
+                            onClick={(e) => {
+                              const menu = e.currentTarget.closest('details');
+                              if (menu) menu.open = false;
+                            }}
                           >
-                            <Waypoints size={17} />
-                            <span>Choose origin</span>
-                          </IconButton>
-                          <IconButton
-                            label="Notes and labels"
-                            disabled={activeJob?.kind === 'trace'}
-                            onClick={() => setModal('notes')}
-                          >
-                            <MessageSquare size={17} />
-                            <span>Notes and labels</span>
-                          </IconButton>
-                          <IconButton
-                            label="Export investigation"
-                            onClick={() => setModal('export')}
-                          >
-                            <Download size={17} />
-                            <span>Export</span>
-                          </IconButton>
-                          <IconButton
-                            label="Revision history"
-                            onClick={() =>
-                              run(async () => {
-                                setRevisions(await api('/traces/' + s.id + '/revisions'));
-                                setModal('revisions');
-                              })
+                            <IconButton
+                              label="Choose origin transfer"
+                              disabled={activeJob?.kind === 'trace'}
+                              onClick={() => setModal('origin')}
+                            >
+                              <Waypoints size={17} />
+                              <span>Choose origin</span>
+                            </IconButton>
+                            <IconButton
+                              label="Notes and labels"
+                              disabled={activeJob?.kind === 'trace'}
+                              onClick={() => setModal('notes')}
+                            >
+                              <MessageSquare size={17} />
+                              <span>Notes and labels</span>
+                            </IconButton>
+                            <IconButton
+                              label="Export investigation"
+                              onClick={() => setModal('export')}
+                            >
+                              <Download size={17} />
+                              <span>Export</span>
+                            </IconButton>
+                            <IconButton
+                              label="Revision history"
+                              onClick={() =>
+                                run(async () => {
+                                  setRevisions(await api('/traces/' + s.id + '/revisions'));
+                                  setModal('revisions');
+                                })
+                              }
+                            >
+                              <RotateCcw size={17} />
+                              <span>Revision history</span>
+                            </IconButton>
+                          </div>
+                        </details>
+                      )}
+                    </div>
+                    <div className="graph-summary">
+                      {alerts.length > 0 && (
+                        <button
+                          className="outcome-trigger"
+                          onClick={() => {
+                            setPlaying(false);
+                            setSaleView({ id: s.id, open: true });
+                          }}
+                        >
+                          Token sale alerts ({alerts.length}) ↗
+                        </button>
+                      )}
+                      {sales.length > 0 && !readonly && (
+                        <button
+                          className="outcome-trigger"
+                          onClick={() => setModal('saleEvidence')}
+                        >
+                          Check token sale ↗
+                        </button>
+                      )}
+                      {poolItems.length > 0 && (
+                        <button
+                          className="outcome-trigger"
+                          onClick={() => {
+                            setPlaying(false);
+                            setPoolView({ id: s.id, open: true });
+                          }}
+                        >
+                          Pool activity ({poolItems.length}) ↗
+                        </button>
+                      )}
+                      {s.rootEventId && (
+                        <button className="outcome-trigger" onClick={() => setModal('outcome')}>
+                          Fund outcome <ArrowUpRight size={12} />
+                        </button>
+                      )}
+                      {!walletOverview && (
+                        <>
+                          <span>{events.length} replay steps</span>
+                          <span>{s.transactions.length} transactions</span>
+                          <span
+                            className={
+                              s.coverage.some((c) => c.status === 'partial') ? 'warning-text' : ''
                             }
                           >
-                            <RotateCcw size={17} />
-                            <span>Revision history</span>
-                          </IconButton>
-                        </div>
-                      </details>
-                    )}
-                  </div>
-                  <div className="graph-summary">
-                    {alerts.length > 0 && (
-                      <button
-                        className="outcome-trigger"
-                        onClick={() => {
-                          setPlaying(false);
-                          setSaleView({ id: s.id, open: true });
-                        }}
-                      >
-                        Token sale alerts ({alerts.length}) ↗
+                            {s.coverage.length
+                              ? `${s.coverage.filter((c) => c.status === 'complete').length}/${s.coverage.length} history windows complete`
+                              : 'History not expanded'}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    {!s.view.walletAddress && !s.rootEventId && !readonly && (
+                      <button className="origin-prompt" onClick={() => setModal('origin')}>
+                        <Waypoints size={17} />
+                        Choose an origin transfer to start tracing
+                        <ArrowRight size={15} />
                       </button>
                     )}
-                    {sales.length > 0 && !readonly && (
-                      <button className="outcome-trigger" onClick={() => setModal('saleEvidence')}>
-                        Check token sale ↗
-                      </button>
-                    )}
-                    {poolItems.length > 0 && (
-                      <button
-                        className="outcome-trigger"
-                        onClick={() => {
-                          setPlaying(false);
-                          setPoolView({ id: s.id, open: true });
-                        }}
-                      >
-                        Pool activity ({poolItems.length}) ↗
-                      </button>
-                    )}
-                    {s.rootEventId && (
-                      <button className="outcome-trigger" onClick={() => setModal('outcome')}>
-                        Fund outcome <ArrowUpRight size={12} />
-                      </button>
-                    )}
-                    {!walletOverview && (
-                      <>
-                        <span>{events.length} replay steps</span>
-                        <span>{s.transactions.length} transactions</span>
-                        <span
-                          className={
-                            s.coverage.some((c) => c.status === 'partial') ? 'warning-text' : ''
-                          }
-                        >
-                          {s.coverage.length
-                            ? `${s.coverage.filter((c) => c.status === 'complete').length}/${s.coverage.length} history windows complete`
-                            : 'History not expanded'}
-                        </span>
-                      </>
-                    )}
-                  </div>
-                  {!s.view.walletAddress && !s.rootEventId && !readonly && (
-                    <button className="origin-prompt" onClick={() => setModal('origin')}>
-                      <Waypoints size={17} />
-                      Choose an origin transfer to start tracing
-                      <ArrowRight size={15} />
-                    </button>
-                  )}
+                  </CompactSlot>
                   {activeJob && (
                     <div className="job-card">
                       <LoaderCircle size={16} className="spin" />
@@ -2116,44 +2150,46 @@ export function App() {
                     !syncingTrace &&
                     latestJob?.state === 'completed' &&
                     latestJob.id !== dismissedJob && (
-                      <div className="job-card completed" role="status">
-                        <Check size={16} />
-                        <div>
-                          <b>{latestJob.kind === 'export' ? 'Export ready' : 'Trace complete'}</b>
-                          <span>
-                            {latestJob.kind === 'export'
-                              ? 'Download your saved replay.'
-                              : latestJob.progress?.proceeds
-                                ? `${latestJob.progress.proceeds.protocol} swap output followed to ${short(latestJob.progress.proceeds.owner)}.`
-                                : `${latestJob.progress?.transactions ?? s.transactions.length} transactions / ${latestJob.progress?.addresses ?? 0} accounts checked.`}
-                          </span>
-                        </div>
-                        {latestJob.artifact ? (
-                          <a className="secondary" href={'/api/artifacts/' + latestJob.artifact}>
-                            Download export
-                          </a>
-                        ) : (
-                          <button
-                            className="secondary"
-                            onClick={() => {
-                              setDismissedJob(latestJob.id);
-                              setStep(0);
-                              setProgress(0);
-                              setMotion(true);
-                              setReplayOpen(true);
-                              setPlaying(true);
-                            }}
+                      <CompactSlot host={compact ? mapTools : undefined}>
+                        <div className="job-card completed" role="status">
+                          <Check size={16} />
+                          <div>
+                            <b>{latestJob.kind === 'export' ? 'Export ready' : 'Trace complete'}</b>
+                            <span>
+                              {latestJob.kind === 'export'
+                                ? 'Download your saved replay.'
+                                : latestJob.progress?.proceeds
+                                  ? `${latestJob.progress.proceeds.protocol} swap output followed to ${short(latestJob.progress.proceeds.owner)}.`
+                                  : `${latestJob.progress?.transactions ?? s.transactions.length} transactions / ${latestJob.progress?.addresses ?? 0} accounts checked.`}
+                            </span>
+                          </div>
+                          {latestJob.artifact ? (
+                            <a className="secondary" href={'/api/artifacts/' + latestJob.artifact}>
+                              Download export
+                            </a>
+                          ) : (
+                            <button
+                              className="secondary"
+                              onClick={() => {
+                                setDismissedJob(latestJob.id);
+                                setStep(0);
+                                setProgress(0);
+                                setMotion(true);
+                                setReplayOpen(true);
+                                setPlaying(true);
+                              }}
+                            >
+                              Replay trace
+                            </button>
+                          )}
+                          <IconButton
+                            label="Dismiss task status"
+                            onClick={() => setDismissedJob(latestJob.id)}
                           >
-                            Replay trace
-                          </button>
-                        )}
-                        <IconButton
-                          label="Dismiss task status"
-                          onClick={() => setDismissedJob(latestJob.id)}
-                        >
-                          <X size={14} />
-                        </IconButton>
-                      </div>
+                            <X size={14} />
+                          </IconButton>
+                        </div>
+                      </CompactSlot>
                     )}
                   {!activeJob &&
                     jobs[0] &&
@@ -2177,13 +2213,15 @@ export function App() {
                       </div>
                     )}
                   {!replayOpen && events.length > 0 && (
-                    <button
-                      className="replay-launch"
-                      aria-label="Play replay"
-                      onClick={toggleReplay}
-                    >
-                      <Play size={15} /> Replay
-                    </button>
+                    <CompactSlot host={compact ? mapDock : undefined}>
+                      <button
+                        className="replay-launch"
+                        aria-label="Play replay"
+                        onClick={toggleReplay}
+                      >
+                        <Play size={15} /> Replay
+                      </button>
+                    </CompactSlot>
                   )}
                   {replayOpen && (
                     <div className="player" role="group" aria-label="Replay controls">
@@ -2267,6 +2305,20 @@ export function App() {
                     </div>
                   )}
                 </div>
+                {compact && (
+                  <div className="mobile-map-dock" ref={setMapDock}>
+                    {!readonly && (
+                      <button
+                        className="mobile-connect"
+                        disabled={saving || dirty}
+                        onClick={() => findLinks()}
+                      >
+                        <Waypoints size={17} /> Find connection
+                      </button>
+                    )}
+                  </div>
+                )}
+                {compact && <div className="mobile-map-detail" ref={setMapDetail} />}
                 {current && !selection && (!walletOverview || replayOpen) && (
                   <aside className="transfer-caption" aria-label="Current movement">
                     <button
@@ -2373,6 +2425,7 @@ export function App() {
           title={
             (
               {
+                mapTools: 'Investigation tools',
                 connections: 'Find connection',
                 period: 'Open wallet activity by date',
                 curate: 'Transactions hidden from this view',
@@ -2413,10 +2466,28 @@ export function App() {
               Loading…
             </p>
           )}
+          {modal === 'mapTools' && (
+            <div
+              className="compact-menu"
+              onClickCapture={(e) => {
+                if ((e.target as Element).closest('button,a')) setModal('');
+              }}
+            >
+              <section>
+                <h3>Investigation</h3>
+                <div ref={setCaseTools} />
+              </section>
+              <section>
+                <h3>Map</h3>
+                <div ref={setMapTools} />
+              </section>
+            </div>
+          )}
           {modal === 'connections' && (
             <Connections
               s={s}
               initial={linkSeeds}
+              historyBlocked={dirty || saving || syncingTrace || activeJob?.kind === 'trace'}
               loaded={(next) => {
                 setS(next);
                 setStep(Math.max(0, eventList(next).length - 1));
@@ -2424,9 +2495,14 @@ export function App() {
               }}
               apply={(ids, fresh) => {
                 if (s) {
-                  const keep = fresh ? [] : eventList(s).map((e) => e.id);
+                  const keep = fresh
+                    ? []
+                    : s.view.focusEvents?.length
+                      ? s.view.focusEvents
+                      : eventList(s).map((e) => e.id);
                   boardChange({
                     focusEvents: [...new Set([...keep, ...ids])],
+                    connectionPath: ids,
                     hiddenTransactions: (s.view.hiddenTransactions ?? []).filter(
                       (sig) => !ids.some((id) => id.startsWith(sig + ':')),
                     ),
