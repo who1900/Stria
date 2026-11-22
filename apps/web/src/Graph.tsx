@@ -940,7 +940,7 @@ function Canvas({
           (snapshot.view.groupOwners ? (active.targetOwner ?? active.target) : active.target);
       return {
         ...n,
-        measured: measured[n.id],
+        measured: measured[n.id] ?? { width: 156, height: 112 },
         position: drag[n.id] ?? n.position,
         data: {
           ...n.data,
@@ -1135,30 +1135,33 @@ function Canvas({
     ],
   );
   useEffect(() => {
-    if (!initialized || (follow && !focus)) return;
+    if (!initialized || !rf.viewportInitialized || (follow && !focus)) return;
     if (!focus && restoreView.current && originalView.current) {
       void rf.setViewport(originalView.current);
       return;
     }
+    const compact = compactDock !== undefined;
     const current =
-      (projection.timeRows || compactDock !== undefined) && !focus
-        ? projection.edges.find((e) => e.data?.index === step)
+      (projection.timeRows || compact) && !focus
+        ? (projection.edges.find((e) => e.data?.index === step) ??
+          (compact ? projection.edges[0] : undefined))
         : undefined;
     void rf.fitView({
       nodes: current ? [{ id: current.source }, { id: current.target }] : undefined,
       padding: 0.08,
       maxZoom: 1,
-      minZoom: projection.timeRows ? 0.95 : current && compactDock !== undefined ? 0.62 : 0.15,
+      minZoom: projection.timeRows || (current && compact) ? 0.95 : 0.15,
       duration: 0,
     });
   }, [
     focus,
     initialized,
+    rf.viewportInitialized,
     nodes.length,
     snapshot.view.collapseSwaps,
     snapshot.view.groupOwners,
     projection.timeRows,
-    compactTools !== undefined,
+    compactDock !== undefined,
   ]);
   useEffect(() => {
     if (initialized && follow && active) {
@@ -1183,6 +1186,7 @@ function Canvas({
     id: n.id,
     type: 'note',
     position: drag[n.id] ?? { x: n.x, y: n.y },
+    measured: { width: n.width, height: n.height },
     style: { width: n.width, height: n.height },
     data: {
       note: n,
@@ -1221,8 +1225,6 @@ function Canvas({
       edges={edges}
       nodeTypes={nodeTypes}
       edgeTypes={edgeTypes}
-      fitView
-      fitViewOptions={{ padding: '18%', maxZoom: 1 }}
       minZoom={0.15}
       maxZoom={1.8}
       onEdgeClick={(_, edge) => (edge.data?.inspect as (() => void) | undefined)?.()}

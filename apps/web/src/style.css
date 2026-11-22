@@ -3276,6 +3276,7 @@ dialog:has(.fund-outcome) {
 
 .wallet-node .found-path-step,
 .edge-label .found-path-step {
+  display: block;
   color: var(--accent);
   font-variant-numeric: tabular-nums;
   font-weight: 600;
