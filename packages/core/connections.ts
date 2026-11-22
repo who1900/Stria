@@ -1,4 +1,4 @@
-import { ordered, type Snapshot, type Event } from './types.js';
+import { defaultTraceDepth, maxTraceDepth, ordered, type Snapshot, type Event } from './types.js';
 import { serviceBoundary } from './entities.js';
 export const sender = (e: Event) => e.sourceOwner ?? e.source;
 export const recipient = (e: Event) => e.targetOwner ?? e.target;
@@ -6,8 +6,8 @@ export interface Connection {
   events: Event[];
   wallets: string[];
 }
-export const maxConnectionIntermediaries = 4;
-export const defaultConnectionIntermediaries = 2;
+export const maxConnectionIntermediaries = maxTraceDepth - 1;
+export const defaultConnectionIntermediaries = defaultTraceDepth - 1;
 export function findConnections(
   s: Snapshot,
   addresses: string[],
@@ -99,6 +99,7 @@ export function findConnections(
     }
   }
   const routes: Connection[] = [],
+    routeKeys = new Set<string>(),
     peers = new Map<string, Set<string>>();
   let checks = 0,
     limited = false;
@@ -147,15 +148,21 @@ export function findConnections(
     targets: string[],
     events: Event[],
     wallets: string[],
-    remaining: number,
+    segmentHops: number,
+    totalHops: number,
   ) {
     const distance = distancesTo(targets[0]);
-    if ((distance.get(wallet) ?? Infinity) > remaining + 1) return;
+    const laterSegments = targets.length - 1;
+    // Reserve at least one transfer for each remaining requested segment.
+    const maxHere = Math.min(segmentHops, totalHops - laterSegments);
+    const minHere = Math.max(1, totalHops - laterSegments * hopsPerSegment);
+    if (minHere > maxHere || (distance.get(wallet) ?? Infinity) > maxHere) return;
     for (const e of bySource.get(wallet) ?? []) {
       if (!budget()) return;
       const dest = recipient(e);
-      if (wallets.includes(dest) || (distance.get(dest) ?? Infinity) > remaining) continue;
+      if (wallets.includes(dest) || (distance.get(dest) ?? Infinity) >= maxHere) continue;
       const arrived = dest === targets[0];
+      if (arrived && minHere > 1) continue;
       if (
         !arrived &&
         (addresses.includes(dest) || authorities.has(dest) || serviceBoundary(s, dest))
@@ -165,17 +172,30 @@ export function findConnections(
         if (!budget()) return;
         const nextEvents = [...events, ...conversion, e],
           nextWallets = [...wallets, dest];
-        if (!arrived) visit(dest, targets, nextEvents, nextWallets, remaining - 1);
-        else if (targets.length === 1) routes.push({ events: nextEvents, wallets: nextWallets });
-        else if (!authorities.has(dest) && !serviceBoundary(s, dest))
-          visit(dest, targets.slice(1), nextEvents, nextWallets, maxIntermediaries);
+        if (!arrived) visit(dest, targets, nextEvents, nextWallets, segmentHops - 1, totalHops - 1);
+        else if (targets.length === 1) {
+          const key = JSON.stringify(nextEvents.map((event) => event.id));
+          if (!routeKeys.has(key)) {
+            routeKeys.add(key);
+            routes.push({ events: nextEvents, wallets: nextWallets });
+          }
+        } else if (!authorities.has(dest) && !serviceBoundary(s, dest))
+          visit(dest, targets.slice(1), nextEvents, nextWallets, hopsPerSegment, totalHops - 1);
       }
     }
   }
-  if (orderedRoute) visit(addresses[0], addresses.slice(1), [], [addresses[0]], maxIntermediaries);
-  else
-    for (const a of addresses)
-      for (const b of addresses) if (a !== b) visit(a, [b], [], [a], maxIntermediaries);
-  routes.sort((a, b) => a.wallets.length - b.wallets.length);
+  // Search each exact length across all requested pairs before exploring longer paths.
+  // A single shared budget bounds repeated work without keeping every partial route in memory.
+  const hopsPerSegment = maxIntermediaries + 1;
+  const segments = orderedRoute ? addresses.length - 1 : 1;
+  const maxTotalHops = Math.min(hopsPerSegment * segments, bySource.size);
+  for (let hops = segments; hops <= maxTotalHops && !limited; hops++) {
+    if (orderedRoute)
+      visit(addresses[0], addresses.slice(1), [], [addresses[0]], hopsPerSegment, hops);
+    else
+      for (const a of addresses)
+        for (const b of addresses)
+          if (a !== b && !limited) visit(a, [b], [], [a], hopsPerSegment, hops);
+  }
   return { routes, common: [...peers].filter(([, owners]) => owners.size > 1), limited };
 }

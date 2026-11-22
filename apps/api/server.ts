@@ -34,6 +34,8 @@ import { modelAllocations } from '../../packages/core/incidents.js';
 import {
   walletWindowFor,
   calculationVersion,
+  defaultTraceDepth,
+  maxTraceDepth,
   defaults,
   type Model,
   type Snapshot,
@@ -120,7 +122,7 @@ const viewSchema = z.object({
   hideTips: z.boolean().optional(),
   hiddenTransactions: z.array(signature).max(20000).optional(),
   contextEventIds: z.array(z.string().max(256)).max(100000).optional(),
-  connectionPath: z.array(z.string().max(256)).max(128).optional(),
+  connectionPath: z.array(z.string().max(256)).max(256).optional(),
   focusEvents: z.array(z.string().max(256)).max(20000).optional(),
   comparisonInputs: z.array(z.string().max(256)).max(12).optional(),
   showContext: z.boolean().optional(),
@@ -1308,7 +1310,7 @@ app.post('/api/traces/:id/expand', async (req) => {
   const p = z
     .object({
       address: pubkey,
-      depth: z.number().int().min(1).max(6).default(1),
+      depth: z.number().int().min(1).max(maxTraceDepth).default(defaultTraceDepth),
       maxCalls: z.number().int().min(10).max(500).default(100),
       maxTransactions: z.number().int().min(10).max(5000).default(1000),
       maxNodes: z.number().int().min(2).max(1500).default(200),

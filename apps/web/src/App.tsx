@@ -60,6 +60,8 @@ import { Graph, allGraphEvents, contextEvents, eventList, fullResult } from './G
 import { calculate } from '../../../packages/core/trace';
 import {
   walletWindowFor,
+  defaultTraceDepth,
+  maxTraceDepth,
   formatAmount,
   parseAmount,
   short,
@@ -839,7 +841,7 @@ export function App() {
     [rootAmount, setRootAmount] = useState(''),
     [expandAddress, setExpandAddress] = useState(''),
     [followEventId, setFollowEventId] = useState(''),
-    [depth, setDepth] = useState(3),
+    [depth, setDepth] = useState(defaultTraceDepth),
     [windowDays, setWindowDays] = useState(7),
     [comment, setComment] = useState(''),
     [noteType, setNoteType] = useState('Observation'),
@@ -1106,7 +1108,7 @@ export function App() {
     (address: string) => {
       setFollowEventId('');
       setExpandAddress(address);
-      setDepth(1);
+      setDepth(defaultTraceDepth);
       setWindowDays(s?.days ?? 7);
       setModal('trace');
     },
@@ -1711,7 +1713,7 @@ export function App() {
                           swap?.swap?.owner ?? origin?.targetOwner ?? origin?.target ?? '',
                         );
                         setWindowDays(s.days);
-                        setDepth(3);
+                        setDepth(defaultTraceDepth);
                         setModal('trace');
                       }}
                     >
@@ -2433,7 +2435,7 @@ export function App() {
                 wallet: 'Wallet transactions',
                 origin: 'Choose an origin',
                 root: 'Start tracing',
-                trace: depth === 1 ? 'Follow outflows' : 'Automatic trace',
+                trace: 'Follow outflows',
                 filters: 'Graph settings',
                 legend: 'Graph legend',
                 flows: 'Analyze flows',
@@ -3031,9 +3033,9 @@ export function App() {
                   {short(proceedsAddress)}.
                 </p>
               )}
-              <label htmlFor="depth">Depth</label>
+              <label htmlFor="depth">Maximum wallet hops</label>
               <select id="depth" value={depth} onChange={(e) => setDepth(Number(e.target.value))}>
-                {[1, 2, 3, 4, 5, 6].map((n) => (
+                {Array.from({ length: maxTraceDepth }, (_, i) => i + 1).map((n) => (
                   <option value={n} key={n}>
                     {n} {n === 1 ? 'hop' : 'hops'}
                   </option>

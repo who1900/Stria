@@ -241,6 +241,9 @@ export interface TraceResult {
   balances: { account: string; asset: Asset; total: string; tracked: string; uncertain: boolean }[];
   warnings: string[];
 }
+// Count transfers between wallets; a direct transfer is one hop.
+export const defaultTraceDepth = 3;
+export const maxTraceDepth = 9;
 export const defaults: ViewSettings = {
   groupOwners: true,
   collapseSwaps: true,

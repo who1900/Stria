@@ -512,6 +512,7 @@ test('Connection depth counts intermediary wallets per requested segment and pre
   assert.deepEqual(paths(['A', 'D'], 2), [['ab', 'bc', 'cd']]);
   assert.deepEqual(paths(['A', 'D', 'G'], 2), [['ab', 'bc', 'cd', 'de', 'ef', 'fg']]);
   assert.deepEqual(paths(['A', 'G'], 4), []);
+  assert.deepEqual(paths(['A', 'G'], 5), [['ab', 'bc', 'cd', 'de', 'ef', 'fg']]);
   assert.throws(() => paths(['A', 'D'], -1), RangeError);
   s.labels.push({
     address: 'B',
@@ -523,6 +524,43 @@ test('Connection depth counts intermediary wallets per requested segment and pre
   const withBoundary = { ...s, labels: [...s.labels] };
   assert.equal(findConnections(withBoundary, ['A', 'D'], true, 0, 10, 2).routes.length, 0);
   assert.equal(findConnections(withBoundary, ['A', 'B'], true, 0, 10, 2).routes.length, 1);
+});
+
+test('Connection search supports eight intermediaries and gives all pairs shortest routes first', () => {
+  const chain = Array.from({ length: 9 }, (_, i) =>
+    tx([event('leg' + i, 'wallet' + i, 'wallet' + (i + 1), '10', i + 1)]),
+  );
+  const s = snapshot(chain);
+  const route = (depth: number) => findConnections(s, ['wallet0', 'wallet9'], true, 0, 10, depth);
+  assert.equal(route(7).routes.length, 0);
+  assert.deepEqual(
+    route(8).routes.map((r) => r.events.map((e) => e.id)),
+    [chain.map((t) => t.events[0].id)],
+  );
+  assert.throws(() => route(9), RangeError);
+
+  const transfers = [
+    tx([event('ab', 'A', 'B', '100', 1)]),
+    ...Array.from({ length: 105 }, (_, i) => tx([event('bc' + i, 'B', 'C', '1', i + 2)])),
+    tx([event('ac', 'A', 'C', '5', 110)]),
+    tx([event('qc', 'Q', 'C', '6', 111)]),
+    tx([event('cd', 'C', 'D', '7', 112)]),
+  ];
+  const busy = snapshot(transfers);
+  const any = findConnections(busy, ['A', 'C', 'Q'], false, 0, 120, 8);
+  assert.ok(any.limited);
+  assert.equal(any.routes.length, 100);
+  assert.deepEqual(
+    any.routes.slice(0, 2).map((r) => r.events[0].id),
+    ['ac', 'qc'],
+  );
+  assert.equal(new Set(any.routes.map((r) => r.events.at(-1)!.id)).size, 100);
+  const ordered = findConnections(busy, ['A', 'C', 'D'], true, 0, 120, 8);
+  assert.ok(ordered.limited);
+  assert.deepEqual(
+    ordered.routes[0].events.map((e) => e.id),
+    ['ac', 'cd'],
+  );
 });
 
 test('History expansion advances wallet frontiers in both directions without crossing services or dates', () => {

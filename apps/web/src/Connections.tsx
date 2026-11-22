@@ -167,7 +167,7 @@ export function Connections({
   }, [s, pick]);
   const depthControl = (
     <label>
-      Search depth
+      Maximum depth between selected wallets
       <select
         disabled={busy}
         aria-label="Maximum intermediaries per segment"
@@ -180,10 +180,8 @@ export function Connections({
         {Array.from({ length: maxConnectionIntermediaries + 1 }, (_, n) => (
           <option key={n} value={n}>
             {n === 0
-              ? 'Direct transfers only'
-              : n === 1
-                ? 'Up to 1 intermediary'
-                : 'Up to ' + n + ' intermediaries'}
+              ? '1 hop · direct transfer'
+              : (n + 1) + ' hops · ' + n + (n === 1 ? ' intermediary' : ' intermediaries')}
           </option>
         ))}
       </select>
