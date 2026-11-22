@@ -1,5 +1,7 @@
 import { useMemo, useState } from 'react';
 import { api } from './api';
+import { PathAmounts } from './PathAmounts';
+import { resolveConnectionPath } from '../../../packages/core/path-attribution';
 import type { StepPage } from '../../../packages/core/evidence-steps';
 import { directIncident, modelAllocations } from '../../../packages/core/incidents';
 import {
@@ -24,6 +26,13 @@ export function TransferResult({
   disabled,
 }: { s: Snapshot; event: Event } & HistoryControls) {
   const match = directIncident(event);
+  const path = useMemo(
+    () =>
+      s.view.connectionPath?.length ? resolveConnectionPath(s, s.view.connectionPath) : undefined,
+    [s],
+  );
+  const onPath = path?.some((e) => e.id === event.id);
+  const sameSource = onPath && path?.[0]?.id === s.rootEventId && path[0].amount === s.rootAmount;
   const values = modelAllocations(s, event);
   const differs = new Set(values?.map((v) => v.allocation?.amount)).size > 1;
   const context = useMemo(() => {
@@ -49,7 +58,7 @@ export function TransferResult({
         );
     return { origin, receipt };
   }, [s, event.id, event.source, event.asset.id, differs, !!values]);
-  if (!match && !values) return null;
+  if (!match && !values && !onPath) return null;
   const reasons = [...new Set(values?.map((v) => v.allocation?.reason).filter(Boolean))];
   const intervals = new Map<string, { model: Model; gap: HistoryInterval }>();
   for (const v of values ?? [])
@@ -112,45 +121,50 @@ export function TransferResult({
           </div>
         </>
       )}
+      {onPath && <PathAmounts s={s} event={event} path={path} />}
       {values ? (
         <>
-          <b>
-            Estimated from{' '}
-            {context
-              ? `the selected ${context.origin.kind} (${formatAmount(s.rootAmount, context.origin.asset.decimals, context.origin.asset.decimals)} ${context.origin.asset.symbol})`
-              : 'the selected origin'}
-          </b>
-          <dl aria-label="Tracked amount on this transfer">
-            {values.map(({ model, allocation }) => (
-              <div key={model}>
-                <dt>
-                  {model}{' '}
-                  <small>
-                    {
-                      {
-                        LIFO: 'Newest funds first',
-                        FIFO: 'Oldest funds first',
-                        HAIRCUT: 'Proportional share',
-                      }[model]
-                    }
-                  </small>
-                </dt>
-                <dd>
-                  {formatAmount(allocation!.amount, event.asset.decimals, event.asset.decimals)}{' '}
-                  {event.asset.symbol}
-                  {allocation!.status === 'uncertain' &&
-                  values.some((v) => v.allocation?.status === 'calculated')
-                    ? ' *'
-                    : ''}
-                </dd>
-              </div>
-            ))}
-          </dl>
+          {!sameSource && (
+            <>
+              <b>
+                {onPath ? 'All paths from the separate investigation source · ' : 'Estimated from '}
+                {context
+                  ? `the selected ${context.origin.kind} (${formatAmount(s.rootAmount, context.origin.asset.decimals, context.origin.asset.decimals)} ${context.origin.asset.symbol})`
+                  : 'the selected origin'}
+              </b>
+              <dl aria-label="Tracked amount on this transfer">
+                {values.map(({ model, allocation }) => (
+                  <div key={model}>
+                    <dt>
+                      {model}{' '}
+                      <small>
+                        {
+                          {
+                            LIFO: 'Newest funds first',
+                            FIFO: 'Oldest funds first',
+                            HAIRCUT: 'Proportional share',
+                          }[model]
+                        }
+                      </small>
+                    </dt>
+                    <dd>
+                      {formatAmount(allocation!.amount, event.asset.decimals, event.asset.decimals)}{' '}
+                      {event.asset.symbol}
+                      {allocation!.status === 'uncertain' &&
+                      values.some((v) => v.allocation?.status === 'calculated')
+                        ? ' *'
+                        : ''}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            </>
+          )}
           {differs && (
             <div className="model-explanation">
               <b>Why the estimates differ</b>
               <p>
-                {context?.receipt && (
+                {!onPath && context?.receipt && (
                   <>
                     Before this payment the sender also{' '}
                     <a
@@ -223,11 +237,13 @@ export function TransferResult({
           ))}
         </>
       ) : (
-        <p>
-          {s.rootEventId
-            ? 'Outside the traced interval'
-            : 'Choose an origin to compare tracked amounts.'}
-        </p>
+        !onPath && (
+          <p>
+            {s.rootEventId
+              ? 'Outside the traced interval'
+              : 'Choose an origin to compare tracked amounts.'}
+          </p>
+        )
       )}
     </section>
   );

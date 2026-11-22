@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SOL, defaults, type Event, type Snapshot } from '../packages/core/types.js';
 import { commonRecipients, returnRoutes, screenEvents } from '../packages/core/flow-analysis.js';
+import { caseOpening } from '../packages/core/case-opening.js';
 
 function move(id: string, source: string, target: string, amount: string, slot: number): Event {
   return {
@@ -21,6 +22,45 @@ function move(id: string, source: string, target: string, amount: string, slot: 
     program: SOL.program,
   };
 }
+test('opening a long saved path keeps both ends, hides excluded evidence and preserves unpriced selected payouts', () => {
+  const events = Array.from({ length: 20 }, (_, i) =>
+    move('t' + i, 'wallet', 'recipient' + i, '10', i),
+  );
+  const saved = {
+    id: 'test',
+    revision: 1,
+    title: 'Case',
+    rootEventId: null,
+    view: {
+      ...defaults,
+      walletAddress: 'wallet',
+      minimumUsd: 1,
+      hidden: ['recipient2'],
+      hiddenTransactions: ['t3'],
+      connectionPath: events.map((e) => e.id),
+    },
+    coverage: [],
+    labels: [],
+    prices: [],
+    transactions: [...events]
+      .reverse()
+      .map((e) => ({ signature: e.signature, failed: false, events: [e] })),
+  };
+  const preview = caseOpening(saved);
+  assert.equal(preview.scopeCount, 20);
+  assert.deepEqual(
+    preview.movements.map((e) => e.id),
+    ['t0', 't1', 't4', 't5', 't14', 't15', 't16', 't17', 't18', 't19'],
+  );
+  assert.equal(
+    caseOpening({ ...saved, view: { ...saved.view, asset: 'other mint' } }).movements.length,
+    0,
+  );
+  assert.equal(
+    caseOpening({ ...saved, view: { ...saved.view, connectionPath: [] } }).movements.length,
+    0,
+  );
+});
 test('rolling minimum keeps individual legs only for qualifying directed pair, asset and time window', () => {
   const a = move('a', 'A', 'B', '4503599627370496', 1),
     b = { ...a, id: 'b', time: 3601 };

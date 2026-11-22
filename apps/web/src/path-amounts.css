@@ -1,0 +1,58 @@
+.path-amounts {
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.path-amounts p {
+  margin: 0.45rem 0;
+  overflow-wrap: anywhere;
+}
+.path-amounts p strong {
+  display: block;
+  font-size: 1.15rem;
+}
+.path-amounts table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+.path-amounts th,
+.path-amounts td {
+  text-align: right;
+  vertical-align: top;
+  font-weight: normal;
+  padding: 6px 2px;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.path-amounts th:first-child {
+  text-align: left;
+}
+.path-amounts thead th {
+  color: var(--subtle);
+}
+.path-amounts td small,
+.path-amounts > small {
+  display: block;
+  color: var(--subtle);
+}
+.path-amounts.compact-amounts {
+  margin-block: 4px;
+}
+.path-amounts.compact-amounts td,
+.path-amounts.compact-amounts th {
+  padding: 3px 1px;
+}
+.path-current-line {
+  display: block;
+  font-size: 12px;
+  margin-top: 3px;
+  color: var(--subtle);
+  white-space: normal;
+}
+@media (max-width: 800px), (max-height: 500px) and (max-width: 980px) {
+  .transfer-caption .caption-inspect .path-current-line {
+    font-family: inherit;
+    font-size: 12px;
+  }
+}

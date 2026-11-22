@@ -1,0 +1,198 @@
+.reading-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 36px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.reading-bar button,
+.reader-more button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border-radius: 7px;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+.reading-bar button {
+  min-height: 32px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.reading-bar button:hover,
+.reader-more button:hover,
+.reading-bar button[aria-pressed='true'] {
+  background: var(--bg);
+}
+.reading-bar button:disabled {
+  opacity: 0.36;
+  cursor: default;
+}
+.reading-bar button:focus-visible,
+.reader-more button:focus-visible {
+  outline: 2px solid var(--accent);
+}
+.reading-bar svg {
+  width: 15px;
+  height: 15px;
+}
+.reading-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.reading-nav button {
+  min-width: 32px;
+}
+.reading-transfer {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  min-width: 0;
+}
+.reading-transfer strong {
+  color: var(--text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.reading-transfer span {
+  font-size: 11px;
+}
+.reading-transfer strong,
+.reading-transfer span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.reading-scope {
+  margin-left: auto;
+  white-space: nowrap;
+}
+.reader-more {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
+}
+.reader-more small {
+  flex-basis: 100%;
+}
+.internal-movement {
+  display: grid;
+  max-width: 100%;
+}
+.reader-more button {
+  padding: 3px 7px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 600;
+}
+.edge-label[data-crowded='true'] {
+  visibility: hidden;
+}
+.react-flow[data-distant='true'] .wallet-node > :not(.station) {
+  visibility: hidden;
+}
+.react-flow[data-distant='true'] .station {
+  transform: scale(var(--station-overview-scale));
+}
+.react-flow[data-distant='true'] .react-flow__edgelabel-renderer {
+  z-index: 6;
+}
+.react-flow[data-distant='true'] .edge-label {
+  background: var(--bg);
+}
+.react-flow[data-distant='true']
+  .wallet-node:is(.is-active, .is-origin)
+  > .station-name:not([data-crowded]) {
+  visibility: visible;
+  transform: scale(var(--edge-caption-scale)) translateY(4px);
+  transform-origin: center top;
+  font-size: 11px;
+}
+.react-flow[data-distant='true'] .edge-label small:not(.found-path-step) {
+  display: none;
+}
+@media (max-width: 800px), (max-height: 500px) and (max-width: 980px) {
+  #board-controls:has(.reading-bar) {
+    padding: 2px 7px;
+  }
+  .reading-bar {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    gap: 2px;
+    min-height: 44px;
+  }
+  .reading-nav {
+    gap: 1px;
+    font-size: 10px;
+  }
+  .reading-bar button {
+    border: 0;
+    min-height: 44px;
+  }
+  .reading-nav button {
+    min-width: 44px;
+  }
+  .reading-transfer {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0;
+  }
+  .reading-transfer > * {
+    max-width: 100%;
+  }
+  .reading-transfer span {
+    font-size: 10px;
+  }
+  .reading-bar .reading-toggle {
+    font-size: 11px;
+    padding: 3px;
+  }
+  .reading-bar .reading-toggle svg {
+    display: none;
+  }
+  .reading-notes {
+    font-size: 11px;
+  }
+  .reading-scope {
+    display: none;
+  }
+  .reader-more button {
+    padding: 8px;
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .canvas-area .node-expand {
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
+    top: -17px;
+    right: -22px;
+    background: transparent;
+    border: 0;
+  }
+  .canvas-area .node-expand svg {
+    width: 24px;
+    height: 24px;
+    padding: 4px;
+    border: 1px solid var(--border);
+    border-radius: 50%;
+    background: var(--surface);
+  }
+}
+@media print {
+  .reading-bar,
+  .reader-more {
+    display: none;
+  }
+}

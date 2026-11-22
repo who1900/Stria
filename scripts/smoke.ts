@@ -1,13 +1,14 @@
 import { chromium, request } from 'playwright';
 import { resolve } from 'node:path';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { config } from '../apps/api/config.js';
 process.env.PLAYWRIGHT_BROWSERS_PATH = resolve('.stria/browsers');
-const baseURL = `http://127.0.0.1:${config.port}`,
-  out = resolve('.stria/verification');
-await mkdir(out, { recursive: true });
+const baseURL = `http://127.0.0.1:${config.port}`;
+const reports = resolve('.stria/verification');
+await mkdir(reports, { recursive: true });
+const out = await mkdtemp(resolve(reports, 'smoke-'));
 const guest = await request.newContext({ baseURL });
 assert.equal((await guest.get('/api/traces')).status(), 401);
 assert.equal(
@@ -30,11 +31,11 @@ const send = async (method: 'post' | 'patch' | 'get' | 'delete', url: string, da
 try {
   await send('post', '/api/session', { password: config.password });
   await page.goto('/');
-  await page.getByRole('heading', { name: 'Trace a transfer' }).waitFor();
+  await page.getByRole('heading', { name: 'New investigation' }).waitFor();
   await page.screenshot({ path: resolve(out, 'home.png') });
   const raw = JSON.parse(await readFile('tests/fixtures/debridge-dln.json', 'utf8'));
   await page
-    .getByLabel('Solana address or transaction signature')
+    .getByLabel('Solana wallet address or transaction signature')
     .fill(raw.transaction.signatures[0]);
   const created = page.waitForResponse(
     (r) => r.url().endsWith('/api/traces') && r.request().method() === 'POST',
@@ -57,6 +58,11 @@ try {
   await page.locator('.origin-list button').nth(choice).click();
   await page.getByRole('button', { name: 'Set origin' }).click();
   await page.locator('dialog').waitFor({ state: 'detached' });
+  const wallet = page.locator('.wallet-node:not(.protocol-node)').first();
+  const address = await wallet.locator('.station-name').getAttribute('title');
+  assert.ok(address);
+  await wallet.locator('.station').click();
+  await page.locator('.inspector').getByTitle(address, { exact: true }).waitFor();
   await page.getByRole('button', { name: 'Close inspector' }).click();
   await page.getByLabel('Investigation title').fill('Mainnet verification В· swap to bridge');
   const saved = page.waitForResponse(
@@ -66,17 +72,35 @@ try {
   assert.ok((await saved).ok());
   s = (await send('get', '/api/traces/' + s.id)).snapshot;
   assert.equal(s.rootEventId, e.id);
+  assert.equal(s.rootAmount, e.amount);
+  const opening = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === '/api/traces/' + s.id + '/opening',
+  );
   await page.goto('/?trace=' + s.id);
+  const openingCase = await (await opening).json();
+  assert.equal(openingCase.id, s.id);
+  assert.equal(openingCase.revision, s.revision);
+  assert.ok(
+    openingCase.movements.some(
+      (m: { id: string; amount: string }) => m.id === e.id && m.amount === e.amount,
+    ),
+    'The opening preview must preserve the selected transfer and its units',
+  );
   await page.locator('.wallet-node').first().waitFor();
+  assert.equal(await page.getByLabel('Investigation title').inputValue(), s.title);
+  await page.getByRole('button', { name: 'Edit map', exact: true }).click();
   const node = page.locator('.react-flow__node').first(),
     before = await node.getAttribute('style'),
-    box = await node.boundingBox();
+    box = await node.locator('.station').boundingBox();
   assert.ok(box);
-  await page.mouse.move(box.x + 70, box.y + 28);
+  const x = box.x + box.width / 2,
+    y = box.y + box.height / 2;
+  await page.mouse.move(x, y);
   await page.mouse.down();
-  await page.mouse.move(box.x + 110, box.y - 10, { steps: 8 });
+  await page.mouse.move(x + 40, y - 38, { steps: 8 });
   await page.mouse.up();
   assert.notEqual(await node.getAttribute('style'), before, 'Node drag must change its position');
+  await page.getByRole('button', { name: 'Finish editing', exact: true }).click();
   await page.getByRole('button', { name: 'Play replay', exact: true }).click();
   await page.getByRole('button', { name: 'Pause replay', exact: true }).waitFor();
   await page.getByRole('button', { name: 'Pause replay', exact: true }).click();
@@ -84,10 +108,17 @@ try {
   if (await page.getByRole('button', { name: 'Close inspector' }).count())
     await page.getByRole('button', { name: 'Close inspector' }).click();
   await page.screenshot({ path: resolve(out, 'investigation.png') });
+  const originalTheme = await page.locator('html').getAttribute('data-theme');
   await page.getByRole('button', { name: 'Toggle theme', exact: true }).click();
-  assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
-  await page.screenshot({ path: resolve(out, 'light.png') });
+  assert.equal(
+    await page.locator('html').getAttribute('data-theme'),
+    originalTheme === 'light' ? 'dark' : 'light',
+  );
+  await page.screenshot({
+    path: resolve(out, originalTheme === 'light' ? 'dark.png' : 'light.png'),
+  });
   await page.getByRole('button', { name: 'Toggle theme', exact: true }).click();
+  assert.equal(await page.locator('html').getAttribute('data-theme'), originalTheme);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(200);
   await page.screenshot({ path: resolve(out, 'mobile.png') });
@@ -161,6 +192,8 @@ try {
           'private access',
           'origin rejection',
           'real signature load',
+          'selected account inspector',
+          'saved revision preview and selected transfer amount',
           'graph render',
           'themes',
           'mobile width',
@@ -175,7 +208,7 @@ try {
       2,
     ),
   );
-  console.log('Smoke passed:', baseURL + '/?trace=' + s.id);
+  console.log('Smoke passed:', baseURL + '/?trace=' + s.id, out);
 } finally {
   await browser.close();
   await guest.dispose();

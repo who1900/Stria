@@ -2,6 +2,12 @@ import { addressWarnings, warningStatus } from '../../../packages/core/address-w
 import { accountLabel, labelRole, bridgeDestination } from '../../../packages/core/entities';
 import { incidentAddress, modelAllocations } from '../../../packages/core/incidents';
 import {
+  pathAttribution,
+  resolveConnectionPath,
+  sourceAttribution,
+} from '../../../packages/core/path-attribution';
+import {
+  calculationVersion,
   formatAmount,
   ordered,
   short,
@@ -9,15 +15,117 @@ import {
   type Snapshot,
 } from '../../../packages/core/types';
 
-export function paymentReport(snapshot: Snapshot, eventId: string) {
+interface Journal {
+  uri: string;
+  filename: string;
+  count: number;
+}
+
+// Keep the printable report small while retaining an offline journal of the
+// normalized evidence (including balances, swap actions, and transaction hashes).
+async function journalAttachment(
+  snapshot: Snapshot,
+  transactions: Snapshot['transactions'],
+  eventId: string,
+  path?: readonly Event[],
+): Promise<Journal> {
+  const meta = {
+    format: 'stria-report-journal',
+    version: 1,
+    investigation: snapshot.id,
+    revision: snapshot.revision,
+    calculationVersion,
+    source: path?.[0].id ?? snapshot.rootEventId,
+    sourceAmount: path?.[0].amount ?? snapshot.rootAmount,
+    investigationSource: snapshot.rootEventId,
+    investigationSourceAmount: snapshot.rootAmount,
+    selectedPath: path?.map((e) => e.id) ?? [],
+    researchDays: snapshot.days,
+    cutoffSlot: snapshot.cutoffSlot,
+    selectedModel: snapshot.model,
+    savedCalculationVersion: snapshot.calculationVersion ?? null,
+    payment: eventId,
+    coverage: snapshot.coverage,
+  };
+  const header = JSON.stringify(meta) + '\n';
+  let index = -1;
+  const utf8 = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    pull(controller) {
+      if (index >= transactions.length) return controller.close();
+      controller.enqueue(
+        utf8.encode(index < 0 ? header : JSON.stringify(transactions[index]) + '\n'),
+      );
+      index++;
+    },
+  });
+  const compressed = typeof CompressionStream !== 'undefined';
+  const blob = await new Response(
+    compressed ? stream.pipeThrough(new CompressionStream('gzip')) : stream,
+  ).blob();
+  const uri = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+  return {
+    uri,
+    filename: 'stria-journal-r' + snapshot.revision + '.ndjson' + (compressed ? '.gz' : ''),
+    count: transactions.length,
+  };
+}
+
+export async function exportPaymentReport(
+  snapshot: Snapshot,
+  eventId: string,
+  selectedPath: boolean,
+) {
+  const path = selectedPath
+    ? resolveConnectionPath(snapshot, snapshot.view.connectionPath ?? [])
+    : undefined;
+  if (selectedPath && (!path?.length || path.at(-1)?.id !== eventId))
+    throw new Error(
+      'The selected path is incomplete in this revision. Reopen Find connection to review the evidence.',
+    );
+  const transactions = ordered(snapshot.transactions);
+  const end = transactions.findIndex((t) => t.events.some((e) => e.id === eventId));
+  if (end < 0) throw new Error('The selected payment is missing from this revision.');
+  const journal =
+    path || end >= 100
+      ? await journalAttachment(snapshot, transactions.slice(0, end + 1), eventId, path)
+      : undefined;
+  return paymentReport(snapshot, eventId, path, journal);
+}
+
+export function paymentReport(
+  snapshot: Snapshot,
+  eventId: string,
+  path?: readonly Event[],
+  journal?: Journal,
+) {
   const transactions = ordered(snapshot.transactions);
   const paymentIndex = transactions.findIndex((tx) => tx.events.some((e) => e.id === eventId));
   const payment = transactions[paymentIndex]?.events.find((e) => e.id === eventId);
   if (!payment) throw new Error('The selected payment is missing from the saved revision.');
   const events = transactions.flatMap((tx) => tx.events);
-  const originIndex = events.findIndex((e) => e.id === snapshot.rootEventId);
+  const originIndex = events.findIndex((e) => e.id === (path?.[0].id ?? snapshot.rootEventId));
   const origin = events[originIndex];
-  const estimates = modelAllocations(snapshot, payment);
+  const seed = path?.[0].amount ?? snapshot.rootAmount;
+  const estimates = path
+    ? sourceAttribution(snapshot, path, payment)
+    : modelAllocations(snapshot, payment);
+  const branch = path ? pathAttribution(snapshot, path, payment) : undefined;
+  const pathAnchors =
+    path &&
+    new Set(
+      path.flatMap((e) =>
+        [e.id, e.source, e.target, e.sourceOwner, e.targetOwner].filter((id): id is string => !!id),
+      ),
+    );
+  const selectedSignatures = new Set(
+    path?.map((e) => e.signature) ?? [payment.signature, ...(origin ? [origin.signature] : [])],
+  );
   const doc = document.implementation.createHTMLDocument(snapshot.title);
   doc.documentElement.lang = 'en';
   function element<K extends keyof HTMLElementTagNameMap>(
@@ -43,7 +151,7 @@ export function paymentReport(snapshot: Snapshot, eventId: string) {
     body{max-width:780px;margin:auto;padding:clamp(18px,5vw,55px)}header{border-top:3px solid #a43e25;padding-top:12px}
     h1,h2,.amount{font-family:Georgia,serif;font-weight:400;line-height:1.14}h1{font-size:clamp(28px,5vw,44px);margin:18px 0}
     h2{margin:28px 0 8px}p{margin:6px 0}.amount{font-size:36px;margin:2px 0 8px}small,summary{color:#565747}
-    a{color:#833721;text-underline-offset:3px}code{overflow-wrap:anywhere}section,article{border-top:1px solid #ccc8bb;margin-top:18px}
+    a{color:#833721;text-underline-offset:3px}main{overflow-wrap:anywhere}section,article{border-top:1px solid #ccc8bb;margin-top:18px}
     table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}td,th{padding:8px 4px;text-align:left;border-bottom:1px solid #ccc8bb}
     td:last-child{text-align:right;font-family:monospace}details{margin:8px 0}summary{cursor:pointer}article h3{font-size:16px;margin:12px 0 3px}
     .flow{margin:20px 0 0;border-block:1px solid #898879;padding:12px 0}
@@ -58,11 +166,15 @@ export function paymentReport(snapshot: Snapshot, eventId: string) {
     .arrow::before,.arrow::after{position:absolute;top:0;transform:translateY(-50%);font:14px/1 Arial}
     .arrow::before{content:"●";left:-4px}.arrow::after{content:"▶";right:-4px}
     .arrow.back::before{content:"◀"}.arrow.back::after{content:"●"}
+    .step-wallets{display:flex;align-items:center;gap:.6em;flex-wrap:wrap}.step-wallets span{overflow-wrap:anywhere}
+    .step-wallets i{font-style:normal;color:#833721;font-weight:bold}.flow time{font-size:.8em;color:#565747}
+    .sources-note{overflow-wrap:anywhere}.ledger a,footer{overflow-wrap:anywhere}
     .flow + section{margin:0;border:0}h2,figcaption{break-after:avoid}
     @media screen and (max-width:540px){.track,.lanes{display:none}.flow ol{margin-top:10px;border-left:2px solid #aa725d;padding-left:12px}.flow li a{padding:7px 0}td:last-child{overflow-wrap:anywhere}th,td{padding:6px 3px}}
     @page{margin:15mm}
-    @media print{.flow li a{padding:2px 0}.track{height:9px}.flow .lanes{margin-top:6px}h1{margin:12px 0}h2{margin:16px 0 6px}td,th{padding:5px 4px}}
-    @media print{html{background:white;font-size:10pt}body{padding:0}article,tr,table{break-inside:avoid}summary{display:none}.ledger{break-before:page}.flow{margin-top:10px}.flow a{color:inherit}footer{overflow-wrap:anywhere}}
+    @media print{.flow li a{display:grid;grid-template-columns:1fr auto;column-gap:8px;padding:3px 0;line-height:1.25}.flow li strong,.flow li .track{grid-column:1/-1}.track{height:8px}.flow .lanes{margin-top:4px}h1{margin:8px 0}h2{margin:12px 0 4px}td,th{padding:4px}}
+    .journal-print{display:none}
+    @media print{html{background:white;font-size:10pt}body{padding:0}article,tr,table{break-inside:avoid}summary,.journal-download{display:none}.journal-print{display:block}.flow{margin-top:8px}.flow a{color:inherit}footer{overflow-wrap:anywhere}}
   `,
   );
   const main = element(doc.body, 'main'),
@@ -89,7 +201,7 @@ export function paymentReport(snapshot: Snapshot, eventId: string) {
     const line = element(
       header,
       'p',
-      'Attribution source · ' + amount(origin, snapshot.rootAmount) + ' · ',
+      (path ? 'Path source · ' : 'Attribution source · ') + amount(origin, seed) + ' · ',
     );
     element(
       line,
@@ -103,8 +215,26 @@ export function paymentReport(snapshot: Snapshot, eventId: string) {
         ' · research window ' +
         snapshot.days +
         ' days · calculation ' +
-        (snapshot.calculationVersion ?? 'legacy-unversioned'),
+        calculationVersion +
+        (snapshot.calculationVersion !== calculationVersion
+          ? ' · saved evidence version ' + (snapshot.calculationVersion ?? 'legacy-unversioned')
+          : ''),
     );
+    if (
+      path &&
+      snapshot.rootEventId &&
+      (origin.id !== snapshot.rootEventId || seed !== snapshot.rootAmount)
+    ) {
+      const caseOrigin = events.find((e) => e.id === snapshot.rootEventId);
+      if (caseOrigin) {
+        const p = element(header, 'p', 'Separate investigation source · ');
+        element(
+          p,
+          'a',
+          amount(caseOrigin, snapshot.rootAmount) + ' · ' + short(caseOrigin.signature),
+        ).href = 'https://solscan.io/tx/' + caseOrigin.signature;
+      }
+    }
   }
   for (const receipt of snapshot.authorEvidence ?? [])
     element(
@@ -121,7 +251,7 @@ export function paymentReport(snapshot: Snapshot, eventId: string) {
         '.',
     );
   const paymentPosition = events.findIndex((e) => e.id === payment.id);
-  if (payment.kind === 'transfer') {
+  if (path || payment.kind === 'transfer') {
     const start = originIndex >= 0 && originIndex <= paymentPosition ? originIndex : 0;
     const interval = events.slice(start, paymentPosition + 1);
     // Walk backwards: an earlier credit can fund a later debit. Retain other
@@ -136,27 +266,38 @@ export function paymentReport(snapshot: Snapshot, eventId: string) {
       ),
     );
     const neededInputs = new Set<string>();
-    const movements = interval
-      .filter((e) => e.kind !== 'fee')
-      .reverse()
-      .filter((e) => {
-        const source = accountKey(e.source, e.asset.id),
-          target = accountKey(e.target, e.asset.id);
-        const upstream = needed.has(target) || neededInputs.has(e.id) || e.id === payment.id;
-        if (upstream) {
-          needed.add(source);
-          for (const id of inputsForOutput.get(e.id) ?? []) neededInputs.add(id);
-        }
-        return upstream || needed.has(source) || e.id === origin?.id;
-      })
-      .reverse();
+    const movements =
+      path ??
+      interval
+        .filter((e) => e.kind !== 'fee')
+        .reverse()
+        .filter((e) => {
+          const source = accountKey(e.source, e.asset.id),
+            target = accountKey(e.target, e.asset.id);
+          const upstream = needed.has(target) || neededInputs.has(e.id) || e.id === payment.id;
+          if (upstream) {
+            needed.add(source);
+            for (const id of inputsForOutput.get(e.id) ?? []) neededInputs.add(id);
+          }
+          return upstream || needed.has(source) || e.id === origin?.id;
+        })
+        .reverse();
     const flow = element(main, 'figure');
     flow.className = 'flow';
-    const caption = element(flow, 'figcaption', 'Route to the selected payment');
+    const caption = element(
+      flow,
+      'figcaption',
+      path ? 'Selected path to the payment' : 'Route to the selected payment',
+    );
     element(
       caption,
       'small',
-      'Arrows show recorded movements in order, including other flows that affected the balance.',
+      path
+        ? movements.length +
+            ' recorded movements · ' +
+            selectedSignatures.size +
+            ' source transactions'
+        : 'Arrows show recorded movements in order, including other flows that affected the balance.',
     );
     const wallets = [
       ...new Set(movements.flatMap((e) => [address(e, 'source'), address(e, 'target')])),
@@ -186,17 +327,44 @@ export function paymentReport(snapshot: Snapshot, eventId: string) {
       const step = element(list, 'li');
       if (e.id === eventId) step.className = 'selected';
       const link = element(step, 'a');
-      link.href = '#tx-' + e.signature;
+      link.href =
+        !journal || selectedSignatures.has(e.signature)
+          ? '#tx-' + e.signature
+          : 'https://solscan.io/tx/' + e.signature;
+      const action =
+        path &&
+        transactions
+          .find((t) => t.signature === e.signature)
+          ?.actions.find((a) => a.swap?.input.includes(e.id) || a.swap?.output.includes(e.id));
+      const operation = action
+        ? 'Swap ' +
+          (action.swap!.input.includes(e.id) ? 'input' : 'output') +
+          ' · ' +
+          action.protocol
+        : e.kind === 'unwrap'
+          ? 'Unwrap'
+          : '';
       element(
         link,
         'strong',
-        i + 1 + '. ' + amount(e) + (roles.length ? ' · ' + roles.join(' · ') : ''),
+        i +
+          1 +
+          '. ' +
+          amount(e) +
+          (operation ? ' · ' + operation : '') +
+          (roles.length ? ' · ' + roles.join(' · ') : ''),
       );
-      element(
-        link,
-        'small',
-        short(from) + ' → ' + short(to) + (e.kind !== 'transfer' ? ' · ' + e.kind : ''),
-      );
+      const endpoints = element(link, 'div');
+      endpoints.className = 'step-wallets';
+      element(endpoints, 'span', short(from)).title = from;
+      element(endpoints, 'i', '→').setAttribute('aria-label', 'to');
+      element(endpoints, 'span', short(to)).title = to;
+      if (path)
+        element(
+          link,
+          'time',
+          e.time === null ? 'Slot ' + e.slot : new Date(e.time * 1000).toUTCString(),
+        );
       if (drawLanes && from !== to) {
         const left = wallets.indexOf(from),
           right = wallets.indexOf(to);
@@ -217,14 +385,11 @@ export function paymentReport(snapshot: Snapshot, eventId: string) {
     attribution,
     'h2',
     origin
-      ? 'Estimated from the selected ' +
-          origin.kind +
-          ' (' +
-          amount(origin, snapshot.rootAmount) +
-          ')'
+      ? 'Estimated from the selected ' + origin.kind + ' (' + amount(origin, seed) + ')'
       : 'Source of funds',
   );
   if (estimates) {
+    if (path) header.after(attribution);
     element(
       attribution,
       'p',
@@ -232,21 +397,38 @@ export function paymentReport(snapshot: Snapshot, eventId: string) {
     );
     const table = element(attribution, 'table');
     const head = element(element(table, 'thead'), 'tr');
-    for (const name of ['Model', 'Spending rule', 'Estimate']) element(head, 'th', name);
+    for (const name of path
+      ? ['Model', 'This path', 'All paths from this source']
+      : ['Model', 'Spending rule', 'Estimate'])
+      element(head, 'th', name);
     const body = element(table, 'tbody');
     for (const { model, allocation } of estimates) {
       const row = element(body, 'tr');
       element(row, 'th', model);
+      const fmt = (a: typeof allocation) =>
+        a
+          ? amount(payment, a.amount) + (a.status === 'uncertain' ? ' (uncertain)' : '')
+          : 'Unknown';
       element(
         row,
         'td',
-        { LIFO: 'Newest funds first', FIFO: 'Oldest funds first', HAIRCUT: 'Proportional share' }[
-          model
-        ],
+        branch
+          ? fmt(branch.find((v) => v.model === model)?.allocation)
+          : {
+              LIFO: 'Newest funds first',
+              FIFO: 'Oldest funds first',
+              HAIRCUT: 'Proportional share',
+            }[model],
       );
-      element(row, 'td', amount(payment, allocation!.amount));
+      element(row, 'td', fmt(allocation));
     }
-    if (new Set(estimates.map((v) => v.allocation!.amount)).size > 1) {
+    if (path)
+      element(
+        attribution,
+        'p',
+        'This path follows the selected movements. All paths includes every recorded route from the same source. LIFO spends newer funds first, FIFO older funds first, and Haircut allocates each payment proportionally.',
+      );
+    if (!path && new Set(estimates.map((v) => v.allocation?.amount)).size > 1) {
       const receipt = events
         .slice(
           originIndex + 1,
@@ -262,12 +444,15 @@ export function paymentReport(snapshot: Snapshot, eventId: string) {
         );
       if (receipt) {
         const note = element(attribution, 'p', 'Before this payment, the sender also ');
-        element(note, 'a', 'received ' + amount(receipt)).href = '#tx-' + receipt.signature;
+        element(note, 'a', 'received ' + amount(receipt)).href =
+          !journal || selectedSignatures.has(receipt.signature)
+            ? '#tx-' + receipt.signature
+            : 'https://solscan.io/tx/' + receipt.signature;
         note.append('. The three rules allocate mixed funds differently.');
       }
     }
     for (const reason of new Set(
-      estimates
+      [...estimates, ...(branch ?? [])]
         .filter((v) => v.allocation?.status === 'uncertain')
         .map((v) => v.allocation?.reason || 'The recorded evidence is incomplete.'),
     ))
@@ -286,9 +471,35 @@ export function paymentReport(snapshot: Snapshot, eventId: string) {
   element(
     ledger,
     'p',
-    'Recorded transactions in calculation order through the selected payment. Each signature opens the public transaction on Solscan.',
+    journal
+      ? 'Source transactions for the selected ' +
+          (path ? 'path.' : 'origin and payment.') +
+          ' The attached journal contains the full transactions in calculation order through the payment transaction.'
+      : 'Recorded transactions in calculation order through the selected payment. Each signature opens the public transaction on Solscan.',
   );
-  for (const tx of transactions.slice(0, paymentIndex + 1)) {
+  if (journal) {
+    const link = element(
+      ledger,
+      'a',
+      'Download calculation journal · ' +
+        journal.count +
+        ' transactions · ' +
+        (journal.filename.endsWith('.gz') ? 'NDJSON, gzip' : 'NDJSON'),
+    );
+    link.href = journal.uri;
+    link.download = journal.filename;
+    link.className = 'journal-download';
+    element(
+      ledger,
+      'small',
+      'The companion HTML report includes the downloadable journal of ' +
+        journal.count +
+        ' transactions.',
+    ).className = 'journal-print';
+  }
+  for (const tx of transactions
+    .slice(0, paymentIndex + 1)
+    .filter((t) => !journal || selectedSignatures.has(t.signature))) {
     const article = element(ledger, 'article');
     article.id = 'tx-' + tx.signature;
     const events =
@@ -316,7 +527,9 @@ export function paymentReport(snapshot: Snapshot, eventId: string) {
       'h3',
       roles.join(' · ') || (tx.failed ? 'Failed transaction' : 'Recorded transaction'),
     );
-    for (const e of events.filter((e) => e.kind !== 'fee' || e.id === eventId)) {
+    for (const e of events.filter((e) =>
+      pathAnchors ? pathAnchors.has(e.id) : e.kind !== 'fee' || e.id === eventId,
+    )) {
       element(
         article,
         'p',
@@ -363,11 +576,11 @@ export function paymentReport(snapshot: Snapshot, eventId: string) {
       const label = accountLabel(snapshot, participant);
       if (!label) continue;
       const line = element(detail, 'p');
-      element(line, 'a', label.label + ' � ' + labelRole(label)).href = label.source;
+      element(line, 'a', label.label + ' · ' + labelRole(label)).href = label.source;
       element(line, 'small', ' ' + participant);
       for (const ref of label.references ?? []) {
         element(line, 'br');
-        element(line, 'a', ref.label + ' � ' + ref.role).href = ref.source;
+        element(line, 'a', ref.label + ' · ' + ref.role).href = ref.source;
       }
     }
     for (const action of tx.actions.filter(
@@ -398,17 +611,41 @@ export function paymentReport(snapshot: Snapshot, eventId: string) {
       ).style.overflowWrap = 'anywhere';
     for (const warning of tx.warnings) element(detail, 'p', warning);
   }
-  if (snapshot.comments.length) {
+  const pins = snapshot.view.canvasNotes ?? [];
+  const pinned = new Set(pins.map((n) => n.commentId).filter(Boolean));
+  const notes = [
+    ...pins.map((n) => ({ anchor: n.anchor, kind: n.kind, text: n.text })),
+    ...snapshot.comments
+      .filter((n) => !pinned.has(n.id))
+      .map((n) => ({ anchor: n.eventId, kind: n.kind, text: n.text })),
+  ].filter((n) => !n.anchor || !pathAnchors || pathAnchors.has(n.anchor));
+  if (notes.length) {
     const section = element(main, 'section');
     element(section, 'h2', 'Investigator notes');
-    for (const note of snapshot.comments) {
+    for (const note of notes) {
       const box = element(section, 'article');
       element(box, 'strong', note.kind ?? 'Investigator note');
       element(box, 'p', note.text);
-      const e = snapshot.transactions.flatMap((t) => t.events).find((e) => e.id === note.eventId);
+      const e = events.find((e) => e.id === note.anchor);
       if (e)
         element(box, 'a', e.signature + ' · instruction ' + e.path).href =
           'https://explorer.solana.com/tx/' + encodeURIComponent(e.signature);
+      else
+        element(box, 'small', note.anchor ? 'Account · ' + note.anchor : 'Investigation-wide note');
+    }
+  }
+  const groups = (snapshot.view.manualGroups ?? [])
+    .map((g) => ({
+      name: g.name,
+      members: g.members.filter((m) => !pathAnchors || pathAnchors.has(m)),
+    }))
+    .filter((g) => g.members.length);
+  if (groups.length) {
+    const section = element(main, 'section');
+    element(section, 'h2', 'Investigator groups');
+    for (const g of groups) {
+      element(section, 'strong', g.name);
+      element(section, 'p', (path ? 'Members on this path · ' : '') + g.members.join(', '));
     }
   }
   element(main, 'footer', 'Investigation ' + snapshot.id + ' · revision ' + snapshot.revision);

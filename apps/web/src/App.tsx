@@ -1,4 +1,6 @@
 import { CompactSlot, useCompactLayout } from './CompactSlot';
+import { OpeningCase, readJournal, type OpeningState } from './CaseOpening';
+import type { CaseOpening } from '../../../packages/core/case-opening';
 import { Connections } from './Connections';
 import { swapProceedsAtAuthority } from '../../../packages/core/swap-proceeds';
 import { swapAccounts, swapLegs } from './swap-legs';
@@ -18,6 +20,9 @@ import {
 import { BridgeReceipt } from './BridgeReceipt';
 import { accountLabel, labelRole, bridgeDestination } from '../../../packages/core/entities';
 import { TransferResult, type HistoryControls } from './TransferResult';
+import { CurrentPathLine } from './PathAmounts';
+import { resolveConnectionPath } from '../../../packages/core/path-attribution';
+import { initialEvidenceStep } from './path-view';
 import { incidentAddress } from '../../../packages/core/incidents';
 import { Outcome } from './Outcome';
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -365,13 +370,14 @@ function Inspector({
                     </small>
                   </section>
                 )}
-                <TransferResult s={s} event={e} {...historyControls} />
                 <div className="inspector-amount">
-                  {formatAmount(e.amount, e.asset.decimals)} <small>{e.asset.symbol}</small>
+                  {formatAmount(e.amount, e.asset.decimals, e.asset.decimals)}{' '}
+                  <small>{e.asset.symbol}</small>
                 </div>
                 <p className="muted">
                   {money(s, e)} <span className="subtle">at observation</span>
                 </p>
+                <TransferResult s={s} event={e} {...historyControls} />
                 {e.asset.mint !== 'SOL' && (
                   <section className="mint-identity">
                     <div>
@@ -845,7 +851,7 @@ export function App() {
     [windowDays, setWindowDays] = useState(7),
     [comment, setComment] = useState(''),
     [noteType, setNoteType] = useState('Observation'),
-    [format, setFormat] = useState('html'),
+    [requestedFormat, setFormat] = useState('auto'),
     [dirty, setDirty] = useState(false),
     [nodeSearch, setNodeSearch] = useState('');
   const [labelName, setLabelName] = useState(''),
@@ -900,13 +906,74 @@ export function App() {
     setReplayOpen(false);
     setPlaying(false);
   }, [s?.id]);
-  const reload = useCallback(async (id: string) => {
-    const data = await api('/traces/' + id);
-    setS(data.snapshot);
-    setStep(Math.max(0, eventList(data.snapshot).length - 1));
-    setProgress(1);
-    setDirty(false);
-  }, []);
+  const [opening, setOpening] = useState<OpeningState | null>(() => {
+    const id = shareToken || (!readonly && new URLSearchParams(location.search).get('trace'));
+    return id ? { id, loaded: 0 } : null;
+  });
+  const openingRequest = useRef<AbortController | null>(null);
+  const unfinished = useRef<{
+    preview: CaseOpening;
+    transactions: Snapshot['transactions'];
+  } | null>(null);
+  const reload = useCallback(
+    async (id: string, retry = false) => {
+      openingRequest.current?.abort();
+      if (!retry) unfinished.current = null;
+      const controller = new AbortController();
+      openingRequest.current = controller;
+      const { signal } = controller;
+      setModal('');
+      setPlaying(false);
+      setOpening({
+        id,
+        preview: unfinished.current?.preview,
+        loaded: unfinished.current?.transactions.length ?? 0,
+      });
+      try {
+        const staged = unfinished.current ?? {
+          preview: await api<CaseOpening>(
+            (shareToken ? '/public/' : '/traces/') + encodeURIComponent(id) + '/opening',
+            { signal },
+          ),
+          transactions: [],
+        };
+        signal.throwIfAborted();
+        unfinished.current = staged;
+        const show = (loaded: number) => {
+          if (!signal.aborted) setOpening({ id, preview: staged.preview, loaded });
+        };
+        show(staged.transactions.length);
+        const snapshot = await readJournal(
+          staged.preview,
+          staged.transactions,
+          signal,
+          show,
+          shareToken,
+        );
+        signal.throwIfAborted();
+        setS(snapshot);
+        setStep(initialEvidenceStep(snapshot));
+        setProgress(1);
+        setSelection('');
+        setDirty(false);
+        if (!shareToken) history.replaceState({}, '', '/?trace=' + id);
+        unfinished.current = null;
+        setOpening(null);
+        return true;
+      } catch (e) {
+        if (!signal.aborted) {
+          if (shareToken && (e as { status?: number }).status === 404) {
+            unfinished.current = null;
+            setOpening({ id, loaded: 0, error: (e as Error).message });
+          } else {
+            setOpening((state) => state && { ...state, error: (e as Error).message });
+          }
+        }
+        return false;
+      }
+    },
+    [shareToken],
+  );
   const run = useCallback(async (fn: () => Promise<void>) => {
     setBusy(true);
     setError('');
@@ -923,8 +990,8 @@ export function App() {
     const timer = setTimeout(() => setMessage(''), 6000);
     return () => clearTimeout(timer);
   }, [message]);
-  useEffect(() => {
-    api('/health')
+  const checkSession = useCallback(() => {
+    return api('/health')
       .then(async (h) => {
         setHealth(h);
         if (readonly) return;
@@ -934,17 +1001,19 @@ export function App() {
           setAuthorized(true);
         }
       })
-      .catch((e) => setError(e.message));
+      .catch((e) => {
+        setError(e.message);
+        if (!readonly) setOpening((state) => state && { ...state, error: e.message });
+      });
   }, []);
   useEffect(() => {
-    if (shareToken)
-      api('/public/' + shareToken)
-        .then((d) => {
-          setS(d.snapshot);
-          setStep(Math.max(0, eventList(d.snapshot).length - 1));
-          setProgress(1);
-        })
-        .catch((e) => setError(e.message));
+    void checkSession();
+  }, [checkSession]);
+  useEffect(() => {
+    if (shareToken) {
+      void reload(shareToken);
+      return () => openingRequest.current?.abort();
+    }
     if (renderToken)
       api<Snapshot>('/render/' + renderToken)
         .then((d) => {
@@ -952,26 +1021,18 @@ export function App() {
           setTheme(d.view.theme);
         })
         .catch((e) => setError(e.message));
-  }, []);
+  }, [shareToken, renderToken, reload]);
   useEffect(() => {
     if (!authorized || readonly) return;
     const id = new URLSearchParams(location.search).get('trace');
-    if (id) reload(id).catch((e) => setError(e.message));
+    if (id) void reload(id);
+    return () => openingRequest.current?.abort();
   }, [authorized]);
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem('stria-theme', theme);
   }, [theme]);
-  const openSaved = (id: string) =>
-    run(async () => {
-      await reload(id);
-      history.replaceState({}, '', '/?trace=' + id);
-      setSelection('');
-      setStep(0);
-      setProgress(0);
-      setPlaying(false);
-      setModal('');
-    });
+  const openSaved = (id: string) => reload(id);
   const draft = useRef({ s, dirty });
   draft.current = { s, dirty };
   const [syncingTrace, setSyncingTrace] = useState(false);
@@ -981,6 +1042,7 @@ export function App() {
     const traceId = s.id;
     let closed = false;
     let timer: ReturnType<typeof setTimeout>;
+    const controller = new AbortController();
     const seen = new Map<string, string>();
     const poll = async () => {
       try {
@@ -994,10 +1056,17 @@ export function App() {
         );
         if (changed.length) {
           setSyncingTrace(true);
-          const { snapshot: next } = await api('/traces/' + traceId);
+          const preview = await api<CaseOpening>('/traces/' + traceId + '/opening', {
+            signal: controller.signal,
+          });
+          const latest = draft.current.s;
+          const next =
+            latest?.id === traceId && preview.revision > latest.revision
+              ? await readJournal(preview, [], controller.signal)
+              : null;
           if (closed) return;
           const local = draft.current;
-          if (local.s?.id === traceId && next.revision > local.s.revision) {
+          if (next && local.s?.id === traceId && next.revision > local.s.revision) {
             setS(local.dirty ? { ...next, title: local.s.title, view: local.s.view } : next);
             setStep(
               Math.max(
@@ -1032,6 +1101,7 @@ export function App() {
     void poll();
     return () => {
       closed = true;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [s?.id]);
@@ -1167,8 +1237,14 @@ export function App() {
         ].includes(k),
       )
     ) {
-      setStep(0);
-      setProgress(0);
+      const index =
+        p.showContext !== undefined && s && events[step]
+          ? eventList({ ...s, view: { ...s.view, ...p } }).findIndex(
+              (e) => e.id === events[step].id,
+            )
+          : -1;
+      setStep(Math.max(0, index));
+      setProgress(index >= 0 ? 1 : 0);
       setPlaying(false);
     }
     setDirty(true);
@@ -1440,6 +1516,23 @@ export function App() {
   const current = events[step],
     activeJob = jobs.find((j) => ['queued', 'running'].includes(j.state)),
     latestJob = jobs[0];
+  const selectedPath = useMemo(
+    () =>
+      s?.view.connectionPath?.length ? resolveConnectionPath(s, s.view.connectionPath) : undefined,
+    [s],
+  );
+  const format =
+    requestedFormat === 'auto' || (requestedFormat === 'path-html' && !selectedPath)
+      ? selectedPath
+        ? 'path-html'
+        : 'html'
+      : requestedFormat;
+  function openExport() {
+    setFormat('auto');
+    setModal('export');
+  }
+  const htmlReport = format === 'html' || format === 'path-html';
+  const reportEvent = format === 'path-html' ? selectedPath?.at(-1) : current;
   const historyControls: HistoryControls = {
     disabled: busy || syncingTrace || !!activeJob,
     onVerify: readonly
@@ -1507,10 +1600,13 @@ export function App() {
         <div className="render-footer">
           <span>
             {current
-              ? `${formatAmount(current.amount, current.asset.decimals)} ${current.asset.symbol}`
+              ? `${formatAmount(current.amount, current.asset.decimals, current.asset.decimals)} ${current.asset.symbol}`
               : ''}
           </span>
           <span>{current?.signature}</span>
+          {s && current && selectedPath && (
+            <CurrentPathLine s={s} event={current} path={selectedPath} />
+          )}
           <b>stria</b>
         </div>
         {error && <p>{error}</p>}
@@ -1534,7 +1630,7 @@ export function App() {
             onClick={() => {
               const t = theme === 'dark' ? 'light' : 'dark';
               setTheme(t);
-              if (s) setView({ theme: t });
+              if (s && !opening) setView({ theme: t });
             }}
           >
             {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
@@ -1542,6 +1638,7 @@ export function App() {
           {!readonly && (
             <IconButton
               label="Saved investigations"
+              disabled={!!opening}
               onClick={() =>
                 run(async () => {
                   setRecent(await api('/traces'));
@@ -1552,23 +1649,29 @@ export function App() {
               <FolderOpen size={18} />
             </IconButton>
           )}
-          <IconButton label="Connection and decoder status" onClick={() => setModal('status')}>
+          <IconButton
+            label="Connection and decoder status"
+            disabled={!!opening}
+            onClick={() => setModal('status')}
+          >
             <ShieldCheck size={18} />
           </IconButton>
         </div>
       </header>
-      {(error || taskStatusError) && !modal && (
-        <div className="error-banner" role="alert">
-          <AlertTriangle size={16} />
-          <span>{error || taskStatusError}</span>
-          <IconButton
-            label="Dismiss error"
-            onClick={() => (error ? setError('') : setTaskStatusError(''))}
-          >
-            <X size={16} />
-          </IconButton>
-        </div>
-      )}
+      {(error || taskStatusError) &&
+        !modal &&
+        (!opening || (!authorized && health?.passwordRequired)) && (
+          <div className="error-banner" role="alert">
+            <AlertTriangle size={16} />
+            <span>{error || taskStatusError}</span>
+            <IconButton
+              label="Dismiss error"
+              onClick={() => (error ? setError('') : setTaskStatusError(''))}
+            >
+              <X size={16} />
+            </IconButton>
+          </div>
+        )}
       {message && !modal && (
         <div className="toast" role="status">
           {message}
@@ -1577,7 +1680,29 @@ export function App() {
           </button>
         </div>
       )}
-      {!authorized && !readonly && !health?.passwordRequired ? (
+      {opening && (authorized || !health?.passwordRequired) ? (
+        <OpeningCase
+          key={opening.id}
+          state={opening}
+          back={
+            s
+              ? () => {
+                  openingRequest.current?.abort();
+                  unfinished.current = null;
+                  setOpening(null);
+                }
+              : undefined
+          }
+          retry={() => {
+            setError('');
+            if (authorized) void reload(opening.id, true);
+            else {
+              setOpening({ id: opening.id, loaded: 0 });
+              void checkSession();
+            }
+          }}
+        />
+      ) : !authorized && !readonly && !health?.passwordRequired ? (
         <main className="welcome" aria-busy="true" />
       ) : !authorized && !readonly ? (
         <main className="login">
@@ -1634,7 +1759,7 @@ export function App() {
                 aria-label="Start investigation"
                 disabled={busy || !query.trim()}
               >
-                {busy ? 'Opening�' : 'Investigate'}
+                {busy ? 'Opening…' : 'Investigate'}
                 {busy ? <LoaderCircle className="spin" size={15} /> : <ArrowRight size={15} />}
               </button>
             </div>
@@ -1732,7 +1857,7 @@ export function App() {
                       >
                         Find connection
                       </button>
-                      <button onClick={() => setModal('export')}>Export</button>
+                      <button onClick={openExport}>Export</button>
                       <button disabled={busy || saving || !!activeJob} onClick={() => run(png)}>
                         PNG
                       </button>
@@ -1755,8 +1880,7 @@ export function App() {
                       onClick={() =>
                         run(async () => {
                           if (activeJob?.kind === 'trace') {
-                            setModal('export');
-                            setFormat('html');
+                            openExport();
                             return;
                           }
                           await save();
@@ -1925,6 +2049,12 @@ export function App() {
                     step={step}
                     progress={motion ? progress : 1}
                     onSelect={select}
+                    onNavigate={(index) => {
+                      setPlaying(false);
+                      setStep(index);
+                      setProgress(1);
+                      setSelection('');
+                    }}
                     onExpand={expand}
                     onHideTransaction={hideTransaction}
                     onPosition={(id, x, y) =>
@@ -2016,10 +2146,7 @@ export function App() {
                               <MessageSquare size={17} />
                               <span>Notes and labels</span>
                             </IconButton>
-                            <IconButton
-                              label="Export investigation"
-                              onClick={() => setModal('export')}
-                            >
+                            <IconButton label="Export investigation" onClick={openExport}>
                               <Download size={17} />
                               <span>Export</span>
                             </IconButton>
@@ -2343,6 +2470,9 @@ export function App() {
                         )}{' '}
                         {current.asset.symbol}
                       </strong>
+                      {compact && selectedPath && (
+                        <CurrentPathLine s={s} event={current} path={selectedPath} />
+                      )}
                     </button>
                     <TransferResult s={s} event={current} {...historyControls} />
                   </aside>
@@ -2415,7 +2545,7 @@ export function App() {
               setSelection('');
               setDirty(false);
               setPlaying(false);
-              setStep(Math.max(0, eventList(next).length - 1));
+              setStep(initialEvidenceStep(next));
               setProgress(1);
               setModal(next.rootEventId || next.view.walletAddress ? '' : 'origin');
             });
@@ -2502,13 +2632,17 @@ export function App() {
                     : s.view.focusEvents?.length
                       ? s.view.focusEvents
                       : eventList(s).map((e) => e.id);
-                  boardChange({
+                  const view = {
                     focusEvents: [...new Set([...keep, ...ids])],
                     connectionPath: ids,
                     hiddenTransactions: (s.view.hiddenTransactions ?? []).filter(
                       (sig) => !ids.some((id) => id.startsWith(sig + ':')),
                     ),
-                  });
+                  };
+                  boardChange(view);
+                  setStep(initialEvidenceStep({ ...s, view: { ...s.view, ...view } }));
+                  setProgress(1);
+                  setSelection('');
                 }
                 setModal('');
               }}
@@ -3385,8 +3519,7 @@ export function App() {
                           <button
                             onClick={() =>
                               run(async () => {
-                                await openSaved(r.id);
-                                setModal('export');
+                                if (await openSaved(r.id)) openExport();
                               })
                             }
                           >
@@ -3415,7 +3548,7 @@ export function App() {
                 A link includes this revision, model, graph settings and comments. Anyone with the
                 link can read it, including the underlying evidence for hidden transfers.
               </p>
-              <button className="secondary full" onClick={() => setModal('export')}>
+              <button className="secondary full" onClick={openExport}>
                 <Download size={16} />
                 Download report, replay or evidence
               </button>
@@ -3479,11 +3612,13 @@ export function App() {
           {modal === 'export' && s && (
             <>
               <p className="muted">
-                {format === 'html'
-                  ? current
-                    ? 'A standalone report for the current replay step. Includes the observed movement, any attribution estimates and the source transactions. Opens offline.'
-                    : 'Select a replay step to export its report, or choose another format.'
-                  : 'Exports use the saved investigation revision.'}
+                {format === 'path-html'
+                  ? 'Observed payment, estimates for the selected path and all paths from its source, step by step. Includes a downloadable evidence journal and opens offline.'
+                  : format === 'html'
+                    ? current
+                      ? 'A standalone report for the current replay step. Includes the observed movement, any attribution estimates and the source transactions. Opens offline.'
+                      : 'Select a replay step to export its report, or choose another format.'
+                    : 'Exports use the saved investigation revision.'}
               </p>
               {activeJob?.kind === 'trace' && (
                 <p>Trace in progress. HTML and JSON use saved revision {s.revision}.</p>
@@ -3497,6 +3632,7 @@ export function App() {
               <label>
                 Format
                 <select value={format} onChange={(e) => setFormat(e.target.value)}>
+                  {selectedPath && <option value="path-html">Selected path report · HTML</option>}
                   <option value="html">Payment report · HTML</option>
                   <option value="mp4">MP4 video</option>
                   <option value="webm">WebM video</option>
@@ -3510,23 +3646,27 @@ export function App() {
                 disabled={
                   busy ||
                   syncingTrace ||
-                  (!!activeJob && !['html', 'json'].includes(format)) ||
-                  (format === 'html' && !current)
+                  (!!activeJob && !htmlReport && format !== 'json') ||
+                  (htmlReport && !reportEvent)
                 }
                 onClick={() =>
                   run(async () => {
                     const saved =
-                      activeJob?.kind === 'trace'
-                        ? (
-                            await api<{ snapshot: Snapshot }>(
-                              '/traces/' + s.id + '?revision=' + s.revision,
-                            )
-                          ).snapshot
-                        : await save();
-                    if (format === 'json' || format === 'html') {
-                      const report = format === 'html';
+                      !dirty && (htmlReport || format === 'json')
+                        ? s
+                        : activeJob?.kind === 'trace'
+                          ? (
+                              await api<{ snapshot: Snapshot }>(
+                                '/traces/' + s.id + '?revision=' + s.revision,
+                              )
+                            ).snapshot
+                          : await save();
+                    if (format === 'json' || htmlReport) {
+                      const report = htmlReport;
                       const content = report
-                        ? (await import('./payment-report')).paymentReport(saved, current.id)
+                        ? await (
+                            await import('./payment-report')
+                          ).exportPaymentReport(saved, reportEvent!.id, format === 'path-html')
                         : JSON.stringify(
                             await api('/traces/' + saved.id + '/bundle?revision=' + saved.revision),
                             null,
@@ -3540,7 +3680,7 @@ export function App() {
                       const a = document.createElement('a');
                       a.href = url;
                       a.download = report
-                        ? `stria-${saved.id}-r${saved.revision}-${current.signature.slice(0, 8)}.html`
+                        ? `stria-${saved.id}-r${saved.revision}-${format === 'path-html' ? 'path-' : ''}${reportEvent!.signature.slice(0, 8)}.html`
                         : `stria-${saved.id}.json`;
                       a.click();
                       URL.revokeObjectURL(url);
@@ -3556,7 +3696,7 @@ export function App() {
                       setModal('');
                       setJobs(await api('/traces/' + s.id + '/jobs'));
                     }
-                    if (format === 'json' || format === 'html') setModal('');
+                    if (format === 'json' || htmlReport) setModal('');
                   })
                 }
               >

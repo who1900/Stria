@@ -1,5 +1,5 @@
 import type { Snapshot, Event } from './types.js';
-export function usdValue(s: Snapshot, e: Event, current = false) {
+export function usdValue(s: Pick<Snapshot, 'prices'>, e: Event, current = false) {
   const time = current ? Date.now() / 1000 : e.time;
   if (!time) return null;
   const p = s.prices

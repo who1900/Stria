@@ -177,7 +177,7 @@ export interface ViewSettings {
   positions: Record<string, { x: number; y: number }>;
   theme: 'light' | 'dark';
 }
-export const calculationVersion = 'stria-allocation/1';
+export const calculationVersion = 'stria-allocation/2';
 export interface OriginChange {
   eventId: string;
   amount: string;

@@ -1,6 +1,8 @@
-import { Scan } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Map as MapIcon, MessageSquare, Scan } from 'lucide-react';
+import './graph-reading.css';
+import { PathAmounts } from './PathAmounts';
 import { CompactSlot } from './CompactSlot';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { printBoard } from './print-board';
 import { CanvasNoteNode, NoteForm } from './BoardNote';
 import type { CanvasNote, ViewSettings } from '../../../packages/core/types';
@@ -33,6 +35,7 @@ import {
   ReactFlowProvider,
   ViewportPortal,
   Controls,
+  ControlButton,
   Handle,
   Position,
   BaseEdge,
@@ -43,6 +46,7 @@ import {
   useViewport,
   type Viewport,
   useNodesInitialized,
+  useViewportStore,
   type Node,
   type Edge,
   type NodeProps,
@@ -143,10 +147,11 @@ const WalletNode = memo(({ data }: NodeProps) => {
       {(d.incident || d.warnings?.length || d.category === 'investigation') &&
         d.label !== short(d.address) &&
         !d.action && <small>{short(d.address)}</small>}
-      {d.internalSteps?.map((label: string) => (
-        <small className="found-path-step" key={label}>
-          {label}
-        </small>
+      {d.internalSteps?.map((step: { id: string; label: string; amount: string }) => (
+        <span className="internal-movement" key={step.id}>
+          <small className="found-path-step">{step.label}</small>
+          <small>{step.amount}</small>
+        </span>
       ))}
       {d.entityRole && <small className="entity-role">{d.entityRole}</small>}
       {d.amount && (
@@ -169,6 +174,34 @@ const WalletNode = memo(({ data }: NodeProps) => {
       {d.origin && <small>Origin</small>}
       {d.action && <small>{d.instruction}</small>}
       {d.group && <small title={d.group.reasons.join('\n')}>Possible coordination</small>}
+      {d.branchInfo && (
+        <div className="reader-more nodrag nopan">
+          {d.branchInfo.hidden > 0 && (
+            <button
+              aria-label={`Show more mapped links at ${d.label} (${d.branchInfo.hidden} hidden)`}
+              title={'Other links on this map · ' + d.branchInfo.coverage}
+              onClick={(e) => {
+                e.stopPropagation();
+                d.branchInfo.more();
+              }}
+            >
+              +{d.branchInfo.hidden} links
+            </button>
+          )}
+          {d.branchInfo.expanded && (
+            <button
+              aria-label={'Fold side links at ' + d.label}
+              onClick={(e) => {
+                e.stopPropagation();
+                d.branchInfo.fold();
+              }}
+            >
+              −
+            </button>
+          )}
+          {d.branchInfo.expanded && <small>{d.branchInfo.coverage}</small>}
+        </div>
+      )}
     </div>
   );
 });
@@ -268,9 +301,11 @@ function TraceEdge(props: EdgeProps) {
       <EdgeLabelRenderer>
         <button
           data-route-label={props.id}
+          data-label-priority={d.active ? 4 : d.pathStep ? 3 : d.largest ? 2 : 1}
           className={`edge-label nodrag nopan ${d.labelSide ? 'lane-label' : ''} ${d.active ? 'active' : ''}`}
           style={{
-            transform: `translate(-50%,${below ? '0' : '-100%'}) translate(${lx}px,${ly + (below ? 3 : -6)}px)`,
+            transformOrigin: below ? 'center top' : 'center bottom',
+            transform: `translate(-50%,${below ? '0' : '-100%'}) translate(${lx}px,${ly + (below ? 3 : -6)}px) scale(var(--edge-caption-scale, 1))`,
           }}
           title={
             d.totalTitle ??
@@ -322,6 +357,97 @@ function TraceEdge(props: EdgeProps) {
 }
 const nodeTypes = { wallet: WalletNode, note: CanvasNoteNode };
 const edgeTypes = { trace: TraceEdge };
+
+// Work in screen coordinates: a world-space gap can disappear when the user zooms out.
+// A hidden caption keeps its edge and its hit target on the canvas.
+function ReadableCaptions() {
+  const marker = useRef<HTMLSpanElement>(null);
+  const { x, y, zoom } = useViewport();
+  useLayoutEffect(() => {
+    const graph = marker.current?.closest<HTMLElement>('.react-flow');
+    if (!graph) return;
+    let frame = 0;
+    const layout = () => {
+      const area = graph.getBoundingClientRect();
+      graph.style.setProperty('--edge-caption-scale', String(Math.max(1, 1 / zoom)));
+      graph.style.setProperty(
+        '--station-overview-scale',
+        String(Math.max(1, Math.min(6, 0.14 / zoom))),
+      );
+      graph.dataset.distant = String(zoom < 0.68);
+      const inside = (r: DOMRect) =>
+        r.right > area.left && r.left < area.right && r.bottom > area.top && r.top < area.bottom;
+      const occupied = new Map<string, DOMRect[]>();
+      const slots = (r: DOMRect) => {
+        const keys: string[] = [];
+        for (let x = Math.floor((r.left - 3) / 64); x <= Math.floor((r.right + 3) / 64); x++)
+          for (let y = Math.floor((r.top - 2) / 64); y <= Math.floor((r.bottom + 2) / 64); y++)
+            keys.push(x + ',' + y);
+        return keys;
+      };
+      const add = (r: DOMRect) => {
+        for (const key of slots(r)) {
+          const bucket = occupied.get(key);
+          if (bucket) bucket.push(r);
+          else occupied.set(key, [r]);
+        }
+      };
+      const touches = (a: DOMRect, b: DOMRect) =>
+        a.left < b.right + 3 &&
+        a.right + 3 > b.left &&
+        a.top < b.bottom + 2 &&
+        a.bottom + 2 > b.top;
+      const distant = zoom < 0.68;
+      const fixed = distant
+        ? '.paper-note,.reader-more'
+        : '.station,.station-name,.paper-note,.reader-more';
+      for (const el of graph.querySelectorAll(fixed)) {
+        const box = el.getBoundingClientRect();
+        if (box.width && box.height && inside(box) && getComputedStyle(el).visibility !== 'hidden')
+          add(box);
+      }
+      const labels = [
+        ...graph.querySelectorAll<HTMLElement>(
+          distant
+            ? '[data-route-label],.wallet-node.is-active > .station-name,.wallet-node.is-origin > .station-name'
+            : '[data-route-label]',
+        ),
+      ].sort(
+        (a, b) => Number(b.dataset.labelPriority ?? 3.5) - Number(a.dataset.labelPriority ?? 3.5),
+      );
+      for (const el of labels) {
+        const box = el.getBoundingClientRect();
+        const hide =
+          !inside(box) || slots(box).some((key) => occupied.get(key)?.some((r) => touches(r, box)));
+        if (hide) el.dataset.crowded = 'true';
+        else {
+          delete el.dataset.crowded;
+          add(box);
+        }
+      }
+    };
+    const schedule = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(layout);
+    };
+    layout();
+    const updates = new MutationObserver(schedule);
+    updates.observe(graph, { childList: true, characterData: true, subtree: true });
+    const resize = new ResizeObserver(schedule);
+    resize.observe(graph);
+    return () => {
+      cancelAnimationFrame(frame);
+      updates.disconnect();
+      resize.disconnect();
+      delete graph.dataset.distant;
+      graph.style.removeProperty('--edge-caption-scale');
+      graph.style.removeProperty('--station-overview-scale');
+      for (const el of graph.querySelectorAll<HTMLElement>('[data-crowded]'))
+        delete el.dataset.crowded;
+    };
+  }, [x, y, zoom]);
+  return <span hidden ref={marker} />;
+}
 export function allGraphEvents(s: Snapshot) {
   return ordered(s.transactions)
     .flatMap((t) => t.events)
@@ -463,6 +589,7 @@ function Canvas({
   step,
   progress,
   onSelect,
+  onNavigate,
   onExpand,
   onPosition,
   onHideTransaction,
@@ -487,6 +614,7 @@ function Canvas({
   step: number;
   progress: number;
   onSelect: (id: string) => void;
+  onNavigate?: (index: number) => void;
   onExpand: (address: string) => void;
   onHideTransaction?: (signature: string) => void;
   onPosition: (id: string, x: number, y: number) => void;
@@ -600,12 +728,16 @@ function Canvas({
     () => new Map((snapshot.view.connectionPath ?? []).map((id, i) => [id, i + 1])),
     [snapshot.view.connectionPath],
   );
-  const projection = useMemo(() => {
+  const [overview, setOverview] = useState(false);
+  const [showNotes, setShowNotes] = useState(false);
+  const [expansion, setExpansion] = useState<{ event: string; counts: Record<string, number> }>({
+    event: '',
+    counts: {},
+  });
+  const topology = useMemo(() => {
     const map = new Map<string, any>(),
-      edges: Edge[] = [],
-      layout = new dagre.graphlib.Graph()
-        .setGraph({ rankdir: 'LR', ranksep: 86, nodesep: 35 })
-        .setDefaultEdgeLabel(() => ({}));
+      edges: Edge[] = [];
+    const endpoints = new Map<string, { source: string; target: string }>();
     const owner = (e: Event, side: 'source' | 'target') =>
       snapshot.view.groupOwners
         ? ((side === 'source' ? e.sourceOwner : e.targetOwner) ?? e[side])
@@ -693,6 +825,13 @@ function Canvas({
         source = groups.find((g) => g.members.includes(source))?.id ?? source;
         target = groups.find((g) => g.members.includes(target))?.id ?? target;
       }
+      if (
+        !snapshot.view.focusEvents?.length &&
+        (snapshot.view.hidden.includes(source) || snapshot.view.hidden.includes(target))
+      )
+        return;
+      if (source !== target || pathSteps.has(e.id) || groups.some((g) => g.id === source))
+        endpoints.set(e.id, { source, target });
       if (source === target && pathSteps.has(e.id)) {
         addNode(source);
         const data = map.get(source).data;
@@ -703,18 +842,22 @@ function Canvas({
           pathSteps.size +
           ' · ' +
           (groups.some((g) => g.id === source) ? 'inside group' : e.kind);
-        data.internalSteps = [...(data.internalSteps ?? []), label];
+        data.internalSteps = [
+          ...(data.internalSteps ?? []),
+          {
+            id: e.id,
+            label,
+            amount:
+              formatAmount(e.amount, e.asset.decimals, e.asset.decimals) + ' ' + e.asset.symbol,
+          },
+        ];
+        internalGroups.add(source);
       }
       if (source === target && groups.some((g) => g.id === source)) {
         addNode(source);
         internalGroups.add(source);
       }
-      if (
-        source === target ||
-        (!snapshot.view.focusEvents?.length &&
-          (snapshot.view.hidden.includes(source) || snapshot.view.hidden.includes(target)))
-      )
-        return;
+      if (source === target) return;
       addNode(source);
       addNode(target);
       const idx = eventById.get(e.id)!.index;
@@ -808,13 +951,103 @@ function Canvas({
       }
       isolatedBridges.clear();
     }
+    return { map, edges, routes, endpoints, isolatedBridges, internalGroups };
+  }, [
+    focus,
+    snapshot.transactions,
+    snapshot.labels,
+    snapshot.addressWarnings,
+    snapshot.groups,
+    snapshot.rootEventId,
+    snapshot.view,
+    inside,
+    events,
+    readonly,
+    onExpand,
+  ]);
+  const navigable = useMemo(() => {
+    const indices = new Map(
+      events.flatMap((e, i) => (topology.endpoints.has(e.id) ? [[e.id, i] as const] : [])),
+    );
+    return {
+      path: [...pathSteps.keys()].flatMap((id) => (indices.has(id) ? [indices.get(id)!] : [])),
+      all: [...indices.values()],
+    };
+  }, [events, pathSteps, topology]);
+  const hasReader = Boolean(
+    onNavigate &&
+    !editing &&
+    !focus &&
+    !openGroup &&
+    navigable.all.length &&
+    (pathSteps.size || topology.routes.size > 14),
+  );
+  const reading = hasReader && !overview;
+  const compact = compactDock !== undefined;
+  const inPath = navigable.path.includes(step);
+  const sequence = inPath ? navigable.path : navigable.all;
+  const cursor = Math.max(0, sequence.indexOf(step));
+  const lastPath = useRef(snapshot.view.connectionPath?.join('|') ?? '');
+  const initialPath = useRef(true);
+  useEffect(() => {
+    const signature = snapshot.view.connectionPath?.join('|') ?? '';
+    if (!initialPath.current && lastPath.current === signature) return;
+    initialPath.current = false;
+    lastPath.current = signature;
+    if (hasReader && navigable.path.length && !inPath) onNavigate?.(navigable.path.at(-1)!);
+  }, [snapshot.view.connectionPath, hasReader, navigable, inPath, onNavigate]);
+  const projection = useMemo(() => {
+    const map = new Map(topology.map);
+    const { edges, internalGroups, isolatedBridges } = topology;
+    const routes = new Map(topology.routes);
+    const currentEnds = active && topology.endpoints.get(active.id);
+    const incident = new Map<string, string[]>();
+    const layout = new dagre.graphlib.Graph()
+      .setGraph({ rankdir: 'LR', ranksep: reading && compact ? 44 : 86, nodesep: 35 })
+      .setDefaultEdgeLabel(() => ({}));
+    const keep = new Set<string>();
+    if (reading && currentEnds) {
+      const visible = new Set<string>();
+      const include = (ends: { source: string; target: string }) => {
+        keep.add(ends.source);
+        keep.add(ends.target);
+        if (ends.source !== ends.target) visible.add(ends.source + '>' + ends.target);
+      };
+      include(currentEnds);
+      const walletOverview = !inPath && snapshot.view.walletAddress && !snapshot.rootEventId;
+      if (walletOverview || !compact || currentEnds.source === currentEnds.target) {
+        const radius = walletOverview && !compact ? 5 : 1;
+        for (const index of sequence.slice(Math.max(0, cursor - radius), cursor + radius + 1)) {
+          const other = events[index] && topology.endpoints.get(events[index].id);
+          if (other && (inPath || [other.source, other.target].some((id) => keep.has(id))))
+            include(other);
+        }
+      }
+      for (const [key, [edge]] of routes) {
+        for (const id of [edge.source, edge.target]) {
+          const neighbors = incident.get(id);
+          if (neighbors) neighbors.push(key);
+          else incident.set(id, [key]);
+        }
+      }
+      if (expansion.event === active?.id) {
+        for (const [id, count] of Object.entries(expansion.counts)) {
+          if (!keep.has(id) || !count) continue;
+          for (const key of (incident.get(id) ?? [])
+            .filter((k) => !visible.has(k))
+            .slice(0, count)) {
+            include(routes.get(key)![0]);
+          }
+        }
+      }
+      for (const key of routes.keys()) if (!visible.has(key)) routes.delete(key);
+    }
     const hub = snapshot.view.walletAddress;
     const used = new Set([...routes.values()].flatMap(([e]) => [e.source, e.target]));
     for (const id of map.keys())
       if (
         !used.has(id) &&
-        !isolatedBridges.has(id) &&
-        !internalGroups.has(id) &&
+        !(reading ? keep.has(id) : isolatedBridges.has(id) || internalGroups.has(id)) &&
         !openGroup?.members.includes(id)
       )
         map.delete(id);
@@ -829,11 +1062,12 @@ function Canvas({
       incoming.set(edge.target, sources);
     }
     const dense = [...outgoing.values(), ...incoming.values()].some((group) => group.length >= 5);
-    if (dense) layout.setGraph({ rankdir: 'LR', ranksep: 290, nodesep: 35 });
+    if (dense && !reading) layout.setGraph({ rankdir: 'LR', ranksep: 290, nodesep: 35 });
     // A dense one-hop wallet fits in chronological rows on the same canvas.
     // Keep the existing directed layout for multihop paths and sparse wallets.
     const timeRows = Boolean(
       !focus &&
+      !reading &&
       hub &&
       !snapshot.rootEventId &&
       !snapshot.view.focusEvents?.length &&
@@ -852,18 +1086,22 @@ function Canvas({
         placed.add(peer);
         sides[inbound ? 0 : 1].push(peer);
       }
-      map.get(hub).position = snapshot.view.positions[hub] ?? { x: 0, y: 0 };
+      map.set(hub, { ...map.get(hub), position: snapshot.view.positions[hub] ?? { x: 0, y: 0 } });
       sides.forEach((peers, side) => {
         const columns = Math.min(3, Math.ceil(peers.length / 5));
         const rows = Math.ceil(peers.length / columns);
         peers.forEach((id, index) => {
           const column = index % columns,
             row = Math.floor(index / columns);
-          map.get(id).data.shelf = { column, side: side === 0 ? -1 : 1 };
-          map.get(id).position = snapshot.view.positions[id] ?? {
-            x: (side === 0 ? -1 : 1) * (245 + column * 176),
-            y: (row - (rows - 1) / 2) * 244,
-          };
+          const n = map.get(id);
+          map.set(id, {
+            ...n,
+            data: { ...n.data, shelf: { column, side: side === 0 ? -1 : 1 } },
+            position: snapshot.view.positions[id] ?? {
+              x: (side === 0 ? -1 : 1) * (245 + column * 176),
+              y: (row - (rows - 1) / 2) * 244,
+            },
+          });
         });
       });
     } else {
@@ -873,33 +1111,81 @@ function Canvas({
         layout.setEdge(e.source, e.target);
       }
       dagre.layout(layout);
+      // A single busy depth can make the fitted diagram hundreds of stations tall.
+      // Wrap that depth in reading order while keeping each directed rank together.
+      const bounds = layout.graph();
+      if (
+        overview &&
+        !editing &&
+        !focus &&
+        map.size > 32 &&
+        !Object.keys(snapshot.view.positions).length &&
+        (bounds.height ?? 0) > 2 * (bounds.width ?? 0)
+      ) {
+        const ranks = new Map<number, ReturnType<typeof layout.node>[]>();
+        for (const id of map.keys()) {
+          const point = layout.node(id);
+          const rank = ranks.get(point.x);
+          if (rank) rank.push(point);
+          else ranks.set(point.x, [point]);
+        }
+        const rowLimit = Math.ceil(Math.sqrt(map.size));
+        let left = 78;
+        for (const [, rank] of [...ranks].sort(([a], [b]) => a - b)) {
+          rank.sort((a, b) => a.y - b.y);
+          const columns = Math.ceil(rank.length / rowLimit);
+          const rows = Math.ceil(rank.length / columns);
+          rank.forEach((point, i) => {
+            point.x = left + (i % columns) * 192;
+            point.y = (Math.floor(i / columns) - (rows - 1) / 2) * 145;
+          });
+          left += 192 * columns + 64;
+        }
+      }
       for (const [id, n] of map) {
         const p = layout.node(id);
-        n.position = (!focus && snapshot.view.positions[id]) || { x: p.x - 78, y: p.y - 56 };
+        map.set(id, {
+          ...n,
+          position: (!focus && !reading && snapshot.view.positions[id]) || {
+            x: p.x - 78,
+            y: p.y - 56,
+          },
+        });
       }
     }
-    return { nodes: [...map.values()] as Node[], edges, routes, outgoing, incoming, timeRows };
+    return {
+      nodes: [...map.values()] as Node[],
+      edges,
+      routes,
+      outgoing,
+      incoming,
+      timeRows,
+      incident,
+    };
   }, [
+    topology,
     focus,
-    snapshot.transactions,
-    snapshot.labels,
-    snapshot.addressWarnings,
-    snapshot.groups,
-    snapshot.rootEventId,
     snapshot.view,
-    inside,
+    openGroup,
+    reading,
+    overview,
+    editing,
+    compact,
+    reading && step,
+    reading && sequence,
+    reading && cursor,
+    reading && active,
+    inPath,
+    expansion,
     events,
-    readonly,
-    onExpand,
-    onSelect,
   ]);
   const largest = useMemo(() => {
-    const visible = new Set(projection.edges.map((edge) => (edge.data!.event as Event).id));
+    const visible = new Set(topology.edges.map((edge) => (edge.data!.event as Event).id));
     return largestTransfer(
       snapshot,
       events.filter((e) => e.kind === 'transfer' && visible.has(e.id) && BigInt(e.amount) > 0n),
     );
-  }, [snapshot, events, projection.edges]);
+  }, [snapshot, events, topology.edges]);
   const nodes = useMemo(() => {
     const owners = new Map(
       snapshot.transactions.flatMap((t) =>
@@ -915,6 +1201,14 @@ function Canvas({
     for (const b of before.balances) {
       const id = snapshot.view.groupOwners ? (owners.get(b.account) ?? b.account) : b.account;
       previous.set(id, [...(previous.get(id) ?? []), b]);
+    }
+    const covered = new Map<string, string>();
+    for (const interval of snapshot.coverage) {
+      if (interval.status === 'partial' || !covered.has(interval.address))
+        covered.set(
+          interval.address,
+          interval.status === 'partial' ? 'Partial history window' : 'Verified history window',
+        );
     }
     return projection.nodes.map((n) => {
       const balances = grouped.get(n.id) ?? [],
@@ -938,6 +1232,19 @@ function Canvas({
         activeTarget =
           active &&
           (snapshot.view.groupOwners ? (active.targetOwner ?? active.target) : active.target);
+      const around = projection.incident.get(n.id) ?? [];
+      const hidden = around.filter((key) => !projection.routes.has(key)).length;
+      const expanded = expansion.event === active?.id && !!expansion.counts[n.id];
+      const reveal = (more: boolean) => {
+        if (!active) return;
+        setExpansion((old) => {
+          const counts = old.event === active.id ? { ...old.counts } : {};
+          if (more) counts[n.id] = (counts[n.id] ?? 0) + 4;
+          else delete counts[n.id];
+          return { event: active.id, counts };
+        });
+      };
+      const ends = active && topology.endpoints.get(active.id);
       return {
         ...n,
         measured: measured[n.id] ?? { width: 156, height: 112 },
@@ -947,15 +1254,34 @@ function Canvas({
           amount: primary ? formatAmount(total.toString(), primary.asset.decimals, 4) : undefined,
           symbol: primary?.asset.symbol,
           uncertain: balances.some((b) => b.uncertain),
-          active: focus
-            ? [focus.source, focus.target].includes(n.id)
-            : active &&
-              (activeSource === n.id || activeTarget === n.id || active.actionId === n.id),
+          branchInfo:
+            reading && (hidden || expanded)
+              ? {
+                  hidden,
+                  expanded,
+                  coverage: covered.get(n.id) ?? 'History coverage unverified',
+                  more: () => reveal(true),
+                  fold: () => reveal(false),
+                }
+              : undefined,
+          active:
+            reading && ends
+              ? n.id === ends.source || n.id === ends.target
+              : focus
+                ? [focus.source, focus.target].includes(n.id)
+                : active &&
+                  (activeSource === n.id || activeTarget === n.id || active.actionId === n.id),
         },
       };
     });
   }, [
     projection.nodes,
+    projection.incident,
+    projection.routes,
+    expansion,
+    reading,
+    topology.endpoints,
+    snapshot.coverage,
     focus,
     result,
     before,
@@ -1134,23 +1460,49 @@ function Canvas({
       progress,
     ],
   );
+  const frameWidth = useViewportStore((store) => store.width);
+  const frameHeight = useViewportStore((store) => store.height);
+  const frameMovement = (ends: { source: string; target: string }) => {
+    const from = layoutPositions.get(ends.source),
+      to = layoutPositions.get(ends.target);
+    if (!from && !to) return;
+    const a = from ?? to!,
+      b = to ?? from!;
+    const both =
+      Math.abs(a.x - b.x) + 146 <= frameWidth && Math.abs(a.y - b.y) + 172 <= frameHeight;
+    // If the loaded layout puts endpoints far apart, anchor to the receiver.
+    // The navigator always names both sides, even for a movement inside a group.
+    void rf.setCenter((both ? (a.x + b.x) / 2 : b.x) + 78, (both ? (a.y + b.y) / 2 : b.y) + 42, {
+      zoom: 1,
+      duration: 0,
+    });
+  };
   useEffect(() => {
     if (!initialized || !rf.viewportInitialized || (follow && !focus)) return;
     if (!focus && restoreView.current && originalView.current) {
+      restoreView.current = false;
       void rf.setViewport(originalView.current);
       return;
     }
-    const compact = compactDock !== undefined;
+    const ends = active && topology.endpoints.get(active.id);
+    if (reading && ends) {
+      frameMovement(ends);
+      return;
+    }
     const current =
-      (projection.timeRows || compact) && !focus
+      !overview && (projection.timeRows || compact) && !focus
         ? (projection.edges.find((e) => e.data?.index === step) ??
           (compact ? projection.edges[0] : undefined))
         : undefined;
+    if (current && compact && onNavigate) {
+      frameMovement(current);
+      return;
+    }
     void rf.fitView({
       nodes: current ? [{ id: current.source }, { id: current.target }] : undefined,
       padding: 0.08,
       maxZoom: 1,
-      minZoom: projection.timeRows || (current && compact) ? 0.95 : 0.15,
+      minZoom: overview ? 0.015 : projection.timeRows || (current && compact) ? 0.95 : 0.15,
       duration: 0,
     });
   }, [
@@ -1162,13 +1514,21 @@ function Canvas({
     snapshot.view.groupOwners,
     projection.timeRows,
     compactDock !== undefined,
+    reading,
+    overview,
+    reading && active?.id,
+    reading && expansion,
+    frameWidth,
+    frameHeight,
   ]);
   useEffect(() => {
     if (initialized && follow && active) {
       const edge = projection.edges.find((e) => e.data?.index === step);
       const source = nodes.find((n) => (edge ? n.id === edge.source : n.data.active));
       const target = edge ? nodes.find((n) => n.id === edge.target) : undefined;
-      if (source)
+      if (source && onNavigate) {
+        frameMovement({ source: source.id, target: target?.id ?? source.id });
+      } else if (source)
         rf.setCenter(
           (source.position.x + (target?.position.x ?? source.position.x)) / 2 + 78,
           (source.position.y + (target?.position.y ?? source.position.y)) / 2 + 24,
@@ -1182,7 +1542,8 @@ function Canvas({
   useEffect(() => {
     if (focus) setFocus(null);
   }, [step]);
-  const noteNodes: Node[] = notes.map((n) => ({
+  const visibleNotes = !onNavigate || editing || showNotes ? notes : [];
+  const noteNodes: Node[] = visibleNotes.map((n) => ({
     id: n.id,
     type: 'note',
     position: drag[n.id] ?? { x: n.x, y: n.y },
@@ -1202,14 +1563,40 @@ function Canvas({
     return n ? { x: n.position.x + 78, y: n.position.y + 24 } : null;
   };
   const selected = selectedRoute?.members[selectedRoute.index];
+  const changeStep = (index: number) => {
+    if (!events[index]) return;
+    onManual();
+    chooseRoute(null);
+    setNodeMenu('');
+    setOverview(false);
+    setShowNotes(false);
+    onNavigate?.(index);
+  };
+  const fitMap = () => {
+    onManual();
+    if (reading) setOverview(true);
+    else void rf.fitView({ padding: 0.1, maxZoom: 1, minZoom: 0.015 });
+  };
   const showPrint = async (all: boolean) => {
     const prev = rf.getViewport();
-    if (all) await rf.fitView({ duration: 0, minZoom: 0.01, maxZoom: 1 });
+    if (all) {
+      flushSync(() => {
+        setOverview(true);
+        setShowNotes(true);
+      });
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      await rf.fitView({ duration: 0, minZoom: 0.01, maxZoom: 1 });
+    }
     requestAnimationFrame(() =>
       requestAnimationFrame(() => {
         window.addEventListener(
           'afterprint',
           () => {
+            if (all)
+              flushSync(() => {
+                setOverview(overview);
+                setShowNotes(showNotes);
+              });
             void rf.setViewport(prev);
           },
           { once: true },
@@ -1225,7 +1612,7 @@ function Canvas({
       edges={edges}
       nodeTypes={nodeTypes}
       edgeTypes={edgeTypes}
-      minZoom={0.15}
+      minZoom={0.015}
       maxZoom={1.8}
       onEdgeClick={(_, edge) => (edge.data?.inspect as (() => void) | undefined)?.()}
       onNodeClick={(ev, n) => {
@@ -1317,6 +1704,7 @@ function Canvas({
       proOptions={{ hideAttribution: true }}
       onlyRenderVisibleElements={!readonly}
     >
+      {!!onNavigate && (hasReader || overview) && <ReadableCaptions />}
       <div className="canvas-stamp">
         Stria ·{' '}
         {new Date(snapshot.savedAt ?? snapshot.createdAt)
@@ -1326,7 +1714,7 @@ function Canvas({
         UTC
       </div>
       <ViewportPortal>
-        {notes.map((n) => {
+        {visibleNotes.map((n) => {
           if (!n.anchor) return null;
           let target = nodePoint(n.anchor);
           if (!target) {
@@ -1349,6 +1737,89 @@ function Canvas({
       {document.getElementById('board-controls') &&
         createPortal(
           <>
+            {onNavigate && !editing && !openGroup && (hasReader || notes.length > 0) && (
+              <div className="reading-bar" aria-label="Map reading controls" role="region">
+                {hasReader && active && (
+                  <>
+                    <div className="reading-nav" aria-label="Step navigation">
+                      <button
+                        aria-label="Previous map step"
+                        disabled={cursor === 0}
+                        onClick={() => changeStep(sequence[cursor - 1])}
+                      >
+                        <ChevronLeft />
+                      </button>
+                      <span>
+                        {inPath ? 'Path' : 'Transfer'} <b>{cursor + 1}</b> / {sequence.length}
+                      </span>
+                      <button
+                        aria-label="Next map step"
+                        disabled={cursor === sequence.length - 1}
+                        onClick={() => changeStep(sequence[cursor + 1])}
+                      >
+                        <ChevronRight />
+                      </button>
+                    </div>
+                    <div className="reading-transfer" aria-live="polite">
+                      <strong>
+                        {formatAmount(active.amount, active.asset.decimals, active.asset.decimals)}{' '}
+                        {active.asset.symbol}
+                      </strong>
+                      <span
+                        title={
+                          (active.sourceOwner ?? active.source) +
+                          ' → ' +
+                          (active.targetOwner ?? active.target)
+                        }
+                      >
+                        {(active.kind === 'wrap' || active.kind === 'unwrap') &&
+                        (active.sourceOwner ?? active.source) ===
+                          (active.targetOwner ?? active.target)
+                          ? (active.kind === 'unwrap' ? 'Unwrap' : 'Wrap') +
+                            ' at ' +
+                            short(active.targetOwner ?? active.target)
+                          : short(active.sourceOwner ?? active.source) +
+                            ' → ' +
+                            short(active.targetOwner ?? active.target)}
+                      </span>
+                    </div>
+                    <small
+                      className="reading-scope"
+                      title="Directed connections in the current filtered map. Additional wallet history may be available."
+                    >
+                      {projection.routes.size} / {topology.routes.size} map links
+                    </small>
+                    <button
+                      className="reading-toggle"
+                      aria-label={reading ? 'Show entire map' : 'Read step on map'}
+                      onClick={() => {
+                        if (reading) fitMap();
+                        else
+                          changeStep(
+                            inPath || !navigable.path.length ? step : navigable.path.at(-1)!,
+                          );
+                      }}
+                    >
+                      <MapIcon /> {reading ? 'Overview' : 'Read step'}
+                    </button>
+                  </>
+                )}
+                {notes.length > 0 && (
+                  <button
+                    className="reading-notes"
+                    aria-label={showNotes ? 'Hide notes on map' : 'Show notes on map'}
+                    title={showNotes ? 'Hide notes on map' : 'Show notes on map'}
+                    aria-pressed={showNotes}
+                    onClick={() => {
+                      if (!showNotes && hasReader) setOverview(true);
+                      setShowNotes(!showNotes);
+                    }}
+                  >
+                    <MessageSquare /> {notes.length}
+                  </button>
+                )}
+              </div>
+            )}
             {openGroup && (
               <button className="board-tools" onClick={() => enter('')}>
                 ← All addresses / {openGroup.name}
@@ -1465,6 +1936,7 @@ function Canvas({
                 {formatAmount(selected.amount, selected.asset.decimals, selected.asset.decimals)}{' '}
                 {selected.asset.symbol}
               </strong>
+              <PathAmounts s={snapshot} event={selected} compact />
               <span>
                 {short(selected.sourceOwner ?? selected.source)} →{' '}
                 {short(selected.targetOwner ?? selected.target)}
@@ -1476,6 +1948,11 @@ function Canvas({
                   : 'Slot ' + selected.slot}
               </small>
               <div>
+                {hasReader && overview && (
+                  <button onClick={() => changeStep(events.findIndex((e) => e.id === selected.id))}>
+                    Read this step
+                  </button>
+                )}
                 <code title={selected.signature}>{short(selected.signature, 8)}</code>{' '}
                 <button onClick={() => void navigator.clipboard.writeText(selected.signature)}>
                   Copy signature
@@ -1607,6 +2084,12 @@ function Canvas({
             className="largest-key secondary nodrag nopan"
             title={`Largest visible transfer${largest.sameAsset ? ' in this asset' : ' by historical USD value'}. ${largest.sameAsset ? '' : largest.unpriced + ' unpriced transfers excluded. '}${snapshot.model} estimates onward flow in loaded history; dashed lines indicate uncertainty. Open transfer.`}
             onClick={() => {
+              if (reading) {
+                const index = events.findIndex((event) => event.id === largest.root.id);
+                if (index >= 0) changeStep(index);
+                onSelect(largest.root.id);
+                return;
+              }
               const chainNodes = new Set(
                 edges
                   .filter((e) => e.data.chain || e.data.largest)
@@ -1647,20 +2130,22 @@ function Canvas({
       </CompactSlot>
       {compactDock &&
         createPortal(
-          <button
-            aria-label="Fit map"
-            onClick={() => rf.fitView({ padding: 0.1, maxZoom: 1, minZoom: 0.15 })}
-          >
+          <button aria-label="Fit map" onClick={fitMap}>
             <Scan size={17} />
           </button>,
           compactDock,
         )}
       {compactDock === undefined && !readonly && (
-        <Controls
-          showInteractive={false}
-          orientation="horizontal"
-          fitViewOptions={{ padding: '18%', maxZoom: 1, minZoom: 0.15 }}
-        />
+        <Controls showInteractive={false} showFitView={false} orientation="horizontal">
+          <ControlButton
+            className="react-flow__controls-fitview"
+            aria-label="Fit map"
+            title="Fit map"
+            onClick={fitMap}
+          >
+            <Scan size={16} />
+          </ControlButton>
+        </Controls>
       )}
       {!nodes.length && (
         <div className="graph-empty">

@@ -5,7 +5,8 @@ import pg from 'pg';
 import { withCatalog } from './address-catalog.js';
 import { randomUUID } from 'node:crypto';
 import { config } from './config.js';
-import type { Snapshot } from '../../packages/core/types.js';
+import { calculationVersion, type Snapshot } from '../../packages/core/types.js';
+import { caseOpening, openingEvents, type CaseOpening } from '../../packages/core/case-opening.js';
 export const db = new pg.Pool({ connectionString: config.database, max: 8 });
 export async function migrate(pool = db) {
   const encoding = (await pool.query('SHOW server_encoding')).rows[0].server_encoding;
@@ -17,6 +18,7 @@ export async function migrate(pool = db) {
     CREATE TABLE IF NOT EXISTS traces(id text PRIMARY KEY,title text NOT NULL,latest integer NOT NULL,created_at timestamptz NOT NULL DEFAULT now());
     ALTER TABLE traces ADD COLUMN IF NOT EXISTS trashed_at timestamptz;
     CREATE TABLE IF NOT EXISTS revisions(trace_id text REFERENCES traces(id),revision integer NOT NULL,snapshot jsonb NOT NULL,created_at timestamptz DEFAULT now(),PRIMARY KEY(trace_id,revision));
+    ALTER TABLE revisions ADD COLUMN IF NOT EXISTS opening jsonb;
     CREATE TABLE IF NOT EXISTS raw_transactions(signature text PRIMARY KEY,payload jsonb NOT NULL,source text NOT NULL,fetched_at timestamptz DEFAULT now());
     CREATE TABLE IF NOT EXISTS parsed_evidence(signature text PRIMARY KEY,payload jsonb NOT NULL,fetched_at timestamptz DEFAULT now());
     CREATE TABLE IF NOT EXISTS imported_evidence(hash text PRIMARY KEY,signature text NOT NULL,payload jsonb NOT NULL,fetched_at timestamptz DEFAULT now());
@@ -32,14 +34,18 @@ export async function migrate(pool = db) {
     CREATE TABLE IF NOT EXISTS artifacts(id text PRIMARY KEY,trace_id text REFERENCES traces(id),revision integer NOT NULL,path text NOT NULL,mime text NOT NULL,checksum text NOT NULL,created_at timestamptz DEFAULT now());
   `);
 }
-export async function getTrace(id: string, revision?: number): Promise<Snapshot> {
+export async function getTrace(
+  id: string,
+  revision?: number,
+  refresh = revision === undefined,
+): Promise<Snapshot> {
   const r = await db.query(
     `SELECT r.snapshot FROM revisions r JOIN traces t ON t.id=r.trace_id WHERE t.id=$1 AND r.revision=COALESCE($2,t.latest)`,
     [id, revision ?? null],
   );
   if (!r.rowCount) throw Object.assign(new Error('Investigation not found'), { statusCode: 404 });
   const snapshot: Snapshot = r.rows[0].snapshot;
-  if (revision === undefined) {
+  if (refresh) {
     const old = snapshot.transactions.filter(
       (t) =>
         !t.failed &&
@@ -60,7 +66,44 @@ export async function getTrace(id: string, revision?: number): Promise<Snapshot>
     }
   }
   await resolveTokenSymbols(r.rows[0].snapshot.transactions);
-  return revision === undefined ? withCatalog(r.rows[0].snapshot) : r.rows[0].snapshot;
+  return refresh ? withCatalog(snapshot) : snapshot;
+}
+
+export async function getCaseOpening(id: string, revision?: number): Promise<CaseOpening> {
+  const { rows } = await db.query(
+    'SELECT r.opening,r.revision FROM traces t JOIN revisions r ON r.trace_id=t.id AND r.revision=COALESCE($2,t.latest) WHERE t.id=$1',
+    [id, revision ?? null],
+  );
+  if (!rows.length) throw Object.assign(new Error('Investigation not found'), { statusCode: 404 });
+  if (rows[0].opening) return rows[0].opening;
+  // Earlier revisions predate the preview column. Retrieve only their saved display settings
+  // and relevant movements, without transferring or enriching the full journal to show a map.
+  const rev = rows[0].revision;
+  const meta = (
+    await db.query(
+      `SELECT snapshot->>'title' AS title, snapshot->>'rootEventId' AS "rootEventId",
+    snapshot->'view' AS view, snapshot->'labels' AS labels, snapshot->'prices' AS prices,
+    snapshot->'coverage' AS coverage,
+    jsonb_array_length(snapshot->'transactions') AS total FROM revisions WHERE trace_id=$1 AND revision=$2`,
+      [id, rev],
+    )
+  ).rows[0];
+  const { ids } = openingEvents(meta);
+  const signatures = [...new Set(ids.map((id) => id.split(':', 1)[0]))];
+  const { rows: transactions } = await db.query(
+    `SELECT tx->>'signature' AS signature,
+    (tx->>'failed')::boolean AS failed, tx->'events' AS events FROM revisions,
+    LATERAL jsonb_array_elements(snapshot->'transactions') AS tx
+    WHERE trace_id=$1 AND revision=$2 AND (cardinality($3::text[]) = 0 OR tx->>'signature' = ANY($3))
+    LIMIT $4`,
+    [id, rev, signatures, ids.length || 12],
+  );
+  const preview = caseOpening({ ...meta, id, revision: rev, transactions }, meta.total);
+  await db.query(
+    'UPDATE revisions SET opening=$3 WHERE trace_id=$1 AND revision=$2 AND opening IS NULL',
+    [id, rev, JSON.stringify(preview)],
+  );
+  return preview;
 }
 export async function saveTrace(
   s: Snapshot,
@@ -78,6 +121,7 @@ export async function saveTrace(
       });
     const next = {
       ...withCatalog(s),
+      calculationVersion,
       savedAt: new Date().toISOString(),
       revision: row.rowCount ? expected + 1 : 1,
     };
@@ -94,11 +138,10 @@ export async function saveTrace(
         s.title,
         next.revision,
       ]);
-    await client.query('INSERT INTO revisions(trace_id,revision,snapshot) VALUES($1,$2,$3)', [
-      s.id,
-      next.revision,
-      JSON.stringify(next),
-    ]);
+    await client.query(
+      'INSERT INTO revisions(trace_id,revision,snapshot,opening) VALUES($1,$2,$3,$4)',
+      [s.id, next.revision, JSON.stringify(next), JSON.stringify(caseOpening(next))],
+    );
     await client.query('COMMIT');
     return next;
   } catch (e) {

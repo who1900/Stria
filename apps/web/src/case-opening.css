@@ -1,0 +1,83 @@
+.opening-case {
+  width: min(620px, 100%);
+  margin: auto;
+  padding: 24px;
+}
+.opening-case h1 {
+  font-size: clamp(22px, 4vw, 32px);
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+.opening-path {
+  padding: 16px 0;
+  border-block: 1px solid var(--line);
+}
+.opening-path-nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.opening-path-nav strong {
+  margin-right: auto;
+}
+.opening-sample {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.opening-movement {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1fr);
+  align-items: start;
+  padding: 22px 0;
+}
+.opening-wallet {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  font-size: 12px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.opening-wallet svg {
+  box-sizing: content-box;
+  border: 1px solid var(--line);
+  padding: 12px;
+  border-radius: 50%;
+  background: var(--surface);
+}
+.opening-edge {
+  margin-top: 2px;
+  display: grid;
+  text-align: center;
+  font:
+    12px/1.3 'IBM Plex Mono',
+    monospace;
+}
+.opening-edge span {
+  position: relative;
+  border-top: 2px solid var(--accent);
+  margin-top: 7px;
+}
+.opening-edge svg {
+  position: absolute;
+  right: -1px;
+  top: -8.5px;
+  color: var(--accent);
+}
+.opening-path a,
+.opening-case [role='status'] {
+  font-size: 13px;
+}
+.opening-case [role='status'],
+.opening-case [role='alert'] {
+  margin-top: 18px;
+}
+.opening-case progress {
+  display: block;
+  width: 100%;
+  height: 4px;
+  accent-color: var(--accent);
+  margin-top: 8px;
+}

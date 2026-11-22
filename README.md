@@ -21,12 +21,12 @@ Chromium and FFmpeg run locally. `npm run setup` installs Chromium under `.stria
 
 ## Investigation workflow
 
-1. Paste a transaction signature or wallet address (Solscan and Solana Explorer links also work). For a wallet, choose a transaction from its newest-first history; use **Load older transactions** to continue. Alternatively import raw RPC JSON / an exported Stria evidence bundle.
+1. Paste a transaction signature or wallet address (Solscan and Solana Explorer links also work). A wallet opens its transfer map with the amount threshold and the number of checked transactions above the graph. Use **Load older** to extend that interval or **Wallet history** to inspect individual transactions.
 2. Select an exact transfer and the amount to attribute. Pick LIFO, FIFO or Haircut. These are allocation assumptions, not proof of which fungible coins moved.
-3. Follow an account manually or run an automatic trace, depth 1–6. Set a research window; request, transaction, address and time limits bound each task. Wait for **Trace complete** or a stated stopping reason: the graph refreshes automatically and preserves unsaved title/layout edits. Partial results can be resumed against the same finalized cutoff.
+3. Follow an account manually or run an automatic trace. The default is 3 hops and the maximum is 9. Set a research window and resume partial results on the same saved map. **Find connection** searches recorded paths between wallets, with up to 8 intermediate wallets per segment.
 4. Inspect transfers, decoded actions, raw responses, provenance, native/token-account balances, fees and compute units. Look up earliest decoded native funding separately. Price observations are time-bounded; unavailable prices stay unavailable.
 5. Replay, seek, step backward, adjust the camera, move nodes, group owners, collapse swaps, filter assets and amounts, annotate and label addresses with sources. Display filters never alter accounting.
-6. Save immutable revisions. Share a pinned read-only revision and revoke the link when needed. Export the evidence bundle, PNG, MP4, WebM or GIF from the same replay scene. The export window shows format, saved revision and progress; download the completed file there or from **Export ready** on the graph. Cancel or retry an export in the same window. Exporting an unchanged investigation does not create another revision.
+6. Save immutable revisions or share a pinned read-only revision. A selected connection opens **Selected path report** in Export. Its offline HTML includes the observed payment, all three estimates for the selected path and for all recorded paths from its source, the source signatures, and the calculation journal. The payment report, printable board, evidence bundle and visual exports are also available.
 
 ## Implementation boundaries
 

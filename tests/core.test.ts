@@ -1,6 +1,12 @@
 import { historyCandidates } from '../apps/api/connection-history.js';
 import { findConnections } from '../packages/core/connections.js';
 import {
+  contributionStatus,
+  pathAttribution,
+  resolveConnectionPath,
+  sourceAttribution,
+} from '../packages/core/path-attribution.js';
+import {
   directIncident,
   incidentAddress,
   incidentAllocations,
@@ -492,6 +498,116 @@ test('Connection search respects chronological direction and distinguishes share
   assert.equal(shared.routes.length, 0);
   assert.equal(shared.common[0][0], 'B');
   assert.equal(findConnections(s, ['A', 'C'], true, 0, 2).routes.length, 0);
+});
+
+test('A split swap is one route with all of its debits and credits, including in older maps', () => {
+  const outputAsset = { ...SOL, mint: 'other', id: 'other', symbol: 'OTHER' };
+  const origin = event('origin', 'A', 'B', '100', 1);
+  const swapEvents = [
+    event('debit-1', 'B', 'pool-1', '40', 2),
+    event('debit-2', 'B', 'pool-2', '60', 2),
+    { ...event('credit-1', 'vault-1', 'B', '3', 2), asset: outputAsset },
+    { ...event('credit-2', 'vault-2', 'B', '7', 2), asset: outputAsset },
+  ].map((e, ordinal) => ({ ...e, ordinal }));
+  const swapTx = tx(swapEvents, [
+    balance('B', '100', '0'),
+    balance('pool-1', '0', '40'),
+    balance('pool-2', '0', '60'),
+    ...[
+      ['vault-1', '3', '0'],
+      ['vault-2', '7', '0'],
+      ['B', '0', '10'],
+    ].map(([account, pre, post]) => ({ account, pre, post, asset: outputAsset })),
+  ]);
+  swapTx.actions = [
+    {
+      id: 'split',
+      signature: swapTx.signature,
+      path: '0',
+      protocol: 'Jupiter',
+      program: 'test',
+      kind: 'swap',
+      instruction: 'swap',
+      accounts: {},
+      args: {},
+      source: 'test',
+      eventIds: swapEvents.map((e) => e.id),
+      swap: { owner: 'B', input: ['debit-1', 'debit-2'], output: ['credit-1', 'credit-2'] },
+    },
+  ];
+  const final = { ...event('payment', 'B', 'C', '10', 3), asset: outputAsset };
+  const s = snapshot([
+    tx([origin], [balance('A', '100', '0'), balance('B', '0', '100')]),
+    swapTx,
+    tx(
+      [final],
+      [
+        { account: 'B', pre: '10', post: '0', asset: outputAsset },
+        { account: 'C', pre: '0', post: '10', asset: outputAsset },
+      ],
+    ),
+  ]);
+  const routes = findConnections(s, ['A', 'C'], true, 0, 3, 1).routes;
+  const path = [origin, ...swapEvents, final];
+  assert.deepEqual(
+    routes.map((r) => r.events),
+    [path],
+  );
+  assert.deepEqual(resolveConnectionPath(s, ['origin', 'debit-2', 'credit-1', 'payment']), path);
+  assert.equal(resolveConnectionPath(s, ['origin', 'missing']), undefined);
+  const numbers = (rows: ReturnType<typeof pathAttribution>) =>
+    rows.map((row) => row.allocation?.amount);
+  assert.deepEqual(numbers(pathAttribution(s, path)), ['10', '10', '10']);
+  assert.deepEqual(numbers(sourceAttribution(s, path)), ['10', '10', '10']);
+  const partial = calculate(
+    s,
+    final.id,
+    new Set(['origin', 'debit-1', 'credit-1', 'credit-2', 'payment']),
+  ).allocations.payment;
+  assert.equal(partial.amount, '4');
+  assert.equal(partial.status, 'uncertain');
+  const half = calculate({ ...s, rootAmount: '50' }, final.id);
+  assert.equal(half.allocations.payment.amount, '5');
+  assert.equal(
+    BigInt(half.allocations['credit-1'].amount) + BigInt(half.allocations['credit-2'].amount),
+    5n,
+  );
+});
+
+test('Wallet connectivity distinguishes an exhausted source from an unverified contribution', () => {
+  const events = [
+    event('source', 'A', 'B', '10', 1),
+    event('spend', 'B', 'D', '10', 2),
+    event('refill', 'E', 'B', '10', 3),
+    event('end', 'B', 'C', '10', 4),
+  ];
+  const opening = [
+    ['A', '10', '0', 'B', '0', '10'],
+    ['B', '10', '0', 'D', '0', '10'],
+    ['E', '10', '0', 'B', '0', '10'],
+    ['B', '10', '0', 'C', '0', '10'],
+  ];
+  const s = snapshot(
+    events.map((e, i) => {
+      const [a, pre, post, b, preB, postB] = opening[i];
+      return tx([e], [balance(a, pre, post), balance(b, preB, postB)]);
+    }),
+  );
+  const route = findConnections(s, ['A', 'C'], true, 0, 4, 1).routes[0];
+  assert.deepEqual(
+    route.events.map((e) => e.id),
+    ['source', 'end'],
+  );
+  const rows = pathAttribution(s, route.events);
+  assert.deepEqual(
+    rows.map((v) => v.allocation?.amount),
+    ['0', '0', '0'],
+  );
+  assert.equal(contributionStatus(rows), 'No contribution in any model');
+  assert.equal(
+    contributionStatus(pathAttribution({ ...s, coverage: [] }, route.events)),
+    'Attribution uncertain',
+  );
 });
 
 test('Connection depth counts intermediary wallets per requested segment and preserves chronology', () => {

@@ -12,18 +12,20 @@ import { catalogLabels, catalogSize, transactionLabels } from './address-catalog
 import { receipt } from './bridge-receipt.js';
 import { knownAccounts } from '../../packages/core/entities.js';
 import { replayEvidence } from '../../packages/core/evidence-steps.js';
-import Fastify, { type FastifyRequest } from 'fastify';
+import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
 import staticFiles from '@fastify/static';
 import { randomBytes, timingSafeEqual, createHash } from 'node:crypto';
+import { Readable } from 'node:stream';
+import { createGzip } from 'node:zlib';
 import { readFile, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { z } from 'zod';
 import bs58 from 'bs58';
 import { config } from './config.js';
-import { db, migrate, getTrace, saveTrace, uid } from './store.js';
+import { db, migrate, getTrace, getCaseOpening, saveTrace, uid } from './store.js';
 import { Provider, registry } from './provider.js';
 import { boss, startQueue } from './queue.js';
 import { calculate, coordination } from '../../packages/core/trace.js';
@@ -122,7 +124,7 @@ const viewSchema = z.object({
   hideTips: z.boolean().optional(),
   hiddenTransactions: z.array(signature).max(20000).optional(),
   contextEventIds: z.array(z.string().max(256)).max(100000).optional(),
-  connectionPath: z.array(z.string().max(256)).max(256).optional(),
+  connectionPath: z.array(z.string().max(256)).max(20000).optional(),
   focusEvents: z.array(z.string().max(256)).max(20000).optional(),
   comparisonInputs: z.array(z.string().max(256)).max(12).optional(),
   showContext: z.boolean().optional(),
@@ -324,6 +326,53 @@ app.get('/api/traces/:id', readBudget, async (req) => {
   const s = await getTrace(id, rev ? Number(rev) : undefined);
   return { snapshot: s, result: calculate(s) };
 });
+app.get('/api/traces/:id/opening', readBudget, async (req, reply) => {
+  reply.header('Cache-Control', 'private, no-store');
+  return getCaseOpening((req.params as { id: string }).id);
+});
+async function sendJournal(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  id: string,
+  sharedRevision?: number,
+) {
+  const { revision, offset } = z
+    .object({
+      revision: z.coerce.number().int().positive(),
+      offset: z.coerce.number().int().nonnegative().default(0),
+    })
+    .parse(req.query);
+  if (sharedRevision !== undefined && revision !== sharedRevision)
+    throw fail('This link opens only its saved revision.', 404);
+  const { transactions, ...metadata } = await getTrace(id, revision, sharedRevision === undefined);
+  if (offset > transactions.length) throw fail('Journal offset exceeds the saved revision', 416);
+  function* records() {
+    yield JSON.stringify({ metadata, total: transactions.length, offset }) + '\n';
+    for (let i = offset; i < transactions.length; i += 64) {
+      yield JSON.stringify({ offset: i, transactions: transactions.slice(i, i + 64) }) + '\n';
+    }
+    yield JSON.stringify({ complete: true, total: transactions.length }) + '\n';
+  }
+  reply
+    .header('Cache-Control', 'private, no-store')
+    .header('X-Accel-Buffering', 'no')
+    .header('Vary', 'Accept-Encoding')
+    .type('application/x-ndjson');
+  const data = Readable.from(records());
+  if (
+    req.headers['accept-encoding']?.split(',').some((v) => {
+      const [coding, quality] = v.trim().split(';');
+      return coding === 'gzip' && (!quality || Number(quality.trim().replace(/^q=/, '')) > 0);
+    })
+  ) {
+    reply.header('Content-Encoding', 'gzip');
+    return reply.send(data.compose(createGzip({ level: 1 })));
+  }
+  return reply.send(data);
+}
+app.get('/api/traces/:id/journal', readBudget, async (req, reply) =>
+  sendJournal(req, reply, (req.params as { id: string }).id),
+);
 app.get(
   '/api/traces/:id/revisions',
   async (req) =>
@@ -1438,11 +1487,17 @@ app.delete('/api/shares/:token', async (req) => {
   await db.query('UPDATE shares SET revoked=true WHERE token=$1', [(req.params as any).token]);
   return { ok: true };
 });
-async function shared(value: string) {
-  const r = await db.query('SELECT * FROM shares WHERE token=$1 AND revoked=false', [value]);
+async function sharedRevision(value: string) {
+  const r = await db.query<{ trace_id: string; revision: number }>(
+    'SELECT trace_id,revision FROM shares WHERE token=$1 AND revoked=false',
+    [value],
+  );
   if (!r.rowCount) throw fail('Link revoked or not found', 404);
-  const s = await getTrace(r.rows[0].trace_id, r.rows[0].revision);
-  return s;
+  return r.rows[0];
+}
+async function shared(value: string) {
+  const row = await sharedRevision(value);
+  return getTrace(row.trace_id, row.revision);
 }
 const stepQuery = z.object({
   event: z.string().min(1),
@@ -1472,6 +1527,18 @@ app.get('/api/public/:token', async (req) => {
   const s = await shared((req.params as any).token);
   return { snapshot: s, result: calculate(s) };
 });
+app.get('/api/public/:token/opening', readBudget, async (req, reply) => {
+  const row = await sharedRevision((req.params as { token: string }).token);
+  const q = z.object({ revision: z.coerce.number().int().positive().optional() }).parse(req.query);
+  if (q.revision !== undefined && q.revision !== row.revision)
+    throw fail('This link opens only its saved revision.', 404);
+  reply.header('Cache-Control', 'private, no-store');
+  return getCaseOpening(row.trace_id, row.revision);
+});
+app.get('/api/public/:token/journal', readBudget, async (req, reply) => {
+  const row = await sharedRevision((req.params as { token: string }).token);
+  return sendJournal(req, reply, row.trace_id, row.revision);
+});
 app.get(
   '/api/public/:token/preview',
   { config: { rateLimit: { max: 6, timeWindow: '1 minute' } } },
@@ -1491,8 +1558,14 @@ const escape = (s: string) =>
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!,
   );
 app.get('/share/:token', async (req, reply) => {
-  const value = (req.params as any).token,
-    s = await shared(value);
+  const value = (req.params as { token: string }).token;
+  const {
+    rows: [s],
+  } = await db.query(
+    "SELECT r.revision, r.snapshot->>'title' AS title, r.snapshot->>'model' AS model FROM shares l JOIN revisions r ON r.trace_id=l.trace_id AND r.revision=l.revision WHERE l.token=$1 AND NOT l.revoked",
+    [value],
+  );
+  if (!s) throw fail('Link revoked or not found', 404);
   let html = await readFile(
     existsSync('dist/web/index.html') ? 'dist/web/index.html' : 'apps/web/index.html',
     'utf8',
@@ -1501,7 +1574,7 @@ app.get('/share/:token', async (req, reply) => {
     '</head>',
     `<meta property="og:title" content="${escape(s.title)} · Stria"><meta property="og:description" content="Solana fund-flow investigation · revision ${s.revision} · ${s.model}"><meta property="og:image" content="${escape(config.publicUrl)}/api/public/${value}/preview"></head>`,
   );
-  reply.type('text/html');
+  reply.header('Cache-Control', 'private, no-store').type('text/html');
   return html;
 });
 app.setNotFoundHandler(async (req, reply) => {

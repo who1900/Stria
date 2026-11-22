@@ -26,8 +26,10 @@ export function findConnections(
   const bySource = new Map<string, Event[]>(),
     authorities = new Set<string>();
   const incoming = new Map<string, Set<string>>();
-  const unwrapped = new Map<string, Event>();
-  const conversions = new Map<string, { input: Event; output: Event }[]>();
+  const conversions = new Map<
+    string,
+    { input: Event; output: Event; events: Event[]; unwrapped: Event[] }[]
+  >();
 
   for (const tx of ordered(s.transactions)) {
     if (tx.failed || tx.time === null || tx.time < start || tx.time > end) continue;
@@ -45,27 +47,31 @@ export function findConnections(
       if (a.accounts.programAuthority) authorities.add(a.accounts.programAuthority);
       if (!a.swap) continue;
       const owner = a.swap.owner;
-      for (const id of a.swap.output) {
-        const out = byId.get(id);
-        if (out?.asset.mint !== 'So11111111111111111111111111111111111111112') continue;
-        const unwrap = tx.events.find(
-          (e) =>
-            e.kind === 'unwrap' &&
-            e.source === out.target &&
-            e.target === recipient(out) &&
-            e.ordinal > out.ordinal,
-        );
-        if (unwrap) unwrapped.set(id, unwrap);
-      }
-      for (const i of a.swap.input)
-        for (const o of a.swap.output) {
-          const input = byId.get(i),
-            output = byId.get(o);
-          if (input && output && sender(input) === owner && recipient(output) === owner) {
-            if (!conversions.has(owner)) conversions.set(owner, []);
-            conversions.get(owner)!.push({ input, output });
-          }
-        }
+      const inputs = a.swap.input.map((id) => byId.get(id));
+      const outputs = a.swap.output.map((id) => byId.get(id));
+      const input = inputs[0],
+        output = outputs[0];
+      if (
+        !input ||
+        !output ||
+        input.asset.id === output.asset.id ||
+        !inputs.every((e) => e && sender(e) === owner && e.asset.id === input.asset.id) ||
+        !outputs.every((e) => e && recipient(e) === owner && e.asset.id === output.asset.id)
+      )
+        continue;
+      const ids = new Set([...a.swap.input, ...a.swap.output]);
+      const events = tx.events.filter((e) => ids.has(e.id));
+      const unwrapped =
+        output.asset.mint === 'So11111111111111111111111111111111111111112'
+          ? tx.events.filter(
+              (e) =>
+                e.kind === 'unwrap' &&
+                e.target === owner &&
+                outputs.some((out) => out!.target === e.source && out!.ordinal < e.ordinal),
+            )
+          : [];
+      if (!conversions.has(owner)) conversions.set(owner, []);
+      conversions.get(owner)!.push({ input, output, events, unwrapped });
     }
   }
   const later = (a: Event, b: Event) =>
@@ -86,16 +92,22 @@ export function findConnections(
       yield [];
       return;
     }
-    for (const { input, output } of conversions.get(recipient(first)) ?? []) {
+    for (const { input, output, events, unwrapped } of conversions.get(recipient(first)) ?? []) {
       if (!budget()) return;
-      if (first.asset.id !== input.asset.id || !later(first, input) || !later(output, next))
+      if (
+        first.asset.id !== input.asset.id ||
+        !later(first, events[0]) ||
+        !later(events.at(-1)!, next)
+      )
         continue;
       if (output.asset.id === next.asset.id) {
-        yield [input, output];
+        yield events;
         continue;
       }
-      const unwrap = unwrapped.get(output.id);
-      if (next.asset.mint === 'SOL' && unwrap && later(unwrap, next)) yield [input, output, unwrap];
+      if (next.asset.mint === 'SOL') {
+        const principal = unwrapped.filter((e) => later(e, next));
+        if (principal.length) yield [...events, ...principal].sort((a, b) => a.ordinal - b.ordinal);
+      }
     }
   }
   const routes: Connection[] = [],

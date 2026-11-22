@@ -1,0 +1,45 @@
+.path-results.wallet-route-groups {
+  max-height: none;
+  overflow: visible;
+  gap: 0.65rem;
+}
+.wallet-route-group {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  overflow: hidden;
+}
+.wallet-route-group button.wallet-route-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  width: 100%;
+  padding: 0.75rem;
+  border: 0;
+  border-radius: 0;
+  background: var(--raised);
+  overflow-wrap: anywhere;
+}
+.wallet-route-toggle span {
+  flex: none;
+  color: var(--subtle);
+  font-size: 0.8rem;
+}
+.wallet-route-variants {
+  display: grid;
+}
+.wallet-route-variants > button {
+  padding: 0.75rem;
+  border-width: 1px 0 0;
+  border-radius: 0;
+}
+.wallet-route-variants > button:hover {
+  background: var(--raised);
+}
+.path-operation {
+  padding-block: 0.7rem;
+  border-top: 1px solid var(--border);
+}
+.path-operation > a {
+  font-size: 0.8rem;
+}

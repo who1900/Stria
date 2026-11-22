@@ -150,11 +150,22 @@ export function calculate(
         if (typeof s.reason !== 'object')
           s.reason = { address: b.owner ?? b.account, fromSlot: root.slot, toSlot: tx.slot };
     }
-    const conversions = new Map<string, { amount: bigint; tracked: bigint; reason?: Cause }>();
+    const conversions = new Map<
+      string,
+      {
+        asset: string;
+        inputs: number;
+        amount: bigint;
+        tracked: bigint;
+        remainder: bigint;
+        reason?: Cause;
+      }
+    >();
     for (const e of tx.events) {
       const n = BigInt(e.amount),
         src = get(e.source, e.asset),
         dst = get(e.target, e.asset);
+      const allowed = !permittedTransfers || e.id === root.id || permittedTransfers.has(e.id);
       let attributed = 0n,
         reason = src.reason,
         display: bigint | undefined;
@@ -167,6 +178,7 @@ export function calculate(
           attributed = seed;
           reason = undefined;
         }
+        if (!allowed) attributed = 0n;
         add(dst, n, attributed);
       } else if (e.kind === 'unwrap') {
         attributed = take(src, n);
@@ -177,8 +189,9 @@ export function calculate(
           attributed = seed;
           reason = undefined;
         }
+        if (!allowed) attributed = 0n;
         add(native, n, attributed);
-        native.reason ??= reason;
+        if (allowed) native.reason ??= reason;
       } else {
         attributed = e.kind === 'mint' ? 0n : take(src, n);
         reason = src.reason;
@@ -192,20 +205,39 @@ export function calculate(
         );
         if (swap?.swap) {
           if (swap.swap.input.includes(e.id)) {
-            const c = conversions.get(swap.id) ?? { amount: 0n, tracked: 0n };
+            const c = conversions.get(swap.id) ?? {
+              asset: e.asset.id,
+              inputs: 0,
+              amount: 0n,
+              tracked: 0n,
+              remainder: 0n,
+            };
+            c.inputs++;
+            if (c.asset !== e.asset.id) c.asset = '';
             c.amount += n;
-            c.tracked += attributed;
+            // Excluded movements still debit the real lots. Only selected inputs
+            // can transmit tracked units through the common swap output.
+            if (allowed) c.tracked += attributed;
+            else if (
+              attributed > 0n &&
+              swap.swap.input.some((id) => id === root.id || permittedTransfers?.has(id))
+            )
+              c.reason ??=
+                'The path includes only part of this swap. Its individual input share is modeled.';
             c.reason ??= reason;
             conversions.set(swap.id, c);
-            display = attributed;
+            display = allowed ? attributed : 0n;
             attributed = 0n;
           } else {
             const c = conversions.get(swap.id);
-            if (c && c.amount) {
-              attributed = (n * c.tracked) / c.amount;
+            if (c?.amount && c.asset && c.inputs === swap.swap.input.length) {
+              const scaled = n * c.tracked + c.remainder;
+              attributed = scaled / c.amount;
+              c.remainder = scaled % c.amount;
               reason = c.reason;
             } else {
-              reason = 'The swap output has no matching input in this transaction.';
+              attributed = 0n;
+              reason = 'The full same-asset swap input is unresolved at this output.';
             }
           }
         }
@@ -213,13 +245,11 @@ export function calculate(
           attributed = seed;
           reason = undefined;
         }
-        // A same-token issuance investigation stops attribution at excluded movement boundaries.
-        if (permittedTransfers && e.id !== root.id && !permittedTransfers.has(e.id))
-          attributed = 0n;
+        if (!allowed) attributed = 0n;
         add(dst, n, attributed);
       }
       if (started) {
-        dst.reason ??= reason;
+        if (allowed) dst.reason ??= reason;
         result.allocations[e.id] = {
           eventId: e.id,
           amount: (display ?? attributed).toString(),

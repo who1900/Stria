@@ -1,6 +1,8 @@
 import { swapLegs } from './swap-legs';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { calculate } from '../../../packages/core/trace';
+import { PathAmounts } from './PathAmounts';
+import { contributionStatus, pathAttribution } from '../../../packages/core/path-attribution';
+import './connection-results.css';
 import {
   findConnections,
   defaultConnectionIntermediaries,
@@ -9,9 +11,40 @@ import {
   recipient,
   type Connection,
 } from '../../../packages/core/connections';
-import { short, formatAmount, type Snapshot } from '../../../packages/core/types';
+import {
+  short,
+  formatAmount,
+  type Snapshot,
+  type Event,
+  type Action,
+} from '../../../packages/core/types';
 import { post } from './api';
 import { parseSearch } from '../../../packages/core/search';
+
+function VariantContribution({ s, path }: { s: Snapshot; path: Connection }) {
+  const ref = useRef<HTMLElement>(null);
+  const [status, setStatus] = useState('Candidate · checking contribution');
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    setStatus('Candidate · checking contribution');
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      observer.disconnect();
+      timer = setTimeout(() => setStatus(contributionStatus(pathAttribution(s, path.events))), 0);
+    });
+    if (ref.current) observer.observe(ref.current);
+    return () => {
+      clearTimeout(timer);
+      observer.disconnect();
+    };
+  }, [s, path]);
+  return (
+    <small ref={ref} className="variant-contribution">
+      {status}
+    </small>
+  );
+}
+
 export function Connections({
   s,
   initial,
@@ -30,6 +63,8 @@ export function Connections({
     [editSearch, setEditSearch] = useState(true),
     [depth, setDepth] = useState(defaultConnectionIntermediaries),
     [ordered, setOrdered] = useState(false),
+    [expandedRoute, setExpandedRoute] = useState<string | null>(null),
+    [variantLimits, setVariantLimits] = useState<Record<string, number>>({}),
     [error, setError] = useState(''),
     [busy, setBusy] = useState(false),
     [pick, setPick] = useState<Connection | null>(null),
@@ -80,6 +115,8 @@ export function Connections({
         loaded(next);
       }
       setQuery(a);
+      setExpandedRoute(null);
+      setVariantLimits({});
       setEditSearch(false);
     } catch (e) {
       if (active.current) setError(String(e));
@@ -127,44 +164,24 @@ export function Connections({
         );
       }
     }
-    return preview;
+    return { groups: [...sameWallets], preview };
   }, [results]);
-  const legLabels = useMemo(() => {
-    if (!s || !pick) return new Map<string, string>();
+  const operations = useMemo(() => {
+    if (!s || !pick) return [];
     const sigs = new Set(pick.events.map((e) => e.signature));
-    return new Map(
-      s.transactions
-        .filter((t) => sigs.has(t.signature))
-        .flatMap((t) =>
-          [...swapLegs(t)].map(
-            ([id, leg]) => [id, 'Swap ' + leg.side + ' · ' + leg.action.protocol] as const,
-          ),
-        ),
+    const legs = new Map(
+      s.transactions.filter((t) => sigs.has(t.signature)).flatMap((t) => [...swapLegs(t)]),
     );
+    const groups = new Map<string, { action?: Action; events: Event[] }>();
+    for (const e of pick.events) {
+      const action = legs.get(e.id)?.action;
+      const key = action ? e.signature + ':' + action.id : e.id;
+      const group = groups.get(key);
+      if (group) group.events.push(e);
+      else groups.set(key, { action, events: [e] });
+    }
+    return [...groups.values()];
   }, [s?.transactions, pick]);
-  const estimates = useMemo(() => {
-    if (!s || !pick || pick.events.length < 2) return null;
-    const first = pick.events[0],
-      last = pick.events.at(-1)!;
-    const permitted = new Set(pick.events.map((e) => e.id));
-    return (['LIFO', 'FIFO', 'HAIRCUT'] as const).map((model) => {
-      const r = calculate(
-        { ...s, model, rootEventId: first.id, rootAmount: first.amount },
-        last.id,
-        permitted,
-      ).allocations[last.id];
-      return (
-        model +
-        ' ' +
-        (r
-          ? formatAmount(r.amount, last.asset.decimals, last.asset.decimals) +
-            ' ' +
-            last.asset.symbol +
-            (r.status === 'uncertain' ? ' (uncertain)' : '')
-          : 'unknown')
-      );
-    });
-  }, [s, pick]);
   const depthControl = (
     <label>
       Maximum depth between selected wallets
@@ -174,6 +191,8 @@ export function Connections({
         value={depth}
         onChange={(e) => {
           setDepth(Number(e.target.value));
+          setExpandedRoute(null);
+          setVariantLimits({});
           setPick(null);
         }}
       >
@@ -181,13 +200,13 @@ export function Connections({
           <option key={n} value={n}>
             {n === 0
               ? '1 hop · direct transfer'
-              : (n + 1) + ' hops · ' + n + (n === 1 ? ' intermediary' : ' intermediaries')}
+              : n + 1 + ' hops · ' + n + (n === 1 ? ' intermediary' : ' intermediaries')}
           </option>
         ))}
       </select>
     </label>
   );
-  if (pick)
+  if (pick && s)
     return (
       <section className="settings connection-search connection-evidence">
         <div className="connection-actions">
@@ -222,24 +241,38 @@ export function Connections({
             </span>
           ))}
         </div>
-        {pick.events.map((e) => (
-          <p key={e.id}>
+        <PathAmounts s={s} path={pick.events} event={pick.events.at(-1)!} observed />
+        {operations.map(({ action, events }) => (
+          <div className="path-operation" key={events[0].id}>
             <strong>
-              {e.kind === 'unwrap' ? 'Unwrap WSOL → SOL' : (legLabels.get(e.id) ?? 'Transfer')}
+              {action
+                ? action.protocol + ' swap'
+                : events[0].kind === 'unwrap'
+                  ? 'Unwrap WSOL → SOL'
+                  : 'Transfer'}
             </strong>
-            <br />
-            {short(sender(e))} → {short(recipient(e))} ·{' '}
-            {formatAmount(e.amount, e.asset.decimals, e.asset.decimals)} {e.asset.symbol}
-            <br />
-            <a href={'https://solscan.io/tx/' + e.signature} target="_blank" rel="noreferrer">
-              {short(e.signature)} ·{' '}
-              {e.time ? new Date(e.time * 1000).toISOString() : 'Slot ' + e.slot}
+            {events.map((e) => (
+              <p key={e.id}>
+                {action && (
+                  <small>{action.swap?.input.includes(e.id) ? 'Input' : 'Output'} · </small>
+                )}
+                {formatAmount(e.amount, e.asset.decimals, e.asset.decimals)} {e.asset.symbol}
+                {' · '}
+                {short(sender(e))} → {short(recipient(e))}
+              </p>
+            ))}
+            <a
+              href={'https://solscan.io/tx/' + events[0].signature}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {short(events[0].signature)} ·{' '}
+              {events[0].time
+                ? new Date(events[0].time * 1000).toISOString()
+                : 'Slot ' + events[0].slot}
             </a>
-          </p>
+          </div>
         ))}
-        {estimates && (
-          <p>Estimated from the first transfer through this path: {estimates.join(' · ')}</p>
-        )}
       </section>
     );
   return (
@@ -345,7 +378,9 @@ export function Connections({
       {!editSearch && results && s && (
         <>
           <p>
-            {results.routes.length} candidate paths in loaded evidence ·{' '}
+            {routePreviews.groups.length} wallet{' '}
+            {routePreviews.groups.length === 1 ? 'route' : 'routes'} · {results.routes.length}{' '}
+            transaction {results.routes.length === 1 ? 'variant' : 'variants'} in loaded evidence ·{' '}
             {depth === 0
               ? 'direct only'
               : 'up to ' +
@@ -367,31 +402,67 @@ export function Connections({
               </small>
             );
           })}
-          <div className="path-results">
-            {results.routes.map((r, i) => {
-              const leg = routePreviews.get(r)!;
+          <div className="path-results wallet-route-groups">
+            {routePreviews.groups.map(([key, variants], index) => {
+              const open = (expandedRoute ?? routePreviews.groups[0][0]) === key;
+              const limit = variantLimits[key] ?? 4;
               return (
-                <button
-                  key={i}
-                  id={'connection-result-' + i}
-                  onClick={() => {
-                    previousResult.current = i;
-                    setPick(r);
-                    requestAnimationFrame(() =>
-                      document
-                        .getElementById('path-evidence')
-                        ?.closest('dialog')
-                        ?.scrollTo({ top: 0 }),
-                    );
-                  }}
-                >
-                  <b>{r.wallets.map((a) => short(a)).join(' → ')}</b>
-                  <small>
-                    {formatAmount(leg.amount, leg.asset.decimals, 6)} {leg.asset.symbol} ·{' '}
-                    {short(leg.signature)} · {r.events.length}{' '}
-                    {r.events.length === 1 ? 'movement' : 'movements'}
-                  </small>
-                </button>
+                <section key={key} className="wallet-route-group">
+                  <button
+                    aria-expanded={open}
+                    aria-controls={'variants-' + index}
+                    className="wallet-route-toggle"
+                    onClick={() => setExpandedRoute(open ? '' : key)}
+                  >
+                    <b>{variants[0].wallets.map((a) => short(a)).join(' → ')}</b>
+                    <span>
+                      {variants.length} {variants.length === 1 ? 'variant' : 'variants'}{' '}
+                      {open ? '▴' : '▾'}
+                    </span>
+                  </button>
+                  {open && (
+                    <div id={'variants-' + index} className="wallet-route-variants">
+                      {variants.slice(0, limit).map((r) => {
+                        const i = results.routes.indexOf(r),
+                          leg = routePreviews.preview.get(r)!;
+                        return (
+                          <button
+                            key={i}
+                            id={'connection-result-' + i}
+                            onClick={() => {
+                              previousResult.current = i;
+                              setPick(r);
+                              requestAnimationFrame(() =>
+                                document
+                                  .getElementById('path-evidence')
+                                  ?.closest('dialog')
+                                  ?.scrollTo({ top: 0 }),
+                              );
+                            }}
+                          >
+                            <strong>
+                              Observed · {formatAmount(leg.amount, leg.asset.decimals, 6)}{' '}
+                              {leg.asset.symbol}
+                            </strong>
+                            <small>
+                              {short(leg.signature)} · {r.events.length}{' '}
+                              {r.events.length === 1 ? 'movement' : 'movements'}
+                            </small>
+                            <VariantContribution s={s} path={r} />
+                          </button>
+                        );
+                      })}
+                      {variants.length > limit && (
+                        <button
+                          className="more-variants"
+                          onClick={() => setVariantLimits((v) => ({ ...v, [key]: limit + 4 }))}
+                        >
+                          Show {Math.min(4, variants.length - limit)} more variants
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </section>
               );
             })}
           </div>
