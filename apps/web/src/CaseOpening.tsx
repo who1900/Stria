@@ -156,6 +156,7 @@ export function OpeningCase({
             <div className="opening-wallet" title={movement.source}>
               <Wallet size={20} />
               <b>{movement.sourceLabel || short(movement.source)}</b>
+              {movement.sourceLabel && <small>{short(movement.source)}</small>}
             </div>
             <div className="opening-edge">
               <b>
@@ -169,6 +170,7 @@ export function OpeningCase({
             <div className="opening-wallet" title={movement.target}>
               <Wallet size={20} />
               <b>{movement.targetLabel || short(movement.target)}</b>
+              {movement.targetLabel && <small>{short(movement.target)}</small>}
             </div>
           </div>
           <a target="_blank" rel="noreferrer" href={'https://solscan.io/tx/' + movement.signature}>

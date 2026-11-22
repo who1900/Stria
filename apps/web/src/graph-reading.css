@@ -47,6 +47,38 @@
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
+.map-context-pages {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.map-context-pages span {
+  margin-right: auto;
+}
+.map-context-pages b {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.map-context-pages button {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  flex: none;
+  background: var(--surface);
+  color: var(--text);
+  border: 0;
+  cursor: pointer;
+}
+.map-context-pages button:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+.map-context-pages button svg {
+  width: 16px;
+}
 .reading-nav button {
   min-width: 32px;
 }

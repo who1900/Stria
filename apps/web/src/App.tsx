@@ -1219,7 +1219,11 @@ export function App() {
       v
         ? {
             ...v,
-            view: { ...v.view, ...(p.focusEvents ? { connectionPath: undefined } : {}), ...p },
+            view: {
+              ...v.view,
+              ...(p.focusEvents ? { connectionPath: undefined, showFocusContext: false } : {}),
+              ...p,
+            },
           }
         : null,
     );
@@ -1227,6 +1231,7 @@ export function App() {
       Object.keys(p).some((k) =>
         [
           'showContext',
+          'showFocusContext',
           'focusEvents',
           'hiddenTransactions',
           'asset',
@@ -1238,7 +1243,7 @@ export function App() {
       )
     ) {
       const index =
-        p.showContext !== undefined && s && events[step]
+        (p.showContext !== undefined || p.showFocusContext !== undefined) && s && events[step]
           ? eventList({ ...s, view: { ...s.view, ...p } }).findIndex(
               (e) => e.id === events[step].id,
             )
@@ -1851,8 +1856,7 @@ export function App() {
                       </button>
                       <button
                         className="connection-command"
-                        disabled={saving || dirty}
-                        title={dirty ? 'Save changes before searching' : undefined}
+                        disabled={saving}
                         onClick={() => findLinks()}
                       >
                         Find connection
@@ -2439,7 +2443,7 @@ export function App() {
                     {!readonly && (
                       <button
                         className="mobile-connect"
-                        disabled={saving || dirty}
+                        disabled={saving}
                         onClick={() => findLinks()}
                       >
                         <Waypoints size={17} /> Find connection
@@ -2627,14 +2631,24 @@ export function App() {
               }}
               apply={(ids, fresh) => {
                 if (s) {
+                  const hadFullContext =
+                    !s.view.focusEvents?.length &&
+                    !s.view.connectionPath?.length &&
+                    !!s.rootEventId &&
+                    !!s.view.showContext;
                   const keep = fresh
                     ? []
                     : s.view.focusEvents?.length
                       ? s.view.focusEvents
-                      : eventList(s).map((e) => e.id);
+                      : s.view.connectionPath?.length
+                        ? s.view.connectionPath
+                        : hadFullContext
+                          ? [s.rootEventId!]
+                          : eventList(s).map((e) => e.id);
                   const view = {
                     focusEvents: [...new Set([...keep, ...ids])],
                     connectionPath: ids,
+                    showFocusContext: !fresh && (!!s.view.showFocusContext || hadFullContext),
                     hiddenTransactions: (s.view.hiddenTransactions ?? []).filter(
                       (sig) => !ids.some((id) => id.startsWith(sig + ':')),
                     ),
@@ -3314,13 +3328,25 @@ export function App() {
                   );
                 })()}
 
-              {s.rootEventId && (
+              {(s.rootEventId ||
+                !!s.view.focusEvents?.length ||
+                !!s.view.connectionPath?.length) && (
                 <label className="switch">
                   <span>Show unrelated transfers and tips</span>
                   <input
                     type="checkbox"
-                    checked={!!s.view.showContext}
-                    onChange={(e) => setView({ showContext: e.target.checked })}
+                    checked={
+                      s.view.focusEvents?.length || s.view.connectionPath?.length
+                        ? !!s.view.showFocusContext
+                        : !!s.view.showContext
+                    }
+                    onChange={(e) =>
+                      setView(
+                        s.view.focusEvents?.length || s.view.connectionPath?.length
+                          ? { showFocusContext: e.target.checked }
+                          : { showContext: e.target.checked },
+                      )
+                    }
                   />
                 </label>
               )}
@@ -3415,6 +3441,8 @@ export function App() {
               </label>
               <p className="fine-print">
                 {(() => {
+                  if (s.view.connectionPath?.length || s.view.focusEvents?.length)
+                    return 'The selected movements stay visible. Amount, asset and tip filters apply to surrounding activity.';
                   const { hidden } = screenEvents(contextEvents(s), s.view);
                   return (
                     'Amount, asset and tip filters hide ' +

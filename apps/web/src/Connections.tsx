@@ -1,7 +1,8 @@
 import { swapLegs } from './swap-legs';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { PathAmounts } from './PathAmounts';
-import { contributionStatus, pathAttribution } from '../../../packages/core/path-attribution';
+import { PathStatus } from './path-status';
+import { cachedPathEstimate } from '../../../packages/core/path-attribution';
 import './connection-results.css';
 import {
   findConnections,
@@ -21,23 +22,66 @@ import {
 import { post } from './api';
 import { parseSearch } from '../../../packages/core/search';
 
-function VariantContribution({ s, path }: { s: Snapshot; path: Connection }) {
+function ConnectionAmounts({
+  s,
+  path,
+  service,
+}: {
+  s: Snapshot;
+  path: Connection;
+  service?: PathStatus;
+}) {
+  const [state, setState] = useState<'checking' | 'ready' | 'failed'>('checking');
+  const cached = cachedPathEstimate(s, path.events);
+  useEffect(() => {
+    if (cached || !service) return;
+    let active = true;
+    void service.status(path.events).then(
+      () => {
+        if (active) setState('ready');
+      },
+      () => {
+        if (active) setState('failed');
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [cached, service, path]);
+  if (cached || state === 'ready')
+    return <PathAmounts s={s} path={path.events} event={path.events.at(-1)!} observed />;
+  if (state === 'failed')
+    return (
+      <button onClick={() => setState('ready')}>Calculate estimates from loaded history</button>
+    );
+  return <p role="status">Calculating path estimates…</p>;
+}
+
+function VariantContribution({ service, path }: { service?: PathStatus; path: Connection }) {
   const ref = useRef<HTMLElement>(null);
   const [status, setStatus] = useState('Candidate · checking contribution');
   useEffect(() => {
-    let timer: ReturnType<typeof setTimeout>;
+    let active = true;
     setStatus('Candidate · checking contribution');
+    if (!service) return;
     const observer = new IntersectionObserver(([entry]) => {
       if (!entry.isIntersecting) return;
       observer.disconnect();
-      timer = setTimeout(() => setStatus(contributionStatus(pathAttribution(s, path.events))), 0);
+      void service.status(path.events).then(
+        (result) => {
+          if (active) setStatus(result);
+        },
+        () => {
+          if (active) setStatus('Estimate unavailable · open evidence');
+        },
+      );
     });
     if (ref.current) observer.observe(ref.current);
     return () => {
-      clearTimeout(timer);
+      active = false;
       observer.disconnect();
     };
-  }, [s, path]);
+  }, [service, path]);
   return (
     <small ref={ref} className="variant-contribution">
       {status}
@@ -59,6 +103,13 @@ export function Connections({
   apply: (ids: string[], fresh: boolean) => void;
 }) {
   const [fresh] = useState(!s);
+  const [statusService, setStatusService] = useState<PathStatus>();
+  useEffect(() => {
+    if (!s) return;
+    const service = new PathStatus(s);
+    setStatusService(service);
+    return () => service.close();
+  }, [s?.transactions, s?.coverage, s?.days]);
   const [fields, setFields] = useState(initial.length >= 2 ? initial : ['', '']),
     [editSearch, setEditSearch] = useState(true),
     [depth, setDepth] = useState(defaultConnectionIntermediaries),
@@ -241,7 +292,7 @@ export function Connections({
             </span>
           ))}
         </div>
-        <PathAmounts s={s} path={pick.events} event={pick.events.at(-1)!} observed />
+        <ConnectionAmounts s={s} path={pick} service={statusService} />
         {operations.map(({ action, events }) => (
           <div className="path-operation" key={events[0].id}>
             <strong>
@@ -448,7 +499,7 @@ export function Connections({
                               {short(leg.signature)} · {r.events.length}{' '}
                               {r.events.length === 1 ? 'movement' : 'movements'}
                             </small>
-                            <VariantContribution s={s} path={r} />
+                            <VariantContribution service={statusService} path={r} />
                           </button>
                         );
                       })}

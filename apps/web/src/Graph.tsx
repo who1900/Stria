@@ -55,6 +55,7 @@ import {
 import dagre from '@dagrejs/dagre';
 import { ArrowUpRight, Repeat2, Landmark, Route, Waypoints, Code2, Coins } from 'lucide-react';
 import { calculate } from '../../../packages/core/trace';
+import { resolveConnectionPath } from '../../../packages/core/path-attribution';
 import {
   formatAmount,
   short,
@@ -547,13 +548,32 @@ export function eventList(s: Snapshot) {
   const cached = replayEvents.get(s);
   if (cached) return cached;
   const ids = new Set(s.view.focusEvents);
-  const filtered = ids.size
-    ? allGraphEvents(s).filter((e) => ids.has(e.id))
-    : screenEvents(contextEvents(s), s.view).visible;
+  for (const id of evidencePathIds(s)) ids.add(id);
+  let filtered: Event[];
+  if (ids.size) {
+    const all = allGraphEvents(s);
+    if (s.view.showFocusContext) {
+      const extras = screenEvents(all, s.view).visible;
+      const hiddenAccounts = new Set(s.view.hidden);
+      for (const e of extras) {
+        if (
+          ![e.source, e.target, e.sourceOwner, e.targetOwner].some(
+            (a) => a && hiddenAccounts.has(a),
+          )
+        )
+          ids.add(e.id);
+      }
+    }
+    filtered = all.filter((e) => ids.has(e.id));
+  } else filtered = screenEvents(contextEvents(s), s.view).visible;
   const hidden = new Set(s.view.hiddenTransactions);
   const events = hidden.size ? filtered.filter((e) => !hidden.has(e.signature)) : filtered;
   replayEvents.set(s, events);
   return events;
+}
+function evidencePathIds(s: Snapshot) {
+  const ids = s.view.connectionPath;
+  return ids?.length ? (resolveConnectionPath(s, ids)?.map((e) => e.id) ?? ids) : [];
 }
 function largestTransfer(snapshot: Snapshot, transfers: Event[]) {
   if (!transfers.length) return null;
@@ -725,10 +745,12 @@ function Canvas({
   // Controlled nodes must retain measurements across animation frames.
   const [measured, setMeasured] = useState<Record<string, { width: number; height: number }>>({});
   const pathSteps = useMemo(
-    () => new Map((snapshot.view.connectionPath ?? []).map((id, i) => [id, i + 1])),
-    [snapshot.view.connectionPath],
+    () => new Map(evidencePathIds(snapshot).map((id, i) => [id, i + 1])),
+    [snapshot.transactions, snapshot.view.connectionPath],
   );
   const [overview, setOverview] = useState(false);
+  const [contextPage, setContextPage] = useState(0);
+  const [printingFullMap, setPrintingFullMap] = useState(false);
   const [showNotes, setShowNotes] = useState(false);
   const [expansion, setExpansion] = useState<{ event: string; counts: Record<string, number> }>({
     event: '',
@@ -818,6 +840,7 @@ function Canvas({
       snapshot.transactions.map((tx) => [tx.signature, transactionServices(snapshot, tx)]),
     );
     const internalGroups = new Set<string>();
+    const pinned = new Set([...(snapshot.view.focusEvents ?? []), ...pathSteps.keys()]);
     const addEdge = (e: Event, source: string, target: string, label?: string) => {
       if (openGroup) {
         if (!openGroup.members.includes(source) || !openGroup.members.includes(target)) return;
@@ -826,7 +849,7 @@ function Canvas({
         target = groups.find((g) => g.members.includes(target))?.id ?? target;
       }
       if (
-        !snapshot.view.focusEvents?.length &&
+        !pinned.has(e.id) &&
         (snapshot.view.hidden.includes(source) || snapshot.view.hidden.includes(target))
       )
         return;
@@ -983,6 +1006,30 @@ function Canvas({
     (pathSteps.size || topology.routes.size > 14),
   );
   const reading = hasReader && !overview;
+  const pageSize = 160;
+  const pageKeys = useMemo(() => {
+    if (
+      !onNavigate ||
+      topology.routes.size <= 800 ||
+      (!overview && !editing) ||
+      focus ||
+      openGroup ||
+      printingFullMap
+    )
+      return;
+    return [...topology.routes.entries()]
+      .map(([key, routes]) => ({
+        key,
+        first: routes.reduce(
+          (earliest, route) => Math.min(earliest, Number(route.data?.index)),
+          Infinity,
+        ),
+      }))
+      .sort((a, b) => a.first - b.first)
+      .map((route) => route.key);
+  }, [!!onNavigate, topology.routes, overview, editing, focus, openGroup, printingFullMap]);
+  const pageCount = pageKeys ? Math.ceil(pageKeys.length / pageSize) : 1;
+  const page = Math.min(contextPage, pageCount - 1);
   const compact = compactDock !== undefined;
   const inPath = navigable.path.includes(step);
   const sequence = inPath ? navigable.path : navigable.all;
@@ -1006,6 +1053,17 @@ function Canvas({
       .setGraph({ rankdir: 'LR', ranksep: reading && compact ? 44 : 86, nodesep: 35 })
       .setDefaultEdgeLabel(() => ({}));
     const keep = new Set<string>();
+    if (pageKeys) {
+      const included = new Set(pageKeys.slice(page * pageSize, (page + 1) * pageSize));
+      for (const id of [...pathSteps.keys(), active?.id]) {
+        const ends = id && topology.endpoints.get(id);
+        if (!ends) continue;
+        keep.add(ends.source);
+        keep.add(ends.target);
+        included.add(ends.source + '>' + ends.target);
+      }
+      for (const key of routes.keys()) if (!included.has(key)) routes.delete(key);
+    }
     if (reading && currentEnds) {
       const visible = new Set<string>();
       const include = (ends: { source: string; target: string }) => {
@@ -1047,7 +1105,7 @@ function Canvas({
     for (const id of map.keys())
       if (
         !used.has(id) &&
-        !(reading ? keep.has(id) : isolatedBridges.has(id) || internalGroups.has(id)) &&
+        !(reading || pageKeys ? keep.has(id) : isolatedBridges.has(id) || internalGroups.has(id)) &&
         !openGroup?.members.includes(id)
       )
         map.delete(id);
@@ -1082,7 +1140,7 @@ function Canvas({
       for (const edge of edges) {
         const inbound = edge.target === hub;
         const peer = inbound ? edge.source : edge.target;
-        if (placed.has(peer)) continue;
+        if (!map.has(peer) || placed.has(peer)) continue;
         placed.add(peer);
         sides[inbound ? 0 : 1].push(peer);
       }
@@ -1169,6 +1227,10 @@ function Canvas({
     openGroup,
     reading,
     overview,
+    pageKeys,
+    page,
+    pageKeys && active,
+    pathSteps,
     editing,
     compact,
     reading && step,
@@ -1518,6 +1580,7 @@ function Canvas({
     overview,
     reading && active?.id,
     reading && expansion,
+    page,
     frameWidth,
     frameHeight,
   ]);
@@ -1582,6 +1645,7 @@ function Canvas({
     if (all) {
       flushSync(() => {
         setOverview(true);
+        setPrintingFullMap(true);
         setShowNotes(true);
       });
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -1595,6 +1659,7 @@ function Canvas({
             if (all)
               flushSync(() => {
                 setOverview(overview);
+                setPrintingFullMap(false);
                 setShowNotes(showNotes);
               });
             void rf.setViewport(prev);
@@ -1818,6 +1883,31 @@ function Canvas({
                     <MessageSquare /> {notes.length}
                   </button>
                 )}
+              </div>
+            )}
+            {pageKeys && (
+              <div className="map-context-pages" aria-label="Map overview pages" role="region">
+                <span>
+                  {projection.routes.size} of {topology.routes.size} links · earliest first · path
+                  and selection pinned
+                </span>
+                <button
+                  aria-label="Previous links page"
+                  disabled={page === 0}
+                  onClick={() => setContextPage(page - 1)}
+                >
+                  <ChevronLeft />
+                </button>
+                <b>
+                  {page + 1} / {pageCount}
+                </b>
+                <button
+                  aria-label="Next links page"
+                  disabled={page + 1 === pageCount}
+                  onClick={() => setContextPage(page + 1)}
+                >
+                  <ChevronRight />
+                </button>
               </div>
             )}
             {openGroup && (

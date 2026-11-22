@@ -2,6 +2,7 @@ import { historyCandidates } from '../apps/api/connection-history.js';
 import { findConnections } from '../packages/core/connections.js';
 import {
   contributionStatus,
+  ledgerForPath,
   pathAttribution,
   resolveConnectionPath,
   sourceAttribution,
@@ -572,6 +573,33 @@ test('A split swap is one route with all of its debits and credits, including in
     BigInt(half.allocations['credit-1'].amount) + BigInt(half.allocations['credit-2'].amount),
     5n,
   );
+  // The next customer of the same vault is outside this route. Its unrelated
+  // history, including an unexplained vault balance, cannot alter the swap share.
+  const otherCustomer = tx([
+    { ...event('other', 'vault-1', 'unrelated', '1', 3), asset: outputAsset },
+  ]);
+  const later = { ...final, slot: 4, time: 4, signature: 'tx4' };
+  const withVault = {
+    ...s,
+    transactions: [
+      s.transactions[0],
+      { ...swapTx, warnings: ['Unexplained change on vault-1'] },
+      otherCustomer,
+      tx([later], s.transactions[2].balances),
+    ],
+    coverage: [],
+  };
+  const selected = [origin, ...swapEvents, later];
+  assert.ok(!ledgerForPath(withVault, selected).includes(otherCustomer));
+  for (const { model, allocation } of pathAttribution(withVault, selected)) {
+    assert.deepEqual(
+      allocation,
+      calculate({ ...withVault, model }, later.id, new Set(selected.map((e) => e.id))).allocations[
+        later.id
+      ],
+    );
+    assert.equal(allocation?.status, 'uncertain');
+  }
 });
 
 test('Wallet connectivity distinguishes an exhausted source from an unverified contribution', () => {

@@ -14,7 +14,10 @@ type Cause = string | HistoryInterval;
 type State = { account: string; asset: Asset; lots: Lot[]; reason?: Cause };
 const sum = (s: State, key: 'amount' | 'tracked') => s.lots.reduce((n, l) => n + l[key], 0n);
 export function calculate(
-  snapshot: Snapshot,
+  snapshot: Pick<
+    Snapshot,
+    'transactions' | 'rootEventId' | 'rootAmount' | 'model' | 'coverage' | 'days'
+  >,
   untilEvent?: string,
   permittedTransfers?: ReadonlySet<string>,
 ): TraceResult {

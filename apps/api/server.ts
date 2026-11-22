@@ -128,6 +128,7 @@ const viewSchema = z.object({
   focusEvents: z.array(z.string().max(256)).max(20000).optional(),
   comparisonInputs: z.array(z.string().max(256)).max(12).optional(),
   showContext: z.boolean().optional(),
+  showFocusContext: z.boolean().optional(),
   groupOwners: z.boolean(),
   collapseSwaps: z.boolean(),
   showGroups: z.boolean(),
@@ -366,7 +367,7 @@ async function sendJournal(
     })
   ) {
     reply.header('Content-Encoding', 'gzip');
-    return reply.send(data.compose(createGzip({ level: 1 })));
+    return reply.send(data.compose(createGzip()));
   }
   return reply.send(data);
 }

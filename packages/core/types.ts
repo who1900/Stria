@@ -168,6 +168,7 @@ export interface ViewSettings {
   connectionPath?: string[];
   comparisonInputs?: string[];
   showContext?: boolean;
+  showFocusContext?: boolean;
   groupOwners: boolean;
   collapseSwaps: boolean;
   showGroups: boolean;

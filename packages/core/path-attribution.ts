@@ -57,17 +57,90 @@ const estimates = new WeakMap<
 // With all other credits excluded, tracked units can only inhabit an account
 // named by the path. Replay every debit, refill and balance check for those
 // accounts. Keep the whole slot so an unknown transaction order remains visible.
-function ledgerForPath(s: Snapshot, path: readonly Event[]) {
-  const accounts = new Set(path.flatMap((e) => [e.source, e.target]));
+export function ledgerForPath(s: Snapshot, path: readonly Event[]) {
+  const ids = new Set(path.map((e) => e.id));
+  const signatures = new Set(path.map((e) => e.signature));
+  const debits = new Set<string>(),
+    credits = new Set<string>();
+  for (const tx of s.transactions) {
+    if (!signatures.has(tx.signature)) continue;
+    for (const { swap } of tx.actions) {
+      if (!swap || ![...swap.input, ...swap.output].every((id) => ids.has(id))) continue;
+      swap.input.forEach((id) => debits.add(id));
+      swap.output.forEach((id) => credits.add(id));
+    }
+  }
+  // A decoded conversion credits the trader's output from the pooled inputs.
+  // The vault never receives the trader's tracked lots. Its other users' activity
+  // cannot change that share. A vault used by another ordinary leg stays included.
+  const accounts = new Set<string>();
+  for (const e of path) {
+    if (!credits.has(e.id)) accounts.add(e.source);
+    if (!debits.has(e.id)) accounts.add(e.target);
+  }
   const slots = new Set<number>();
   for (const tx of s.transactions) {
     if (
+      signatures.has(tx.signature) ||
       tx.balances.some((b) => accounts.has(b.account)) ||
       tx.events.some((e) => accounts.has(e.source) || accounts.has(e.target))
     )
       slots.add(tx.slot);
   }
   return s.transactions.filter((tx) => slots.has(tx.slot));
+}
+
+export function calculateEstimates(
+  s: Pick<Snapshot, 'transactions' | 'coverage' | 'days'>,
+  rootEventId: string,
+  rootAmount: string,
+  paymentId: string,
+  permitted?: ReadonlySet<string>,
+) {
+  return (['LIFO', 'FIFO', 'HAIRCUT'] as const).map((model) => ({
+    model,
+    allocation: calculate({ ...s, model, rootEventId, rootAmount }, paymentId, permitted)
+      .allocations[paymentId],
+  }));
+}
+
+function cacheFor(s: Snapshot) {
+  let cache = estimates.get(s.transactions);
+  if (!cache || cache.coverage !== s.coverage || cache.days !== s.days) {
+    cache = { coverage: s.coverage, days: s.days, values: new Map() };
+    estimates.set(s.transactions, cache);
+  }
+  return cache.values;
+}
+
+function storeEstimate(cache: Map<string, PathEstimate[]>, key: string, rows: PathEstimate[]) {
+  if (cache.size >= 256) cache.delete(cache.keys().next().value!);
+  cache.set(key, rows);
+  return rows;
+}
+
+function keyFor(source: Event, payment: Event, ids: readonly string[]) {
+  return JSON.stringify([source.id, source.amount, payment.id, ids]);
+}
+export function cachedPathEstimate(s: Snapshot, path: readonly Event[]) {
+  return cacheFor(s).get(
+    keyFor(
+      path[0],
+      path.at(-1)!,
+      path.map((e) => e.id),
+    ),
+  );
+}
+export function storePathEstimate(s: Snapshot, path: readonly Event[], rows: PathEstimate[]) {
+  return storeEstimate(
+    cacheFor(s),
+    keyFor(
+      path[0],
+      path.at(-1)!,
+      path.map((e) => e.id),
+    ),
+    rows,
+  );
 }
 
 function evaluate(
@@ -78,14 +151,10 @@ function evaluate(
 ) {
   if (!path.length || !payment) return [];
   const source = path[0];
-  let cache = estimates.get(s.transactions);
-  if (!cache || cache.coverage !== s.coverage || cache.days !== s.days) {
-    cache = { coverage: s.coverage, days: s.days, values: new Map() };
-    estimates.set(s.transactions, cache);
-  }
+  const cache = cacheFor(s);
   const ids = restrict ? path.map((e) => e.id) : [];
-  const key = JSON.stringify([source.id, source.amount, payment.id, ids]);
-  const existing = cache.values.get(key);
+  const key = keyFor(source, payment, ids);
+  const existing = cache.get(key);
   if (existing) return existing;
   const permitted = restrict ? new Set(ids) : undefined;
   const ledger = restrict ? ledgerForPath(s, path) : s.transactions;
@@ -95,17 +164,14 @@ function evaluate(
       : undefined;
   const result =
     caseValues ??
-    (['LIFO', 'FIFO', 'HAIRCUT'] as const).map((model) => ({
-      model,
-      allocation: calculate(
-        { ...s, transactions: ledger, model, rootEventId: source.id, rootAmount: source.amount },
-        payment.id,
-        permitted,
-      ).allocations[payment.id],
-    }));
-  if (cache.values.size >= 256) cache.values.delete(cache.values.keys().next().value!);
-  cache.values.set(key, result);
-  return result;
+    calculateEstimates(
+      { ...s, transactions: ledger },
+      source.id,
+      source.amount,
+      payment.id,
+      permitted,
+    );
+  return storeEstimate(cache, key, result);
 }
 
 export function pathAttribution(s: Snapshot, path: readonly Event[], payment = path.at(-1)) {
