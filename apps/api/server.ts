@@ -121,6 +121,7 @@ const viewSchema = z.object({
   showUnpriced: z.boolean().optional(),
   aggregateHours: z.number().int().min(0).max(8760).optional(),
   showFees: z.boolean().optional(),
+  showNoiseLabels: z.boolean().optional(),
   hideTips: z.boolean().optional(),
   hiddenTransactions: z.array(signature).max(20000).optional(),
   contextEventIds: z.array(z.string().max(256)).max(100000).optional(),

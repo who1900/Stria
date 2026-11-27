@@ -81,3 +81,28 @@
   accent-color: var(--accent);
   margin-top: 8px;
 }
+.opening-case .opening-choice {
+  display: grid;
+  gap: 4px;
+  margin: 12px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.opening-choice select {
+  width: 100%;
+  min-width: 0;
+  font-size: 13px;
+}
+.opening-evidence {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--muted);
+}
+.opening-case .opening-evidence [role='status'] {
+  margin: 0;
+  font-size: 12px;
+}

@@ -1,5 +1,15 @@
 import { ChevronLeft, ChevronRight, Map as MapIcon, MessageSquare, Scan } from 'lucide-react';
 import './graph-reading.css';
+import { MapGlyph } from './MapGlyph';
+import {
+  isQuietRoute,
+  movementAmount,
+  movementTime,
+  summarizeRoute,
+  routeExecutionKeys,
+} from './route-summary';
+import { mapSignals, mapSignalPriority, type MapSignal } from '../../../packages/core/map-signals';
+import { mapSignificance } from '../../../packages/core/map-significance';
 import { PathAmounts } from './PathAmounts';
 import { CompactSlot } from './CompactSlot';
 import { createPortal, flushSync } from 'react-dom';
@@ -24,6 +34,7 @@ import { incidentAddress, incidentAllocations } from '../../../packages/core/inc
 import {
   useLayoutEffect,
   type MouseEvent as ReactMouseEvent,
+  type CSSProperties,
   memo,
   useEffect,
   useMemo,
@@ -105,7 +116,13 @@ const WalletNode = memo(({ data }: NodeProps) => {
   const d = data as any;
   return (
     <div
-      data-entity={d.tone}
+      data-entity={d.tone ?? d.signalKind}
+      data-map-signal={d.signalKind}
+      style={
+        d.signalKind
+          ? ({ '--entity-tone': 'var(--map-' + d.signalKind + ')' } as CSSProperties)
+          : undefined
+      }
       className={`wallet-node ${d.active ? 'is-active' : ''} ${d.origin ? 'is-origin' : ''} ${d.action ? 'protocol-node' : ''}`}
     >
       <div className="station">
@@ -115,7 +132,9 @@ const WalletNode = memo(({ data }: NodeProps) => {
         <Handle id="back-in" type="target" position={Position.Right} />
         <Handle id="return-in" type="target" position={Position.Top} />
         <Handle id="return-out" type="source" position={Position.Top} />
-        {d.actionKind === 'bridge' || d.category === 'bridge' ? (
+        {d.signalKind ? (
+          <MapGlyph kind={d.signalKind} size={21} />
+        ) : d.actionKind === 'bridge' || d.category === 'bridge' ? (
           <Waypoints size={21} />
         ) : d.action || d.tone === 'dex' ? (
           <Repeat2 size={21} />
@@ -249,6 +268,25 @@ function TraceEdge(props: EdgeProps) {
   }
   const below = d.shelf && d.reverse;
   const progress = d.progress * d.progress * (3 - 2 * d.progress);
+  const summary: ReturnType<typeof summarizeRoute> = d.summary;
+  const signal: MapSignal | undefined = d.signal;
+  const mixed = !d.active && !signal && summary.kinds.length > 0;
+  const callout = [
+    d.count > 1 ? summary.count + ' · ' + summary.amounts.join(' · ') : movementAmount(d.event),
+    signal?.label,
+    d.largeReason,
+    d.returnReason,
+    d.noteReason,
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const mark = d.noteReason
+    ? 'noted'
+    : d.largeReason || d.largestMark
+      ? 'large'
+      : d.returnReason
+        ? 'return'
+        : undefined;
   return (
     <>
       {(d.largest || d.chain) && (
@@ -257,7 +295,7 @@ function TraceEdge(props: EdgeProps) {
           d={path}
           fill="none"
           stroke="var(--largest-flow)"
-          strokeWidth={d.active ? 7 : d.largest ? 3.8 : 2.8}
+          strokeWidth={d.active ? 7 : d.color ? 5.4 : d.largest ? 3.8 : 2.8}
           strokeDasharray={!d.largest && d.chainUncertain ? '5 5' : undefined}
           pointerEvents="none"
         >
@@ -269,18 +307,19 @@ function TraceEdge(props: EdgeProps) {
         onMouseEnter={() => setHover(true)}
         onMouseLeave={() => setHover(false)}
       >
+        <title>{callout}</title>
         <BaseEdge
-          {...props}
+          id={props.id}
+          markerStart={props.markerStart}
+          markerEnd={props.markerEnd}
           path={path}
           interactionWidth={18}
           style={{
             stroke: d.active
               ? 'var(--line-active)'
-              : d.largest || d.chain
-                ? 'transparent'
-                : 'var(--line)',
-            strokeWidth: d.active ? 2.6 : 1.6,
-            opacity: d.active ? 0.44 : d.future ? 0.36 : 0.76,
+              : (d.color ?? (d.largest || d.chain ? 'transparent' : 'var(--line)')),
+            strokeWidth: d.active ? 2.6 : d.largeReason ? 3.3 : d.color ? 2.25 : 1.6,
+            opacity: d.active ? 0.44 : d.future ? 0.48 : d.color ? 0.94 : 0.76,
             strokeDasharray: d.uncertain ? '4 5' : undefined,
           }}
         />
@@ -299,60 +338,121 @@ function TraceEdge(props: EdgeProps) {
           pointerEvents="none"
         />
       )}
-      <EdgeLabelRenderer>
-        <button
-          data-route-label={props.id}
-          data-label-priority={d.active ? 4 : d.pathStep ? 3 : d.largest ? 2 : 1}
-          className={`edge-label nodrag nopan ${d.labelSide ? 'lane-label' : ''} ${d.active ? 'active' : ''}`}
-          style={{
-            transformOrigin: below ? 'center top' : 'center bottom',
-            transform: `translate(-50%,${below ? '0' : '-100%'}) translate(${lx}px,${ly + (below ? 3 : -6)}px) scale(var(--edge-caption-scale, 1))`,
-          }}
-          title={
-            d.totalTitle ??
-            (d.event.asset.mint === 'SOL'
-              ? 'Native SOL'
-              : d.event.asset.symbol + ' · ' + d.event.asset.mint)
-          }
-          onContextMenu={d.openMenu}
-          onClick={() => d.inspect()}
-        >
-          {d.pathStep && (
-            <small className="found-path-step">
-              Path {d.pathStep}/{d.pathLength}
-            </small>
-          )}
-          {(d.active || d.largest || d.pathStep) && d.event.kind === 'transfer' ? (
-            <>
-              <b>
-                {formatAmount(d.event.amount, d.event.asset.decimals, d.event.asset.decimals)}{' '}
-                {d.event.asset.symbol}
-              </b>
-              {d.services?.feePayer && <small>Network fee paid by {d.services.feePayer}</small>}
-              {!d.swapLeg && !!d.services?.programs.length && (
-                <small title={d.services.programs.join(', ')}>
-                  Tx program · {d.services.programs[0]}
-                  {d.services.programs.length > 1 ? ' +' + (d.services.programs.length - 1) : ''}
-                </small>
-              )}
-            </>
-          ) : d.active || d.count === 1 ? (
-            d.label
-          ) : (
-            d.totalLabel
-          )}
-          {d.swapLeg && (d.active || hover || d.count === 1 || d.largest) && (
-            <small className="swap-leg-label">
-              Swap {d.swapLeg.side} · {d.swapLeg.action.protocol}
-            </small>
-          )}
-          {(d.assetWarnings as AddressWarning[]).map((w) => (
-            <small key={w.source} className={'address-warning risk-' + w.status}>
-              Asset · {warningStatus[w.status]} · {w.publisher}
-            </small>
-          ))}
-        </button>
-      </EdgeLabelRenderer>
+      {(!d.quiet || hover) && (
+        <EdgeLabelRenderer>
+          <button
+            data-route-label={props.id}
+            data-map-signal={signal?.kind}
+            data-matching={summary.identical || undefined}
+            data-label-priority={
+              d.active
+                ? 7
+                : d.pathStep
+                  ? 6
+                  : d.largest
+                    ? 5
+                    : signal?.kind === 'risk'
+                      ? 4.8
+                      : mark
+                        ? 4
+                        : signal || mixed
+                          ? 3
+                          : summary.identical
+                            ? 2
+                            : 1
+            }
+            className={`edge-label nodrag nopan ${d.labelSide ? 'lane-label' : ''} ${d.active ? 'active' : ''}`}
+            style={{
+              transformOrigin: below ? 'center top' : 'center bottom',
+              transform: `translate(-50%,${below ? '0' : '-100%'}) translate(${lx}px,${ly + (below ? 3 : -6)}px) scale(var(--edge-caption-scale, 1))`,
+            }}
+            title={
+              callout +
+              (d.count === 1 && d.event.asset.mint !== 'SOL' ? '\n' + d.event.asset.mint : '')
+            }
+            onContextMenu={d.openMenu}
+            onClick={() => d.inspect()}
+          >
+            {d.pathStep && (
+              <small className="found-path-step">
+                Path {d.pathStep}/{d.pathLength}
+              </small>
+            )}
+            {mark && (
+              <span
+                className="route-mark"
+                data-map-mark={mark}
+                title={d.noteReason || d.largeReason || d.returnReason || 'Largest transfer'}
+              >
+                <MapGlyph kind={mark} />
+              </span>
+            )}
+            {(d.active || d.pathStep) && d.event.kind === 'transfer' ? (
+              <>
+                <b>
+                  {formatAmount(d.event.amount, d.event.asset.decimals, d.event.asset.decimals)}{' '}
+                  {d.event.asset.symbol}
+                </b>
+                {d.services?.feePayer && <small>Network fee paid by {d.services.feePayer}</small>}
+                {!signal && !d.swapLeg && !!d.services?.programs.length && (
+                  <small title={d.services.programs.join(', ')}>
+                    Tx program · {d.services.programs[0]}
+                    {d.services.programs.length > 1 ? ' +' + (d.services.programs.length - 1) : ''}
+                  </small>
+                )}
+              </>
+            ) : d.active || d.count === 1 ? (
+              d.label
+            ) : (
+              summary.total
+            )}
+            {d.count > 1 && (
+              <span className="route-count" title={summary.count}>
+                {summary.identical ? (
+                  <>
+                    <MapGlyph kind="repeat" size={12} />×{d.count}
+                  </>
+                ) : (
+                  d.count + ' moves'
+                )}
+              </span>
+            )}
+            {signal ? (
+              <span
+                className="route-category"
+                style={{ color: 'var(--map-' + signal.kind + ')' }}
+                title={signal.detail}
+              >
+                <MapGlyph kind={signal.kind} size={12} />
+                {signal.label}
+                {d.secondary && (
+                  <span
+                    aria-label={d.secondary.label}
+                    role="img"
+                    title={d.secondary.label}
+                    style={{ color: 'var(--map-' + d.secondary.kind + ')' }}
+                  >
+                    <MapGlyph kind={d.secondary.kind} size={12} />
+                  </span>
+                )}
+              </span>
+            ) : mixed ? (
+              <span
+                className="route-category"
+                title={summary.kinds.map((v) => v.label).join(' · ')}
+              >
+                <MapGlyph kind="mixed" size={12} />
+                Mixed activity
+              </span>
+            ) : null}
+            {(d.assetWarnings as AddressWarning[]).map((w) => (
+              <small key={w.source} className={'address-warning risk-' + w.status}>
+                Asset · {warningStatus[w.status]} · {w.publisher}
+              </small>
+            ))}
+          </button>
+        </EdgeLabelRenderer>
+      )}
     </>
   );
 }
@@ -467,24 +567,27 @@ export function fullResult(s: Snapshot) {
   fullResults.set(s, result);
   return result;
 }
-export function walletTransfers(s: Snapshot) {
+export function walletTransfers(s: Snapshot, includeNetworkFees = false) {
   const address = s.view.walletAddress;
-  return ordered(s.transactions)
-    .filter((t) => !t.failed)
-    .flatMap((t) => t.events)
-    .filter(
-      (e) =>
-        e.kind === 'transfer' &&
-        [e.source, e.target, e.sourceOwner, e.targetOwner].includes(address!) &&
-        (e.sourceOwner ?? e.source) !== (e.targetOwner ?? e.target),
-    );
+  if (!address) return [];
+  return ordered(s.transactions).flatMap((tx) =>
+    tx.events.filter((e) => {
+      if (e.kind === 'fee') return includeNetworkFees && e.path === 'fee' && e.source === address;
+      return (
+        !tx.failed &&
+        (e.kind === 'transfer' || (e.kind === 'tip' && !s.view.hideTips)) &&
+        [e.source, e.target, e.sourceOwner, e.targetOwner].includes(address) &&
+        (e.sourceOwner ?? e.source) !== (e.targetOwner ?? e.target)
+      );
+    }),
+  );
 }
 export function contextEvents(s: Snapshot) {
   let walletContext: Set<string> | undefined;
   if (s.view.walletAddress) {
     const minimum = s.view.minimumUsd ?? 0;
-    const transfers = walletTransfers(s).filter((e) => {
-      if (!minimum) return true;
+    const transfers = walletTransfers(s, s.view.showFees).filter((e) => {
+      if (!minimum || e.kind === 'fee') return true;
       const value = usdValue(s, e);
       return value === null ? s.view.showUnpriced : value >= minimum;
     });
@@ -610,6 +713,8 @@ function Canvas({
   progress,
   onSelect,
   onNavigate,
+  revealMovement,
+  onPreviewMovement,
   onExpand,
   onPosition,
   onHideTransaction,
@@ -635,6 +740,8 @@ function Canvas({
   progress: number;
   onSelect: (id: string) => void;
   onNavigate?: (index: number) => void;
+  revealMovement?: { id: string };
+  onPreviewMovement?: (event: Event | null) => void;
   onExpand: (address: string) => void;
   onHideTransaction?: (signature: string) => void;
   onPosition: (id: string, x: number, y: number) => void;
@@ -645,8 +752,7 @@ function Canvas({
   const [inside, enter] = useState(''),
     [picks, pick] = useState<string[]>([]),
     [selectedRoute, chooseRoute] = useState<{
-      members: Event[];
-      index: number;
+      eventId: string;
       source: string;
       target: string;
     } | null>(null),
@@ -704,6 +810,12 @@ function Canvas({
   }
   const events = eventList(snapshot),
     active = events[Math.min(step, events.length - 1)];
+  const signals = useMemo(() => mapSignals(snapshot), [snapshot]);
+  const executionKeys = useMemo(
+    () => routeExecutionKeys(snapshot.transactions),
+    [snapshot.transactions],
+  );
+  const significance = useMemo(() => mapSignificance(snapshot, events), [snapshot, events]);
   const result = useMemo(() => calculate(snapshot, active?.id), [snapshot, active?.id]);
   const before = useMemo(
     () =>
@@ -768,6 +880,19 @@ function Canvas({
     const eventById = new Map(events.map((e, i) => [e.id, { event: e, index: i }]));
     const origin = snapshot.rootEventId ? eventById.get(snapshot.rootEventId)?.event : undefined;
     const observed = swapAccounts(snapshot.transactions);
+    const addressSignals = new Map<string, MapSignal>();
+    for (const e of events) {
+      for (const signal of signals.get(e.id) ?? []) {
+        if (
+          !signal.address ||
+          ![e.source, e.sourceOwner, e.target, e.targetOwner].includes(signal.address)
+        )
+          continue;
+        const old = addressSignals.get(signal.address);
+        if (!old || mapSignalPriority[signal.kind] < mapSignalPriority[old.kind])
+          addressSignals.set(signal.address, signal);
+      }
+    }
     const addNode = (address: string, action?: Action) => {
       if (map.has(address)) return;
       const manual = groups.find((g) => g.id === address);
@@ -776,7 +901,33 @@ function Canvas({
       const role = label && labelRole(label);
       const tone =
         (role && entityTones[role]) ??
-        (action?.bridge ? 'bridge' : action?.swap || evidence ? 'dex' : label?.category);
+        (action?.bridge
+          ? 'bridge'
+          : action?.swap || (evidence && evidence.role !== 'Swap counterparty')
+            ? 'dex'
+            : label?.category);
+      const endpointSignal = addressSignals.get(address);
+      const knownSwapAccount =
+        (evidence && evidence.role !== 'Swap counterparty') ||
+        role === 'Exchange pool account' ||
+        role === 'Exchange program';
+      const knownRole =
+        tone === 'bridge'
+          ? 'bridge'
+          : tone === 'cex'
+            ? 'exchange'
+            : tone === 'staking'
+              ? 'staking'
+              : knownSwapAccount
+                ? 'swap'
+                : undefined;
+      const signalKind = action?.bridge
+        ? 'bridge'
+        : action?.swap
+          ? 'swap'
+          : endpointSignal?.kind && endpointSignal.kind !== 'service'
+            ? endpointSignal.kind
+            : (knownRole ?? endpointSignal?.kind);
       map.set(address, {
         id: address,
         type: 'wallet',
@@ -791,13 +942,16 @@ function Canvas({
                 (evidence && evidence.role !== 'Swap counterparty'
                   ? evidence.protocol
                   : undefined) ??
-                (address === 'system:mint'
-                  ? 'Token mint'
-                  : address === 'system:burn'
-                    ? 'Token burn'
-                    : short(address))),
+                (address === 'system:network-fee'
+                  ? 'Network fees'
+                  : address === 'system:mint'
+                    ? 'Token mint'
+                    : address === 'system:burn'
+                      ? 'Token burn'
+                      : short(address))),
           category: label?.category,
           tone,
+          signalKind,
           entityRole: manual
             ? 'Author group · ' + manual.members.length + ' addresses'
             : address === snapshot.view.walletAddress
@@ -814,7 +968,8 @@ function Canvas({
                       (!label && evidence.role !== 'Swap counterparty'
                         ? ' · ' + short(address)
                         : '')
-                    : role,
+                    : (role ??
+                      (endpointSignal?.kind === 'multisig' ? 'Multisig' : endpointSignal?.label)),
           warnings: addressWarnings(address, snapshot.addressWarnings),
           incident: incidentAddress(address),
           action: !!action,
@@ -929,7 +1084,9 @@ function Canvas({
       .flatMap((t) => t.actions)
       .filter((a) => a.bridge)) {
       const legs = events.filter(
-        (e) => e.actionId === a.id && ['transfer', 'burn'].includes(e.kind),
+        (e) =>
+          e.actionId === a.id &&
+          signals.get(e.id)?.some((signal) => signal.role === 'bridge-source'),
       );
       if (!legs.length) {
         if (
@@ -977,6 +1134,7 @@ function Canvas({
     return { map, edges, routes, endpoints, isolatedBridges, internalGroups };
   }, [
     focus,
+    signals,
     snapshot.transactions,
     snapshot.labels,
     snapshot.addressWarnings,
@@ -1041,8 +1199,34 @@ function Canvas({
     if (!initialPath.current && lastPath.current === signature) return;
     initialPath.current = false;
     lastPath.current = signature;
-    if (hasReader && navigable.path.length && !inPath) onNavigate?.(navigable.path.at(-1)!);
-  }, [snapshot.view.connectionPath, hasReader, navigable, inPath, onNavigate]);
+    if (hasReader && navigable.path.length && !inPath && revealMovement?.id !== active?.id)
+      onNavigate?.(navigable.path.at(-1)!);
+  }, [
+    snapshot.view.connectionPath,
+    hasReader,
+    navigable,
+    inPath,
+    onNavigate,
+    revealMovement,
+    active?.id,
+  ]);
+  const pendingReveal = useRef<typeof revealMovement>(undefined);
+  useEffect(() => {
+    if (!revealMovement) return;
+    pendingReveal.current = revealMovement;
+    const e = events.find((item) => item.id === revealMovement.id);
+    if (!e) return;
+    const from = snapshot.view.groupOwners ? (e.sourceOwner ?? e.source) : e.source;
+    const to = snapshot.view.groupOwners ? (e.targetOwner ?? e.target) : e.target;
+    enter(groups.find((g) => g.members.includes(from) && g.members.includes(to))?.id ?? '');
+    chooseRoute(null);
+    setFocus(null);
+    setNote(null);
+    setNodeMenu('');
+    setOverview(false);
+    setContextPage(0);
+    restoreView.current = false;
+  }, [revealMovement]);
   const projection = useMemo(() => {
     const map = new Map(topology.map);
     const { edges, internalGroups, isolatedBridges } = topology;
@@ -1326,8 +1510,9 @@ function Canvas({
                   fold: () => reveal(false),
                 }
               : undefined,
-          active:
-            reading && ends
+          active: selectedRoute
+            ? [selectedRoute.source, selectedRoute.target].includes(n.id)
+            : reading && ends
               ? n.id === ends.source || n.id === ends.target
               : focus
                 ? [focus.source, focus.target].includes(n.id)
@@ -1342,6 +1527,7 @@ function Canvas({
     projection.routes,
     expansion,
     reading,
+    selectedRoute,
     topology.endpoints,
     snapshot.coverage,
     focus,
@@ -1368,24 +1554,35 @@ function Canvas({
       ),
     [projection.nodes],
   );
-  const routeTotals = useMemo(() => {
-    const labels = new Map<string, { totalLabel: string; totalTitle: string }>();
-    for (const [key, group] of projection.routes) {
-      if (group.length < 2) continue;
-      const amounts = assetTotals(group.map((e) => e.data!.event as Event)).map(
-        ({ asset, amount }) =>
-          formatAmount(amount.toString(), asset.decimals, asset.decimals) + ' ' + asset.symbol,
-      );
-      labels.set(key, {
-        totalLabel: 'Σ ' + amounts[0] + (amounts.length > 1 ? ' +' + (amounts.length - 1) : ''),
-        totalTitle: group.length + ' transfers · ' + amounts.join(' · '),
-      });
-    }
-    return labels;
-  }, [projection.routes]);
+  const routeSummaries = useMemo(() => {
+    const pins = new Set(snapshot.view.focusEvents);
+    return new Map(
+      [...projection.routes].map(([key, group]) => {
+        const members = group.map((e) => e.data!.event as Event);
+        const summary = summarizeRoute(members, signals, executionKeys);
+        const reason = (map: ReadonlyMap<string, string>) => {
+          for (const e of members) if (map.has(e.id)) return map.get(e.id);
+        };
+        return [
+          key,
+          {
+            ...summary,
+            members,
+            quiet: isQuietRoute(snapshot, members),
+            largeReason: reason(significance.large),
+            noteReason: reason(significance.noted),
+            returnReason: reason(significance.returns),
+            pinned:
+              members.some((e) => pins.has(e.id) || e.id === snapshot.rootEventId || e.warning) ||
+              group.some((e) => (e.data?.assetWarnings as AddressWarning[]).length > 0),
+          },
+        ];
+      }),
+    );
+  }, [projection.routes, snapshot, significance, signals, executionKeys]);
   const edges = useMemo(
     () =>
-      [...projection.routes.values()].map((group) => {
+      [...projection.routes].map(([key, group]) => {
         const pathEdge = group.find((edge) => pathSteps.has((edge.data!.event as Event).id));
         const rootEdge = group.find((edge) => (edge.data!.event as Event).id === largest?.root.id);
         const attributedEdge =
@@ -1393,7 +1590,12 @@ function Canvas({
           group.find(
             (edge) => BigInt(largest.allocations[(edge.data!.event as Event).id]?.amount ?? 0) > 0n,
           );
+        const selectedId =
+          selectedRoute?.source === group[0].source && selectedRoute.target === group[0].target
+            ? selectedRoute.eventId
+            : undefined;
         const e =
+          group.find((edge) => selectedId && (edge.data?.event as Event).id === selectedId) ??
           group.find((edge) => focus && (edge.data?.event as Event).id === focus.eventId) ??
           group.find((edge) => edge.data?.index === step) ??
           pathEdge ??
@@ -1411,6 +1613,35 @@ function Canvas({
         const position = (id: string) => drag[id] ?? layoutPositions.get(id)!;
         const d = e.data as any,
           a = result.allocations[d.event.id];
+        const summary = routeSummaries.get(key)!;
+        const selected =
+          !!selectedId ||
+          (focus ? focus.eventId === d.event.id : !selectedRoute && d.index === step);
+        const eventSignals = signals.get(d.event.id) ?? [];
+        const represented = selected ? eventSignals : summary.common;
+        const signal = represented[0],
+          secondary = represented.find((s) => s.kind !== signal?.kind);
+        const largeReason = selected ? significance.large.get(d.event.id) : summary.largeReason;
+        const noteReason = selected ? significance.noted.get(d.event.id) : summary.noteReason;
+        const returnReason = selected ? significance.returns.get(d.event.id) : summary.returnReason;
+        const color = signal
+          ? 'var(--map-' + signal.kind + ')'
+          : returnReason
+            ? 'var(--map-return)'
+            : undefined;
+        const quiet =
+          summary.quiet &&
+          !snapshot.view.showNoiseLabels &&
+          !selected &&
+          !pathEdge &&
+          !summary.pinned &&
+          !rootEdge &&
+          !attributedEdge &&
+          !summary.largeReason &&
+          !summary.noteReason &&
+          !summary.returnReason &&
+          !summary.kinds.length &&
+          projection.routes.size > 1;
         const reverse = position(e.source).x >= position(e.target).x;
         const outbound = e.source === snapshot.view.walletAddress;
         const peer = outbound ? e.target : e.source;
@@ -1421,11 +1652,7 @@ function Canvas({
         const inspect = () => {
           onManual();
           chooseRoute({
-            members: group.map((edge) => edge.data!.event as Event),
-            index: Math.max(
-              0,
-              group.findIndex((edge) => edge.id === e.id),
-            ),
+            eventId: d.event.id,
             source: e.source,
             target: e.target,
           });
@@ -1434,12 +1661,12 @@ function Canvas({
         return {
           ...e,
           markerEnd:
-            rootEdge || attributedEdge
+            selected || color || rootEdge || attributedEdge
               ? {
                   type: MarkerType.ArrowClosed,
                   width: 14,
                   height: 14,
-                  color: 'var(--largest-flow)',
+                  color: selected ? 'var(--accent)' : (color ?? 'var(--largest-flow)'),
                 }
               : e.markerEnd,
           id: 'route:' + e.source + '>' + e.target,
@@ -1457,6 +1684,16 @@ function Canvas({
                 : 'in',
           data: {
             ...d,
+            summary,
+            largeReason,
+            returnReason,
+            noteReason,
+            largestMark:
+              !!rootEdge && (!selected || (rootEdge.data?.event as Event).id === d.event.id),
+            secondary,
+            signal,
+            color,
+            quiet,
             inspect,
             pathStep: pathSteps.get(d.event.id),
             pathLength: pathSteps.size,
@@ -1475,7 +1712,6 @@ function Canvas({
               attributedEdge &&
               largest?.allocations[(attributedEdge.data!.event as Event).id]?.status ===
                 'uncertain',
-            ...routeTotals.get(e.source + '>' + e.target),
             shelf: shelf && { ...shelf, outbound },
             reverse,
             labelSide:
@@ -1485,12 +1721,8 @@ function Canvas({
                   ? 'source'
                   : undefined,
             count: group.length,
-            active: selectedRoute
-              ? selectedRoute.source === e.source && selectedRoute.target === e.target
-              : focus
-                ? focus.eventId === d.event.id
-                : d.index === step,
-            progress: focus ? 1 : progress,
+            active: selected,
+            progress: focus || selectedId ? 1 : progress,
             future: d.index > step,
             tracked: a && BigInt(a.amount) > 0n,
             uncertain: a?.status === 'uncertain',
@@ -1501,7 +1733,10 @@ function Canvas({
       selectedRoute,
       projection.timeRows,
       projection.routes,
-      routeTotals,
+      routeSummaries,
+      significance,
+      signals,
+      snapshot.view.showNoiseLabels,
       onHideTransaction,
       largest,
       focus,
@@ -1605,6 +1840,31 @@ function Canvas({
   useEffect(() => {
     if (focus) setFocus(null);
   }, [step]);
+  useEffect(() => {
+    if (
+      !initialized ||
+      !rf.viewportInitialized ||
+      !active ||
+      pendingReveal.current?.id !== active.id ||
+      focus ||
+      overview
+    )
+      return;
+    const ends = topology.endpoints.get(active.id);
+    if (ends && layoutPositions.has(ends.source) && layoutPositions.has(ends.target)) {
+      frameMovement(ends);
+      pendingReveal.current = undefined;
+    }
+  }, [
+    revealMovement,
+    active,
+    initialized,
+    rf.viewportInitialized,
+    topology.endpoints,
+    layoutPositions,
+    focus,
+    overview,
+  ]);
   const visibleNotes = !onNavigate || editing || showNotes ? notes : [];
   const noteNodes: Node[] = visibleNotes.map((n) => ({
     id: n.id,
@@ -1625,7 +1885,24 @@ function Canvas({
     const n = nodes.find((n) => n.id === id);
     return n ? { x: n.position.x + 78, y: n.position.y + 24 } : null;
   };
-  const selected = selectedRoute?.members[selectedRoute.index];
+  const selectedSummary =
+    selectedRoute && routeSummaries.get(selectedRoute.source + '>' + selectedRoute.target);
+  const selectedIndex =
+    selectedSummary?.members.findIndex((e) => e.id === selectedRoute?.eventId) ?? -1;
+  const selected = selectedSummary?.members[selectedIndex];
+  useEffect(() => {
+    if (selectedRoute && !selected) chooseRoute(null);
+    onPreviewMovement?.(!note && selected ? selected : null);
+    return () => onPreviewMovement?.(null);
+  }, [selectedRoute, selected, note, onPreviewMovement]);
+  const movementOption = (index: number) => {
+    const e = selectedSummary!.members[index];
+    return (
+      <option key={e.id} value={index}>
+        {movementAmount(e)} · {movementTime(e)} · {short(e.signature)} / {e.path}
+      </option>
+    );
+  };
   const changeStep = (index: number) => {
     if (!events[index]) return;
     onManual();
@@ -2008,35 +2285,67 @@ function Canvas({
               />
             )}
             <div className="board-pop transfer-callout" role="region" aria-label="Transfer detail">
-              {selectedRoute.members.length > 1 && (
-                <select
-                  aria-label="Choose movement"
-                  value={selectedRoute.index}
-                  onChange={(e) => chooseRoute({ ...selectedRoute, index: Number(e.target.value) })}
-                >
-                  {selectedRoute.members.map((e, i) => (
-                    <option key={i} value={i}>
-                      {formatAmount(e.amount, e.asset.decimals, e.asset.decimals)} {e.asset.symbol}{' '}
-                      · {short(e.signature)} / {e.path}
-                    </option>
-                  ))}
-                </select>
+              {selectedSummary && selectedSummary.members.length > 1 && (
+                <>
+                  <span className="route-breakdown">
+                    <MapGlyph kind={selectedSummary.identical ? 'repeat' : 'mixed'} />
+                    {selectedSummary.count}
+                  </span>
+                  <small className="route-totals">
+                    {selectedSummary.amounts.map((amount) => (
+                      <span key={amount}>Σ {amount}</span>
+                    ))}
+                  </small>
+                  <select
+                    aria-label="Choose movement"
+                    value={selectedIndex}
+                    onChange={(e) =>
+                      chooseRoute({
+                        ...selectedRoute,
+                        eventId: selectedSummary.members[Number(e.target.value)].id,
+                      })
+                    }
+                  >
+                    {selectedSummary.batches.map((indices) =>
+                      indices.length === 1 ? (
+                        movementOption(indices[0])
+                      ) : (
+                        <optgroup
+                          key={indices[0]}
+                          label={
+                            indices.length +
+                            ' matching movements · ' +
+                            movementAmount(selectedSummary.members[indices[0]]) +
+                            ' each'
+                          }
+                        >
+                          {indices.map(movementOption)}
+                        </optgroup>
+                      ),
+                    )}
+                  </select>
+                </>
               )}
               <strong>
                 {formatAmount(selected.amount, selected.asset.decimals, selected.asset.decimals)}{' '}
                 {selected.asset.symbol}
               </strong>
               <PathAmounts s={snapshot} event={selected} compact />
+              {(signals.get(selected.id) ?? []).map((signal, index) => (
+                <span
+                  key={index}
+                  className="route-detail-signal"
+                  style={{ color: 'var(--map-' + signal.kind + ')' }}
+                  title={signal.detail}
+                >
+                  <MapGlyph kind={signal.kind} /> {signal.label}
+                </span>
+              ))}
               <span>
                 {short(selected.sourceOwner ?? selected.source)} →{' '}
                 {short(selected.targetOwner ?? selected.target)}
               </span>
-              <small>
-                {selected.time
-                  ? new Date(selected.time * 1000).toISOString().replace('T', ' ').slice(0, 19) +
-                    ' UTC'
-                  : 'Slot ' + selected.slot}
-              </small>
+              <small>{movementTime(selected)}</small>
               <div>
                 {hasReader && overview && (
                   <button onClick={() => changeStep(events.findIndex((e) => e.id === selected.id))}>

@@ -1,4 +1,5 @@
 import { decodeOkxSwap } from './okx-swap.js';
+import { decodeMovementEvidence } from './movement-evidence.js';
 import { canonicalSymbol, missingSymbol } from './token-symbol.js';
 import { evidenceHash } from './evidence.js';
 import bs58 from 'bs58';
@@ -657,5 +658,6 @@ export function normalize(
       tx.warnings.push(`Unexplained ${b.asset.symbol} delta ${residual} on ${b.account}`);
   }
   decodeOkxSwap(tx, raw);
+  decodeMovementEvidence(tx, raw);
   return tx;
 }

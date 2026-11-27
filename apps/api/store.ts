@@ -1,4 +1,8 @@
 import { decodeOkxSwap, OKX_ROUTER } from '../../packages/core/okx-swap.js';
+import {
+  decodeMovementEvidence,
+  needsMovementEvidence,
+} from '../../packages/core/movement-evidence.js';
 import { evidenceHash } from '../../packages/core/evidence.js';
 import { resolveTokenSymbols } from './token-metadata.js';
 import pg from 'pg';
@@ -48,9 +52,10 @@ export async function getTrace(
   if (refresh) {
     const old = snapshot.transactions.filter(
       (t) =>
-        !t.failed &&
-        t.instructionPrograms?.includes(OKX_ROUTER) &&
-        !t.actions.some((a) => a.program === OKX_ROUTER),
+        needsMovementEvidence(t) ||
+        (!t.failed &&
+          t.instructionPrograms?.includes(OKX_ROUTER) &&
+          !t.actions.some((a) => a.program === OKX_ROUTER)),
     );
     if (old.length) {
       const records = await db.query(
@@ -61,7 +66,10 @@ export async function getTrace(
       for (const row of records.rows) {
         const tx = bySignature.get(row.signature),
           raw = row.payload.result ?? row.payload;
-        if (tx && evidenceHash(raw) === tx.hash) decodeOkxSwap(tx, raw);
+        if (tx && evidenceHash(raw) === tx.hash) {
+          decodeOkxSwap(tx, raw);
+          decodeMovementEvidence(tx, raw);
+        }
       }
     }
   }

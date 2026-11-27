@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { SOL, defaults, type Event, type Snapshot } from '../packages/core/types.js';
 import { commonRecipients, returnRoutes, screenEvents } from '../packages/core/flow-analysis.js';
 import { caseOpening } from '../packages/core/case-opening.js';
+import { mapSignificance, rankTransfers } from '../packages/core/map-significance.js';
 
 function move(id: string, source: string, target: string, amount: string, slot: number): Event {
   return {
@@ -79,6 +80,50 @@ test('rolling minimum keeps individual legs only for qualifying directed pair, a
     screenEvents(events, { ...defaults, dust: '9007199.2547409921', aggregateHours: 1 }).visible
       .length,
     0,
+  );
+});
+test('map highlights preserve evidence type, return order, notes and token units', () => {
+  const outgoing = move('p', 'A', 'B', '100000000000', 1);
+  const back = move('r', 'B', 'A', '2000000000', 3);
+  const before = move('earlier', 'B', 'A', '1000000000', 0);
+  const other = {
+    ...move('other', 'A', 'Z', '999999999999999999999', 2),
+    asset: { ...SOL, id: 'other', mint: 'other' },
+  };
+  const burn = { ...move('burn', 'B', 'B', '10000000000', 4), kind: 'burn' as const };
+  const fee = { ...move('fee', 'A', 'network', '9999999999999999', 4), kind: 'fee' as const };
+  const hidden = move('hidden', 'A', 'C', '9999999999999999', 5);
+  const events = [before, outgoing, other, back, burn, fee, hidden];
+  const s = {
+    view: { ...defaults, walletAddress: 'A', hiddenTransactions: ['hidden'] },
+    labels: [],
+    prices: [
+      {
+        mint: 'SOL',
+        status: 'available',
+        price: 100,
+        observedAt: 1,
+        requestedAt: 1,
+        source: 'fixture',
+      },
+    ],
+    comments: [{ eventId: 'r', text: 'Receipt' }],
+    transactions: events.map((e) => ({ signature: e.signature, failed: false, events: [e] })),
+  } as unknown as Snapshot;
+  const result = mapSignificance(s, events);
+  assert.deepEqual([...result.large.keys()], ['p']);
+  assert.deepEqual([...result.returns.keys()], ['r']);
+  assert.deepEqual([...result.noted.keys()], ['r']);
+  assert.ok(result.visible.includes(burn));
+  assert.ok(
+    !result.moves.includes(burn) && !result.moves.includes(fee) && !result.visible.includes(hidden),
+  );
+  assert.deepEqual(
+    rankTransfers(s, [other, outgoing]).map((r) => [r.event.id, r.basis, r.usd]),
+    [
+      ['p', 'usd', 10000],
+      ['other', 'asset', null],
+    ],
   );
 });
 test('returns require a time-ordered, same-asset path and preserve both branches', () => {

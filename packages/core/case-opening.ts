@@ -27,6 +27,8 @@ export interface CaseOpening {
     decimals: number;
     symbol: string;
     kind: Event['kind'];
+    time?: number | null;
+    mint?: string;
   }[];
 }
 
@@ -83,9 +85,9 @@ export function caseOpening(s: Sample, total = s.transactions.length): CaseOpeni
       }
       if (!screenEvents([e], s.view).visible.length) continue;
       matched.set(e.id, e);
-      if (!wanted.size) break;
+      if (!wanted.size && matched.size === 12) break;
     }
-    if (matched.size && (!wanted.size || matched.size === wanted.size)) break;
+    if (wanted.size ? matched.size === wanted.size : matched.size === 12) break;
   }
   const events = wanted.size ? ids.flatMap((id) => matched.get(id) ?? []) : [...matched.values()];
   const byAddress = new Map<string, Label>();
@@ -116,6 +118,8 @@ export function caseOpening(s: Sample, total = s.transactions.length): CaseOpeni
         decimals: e.asset.decimals,
         symbol: e.asset.symbol,
         kind: e.kind,
+        time: e.time,
+        mint: e.asset.mint,
       };
     }),
   };

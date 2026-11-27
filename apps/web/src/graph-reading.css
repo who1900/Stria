@@ -130,6 +130,76 @@
 .edge-label[data-crowded='true'] {
   visibility: hidden;
 }
+.route-mark,
+.route-count {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  gap: 2px;
+}
+.route-mark {
+  margin-right: 3px;
+}
+.route-mark[data-map-mark='large'] {
+  color: var(--map-large);
+}
+.route-mark[data-map-mark='return'] {
+  color: var(--map-return);
+}
+.route-mark[data-map-mark='noted'] {
+  color: var(--map-noted);
+}
+.route-count {
+  margin-left: 4px;
+  color: var(--text);
+  border-inline-start: 1px solid var(--border);
+  padding-inline-start: 4px;
+  font-size: 10px;
+  font-weight: 600;
+}
+.route-category,
+.route-detail-signal,
+.route-breakdown {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.route-category {
+  justify-content: center;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 550;
+  font-size: 10px;
+  line-height: 1.4;
+}
+.route-category svg,
+.route-detail-signal svg {
+  flex: none;
+}
+.route-totals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  font-variant-numeric: tabular-nums;
+}
+.transfer-callout select {
+  max-width: 100%;
+  min-width: 0;
+}
+.route-breakdown {
+  font-size: 12px;
+  font-weight: 650;
+}
+.route-detail-signal {
+  font-size: 12px;
+}
+@media print {
+  .route-category,
+  .wallet-node[data-map-signal] .station {
+    print-color-adjust: exact;
+  }
+}
 .react-flow[data-distant='true'] .wallet-node > :not(.station) {
   visibility: hidden;
 }

@@ -1,0 +1,161 @@
+.map-discover {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.map-discover .discover-view {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+}
+.map-discover select {
+  width: 100%;
+}
+.discover-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.discover-shortcuts:empty {
+  display: none;
+}
+.discover-shortcuts button {
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+}
+.discover-shortcuts button[aria-pressed='true'] {
+  border-color: var(--muted);
+}
+.discover-shortcuts span {
+  display: inline-flex;
+}
+.map-discover p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.discover-scope,
+.discover-reason,
+.discover-movement small,
+.discover-recipient small,
+.discover-condition {
+  color: var(--muted);
+}
+.discover-scope strong {
+  color: var(--text);
+}
+.discover-context {
+  justify-self: start;
+}
+.discover-coverage {
+  font-size: 12px;
+  color: var(--muted);
+}
+.discover-coverage summary {
+  cursor: pointer;
+  line-height: 1.6;
+}
+.discover-coverage ul {
+  list-style: none;
+  padding: 0;
+  margin: 4px 0;
+}
+.discover-coverage li {
+  padding: 6px 0;
+  overflow-wrap: anywhere;
+}
+.discover-coverage li span {
+  display: block;
+}
+.discover-results,
+.discover-recipient ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.discover-recipient ul {
+  padding-left: 12px;
+  border-left: 1px solid var(--line);
+  margin: 10px 0 0 2px;
+}
+.discover-movement,
+.discover-recipient {
+  padding: 9px 0;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+.map-discover .discover-select {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 16px;
+  align-items: center;
+  gap: 8px;
+  min-height: 42px;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 3px 2px;
+  color: var(--text);
+  text-align: left;
+  font-size: 13px;
+}
+.map-discover .discover-select:hover,
+.map-discover .discover-select:focus-visible {
+  color: var(--accent);
+}
+.discover-select span {
+  overflow-wrap: anywhere;
+}
+.discover-select strong {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  word-break: break-word;
+}
+.discover-select svg {
+  color: var(--muted);
+}
+.discover-movement small,
+.discover-recipient small,
+.discover-reason {
+  display: block;
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.discover-reason {
+  margin: 0 0 3px;
+}
+.discover-signal {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.discover-movement a {
+  display: inline-flex;
+  gap: 2px;
+  align-items: center;
+}
+.discover-empty {
+  padding: 16px 0;
+  border-block: 1px solid var(--line);
+}
+.discover-more {
+  justify-self: start;
+}
+@media (max-width: 520px) {
+  .map-discover .discover-select {
+    grid-template-columns: minmax(0, 1fr) 16px;
+    gap: 2px 8px;
+    padding-block: 5px;
+  }
+  .discover-select strong {
+    grid-area: 2/1;
+    text-align: left;
+  }
+  .discover-select > svg {
+    grid-area: 1/2/3/3;
+  }
+}

@@ -96,10 +96,12 @@ export function OpeningCase({
   state,
   retry,
   back,
+  onChoose,
 }: {
   state: OpeningState;
   retry: () => void;
   back?: () => void;
+  onChoose?: (eventId: string) => void;
 }) {
   const { preview, loaded, error } = state;
   const [index, setIndex] = useState<number | undefined>();
@@ -108,6 +110,12 @@ export function OpeningCase({
     (preview?.movements.length ?? 1) - 1,
   );
   const movement = preview?.movements[current];
+  const select = (position: number) => {
+    const choice = preview?.movements[position];
+    if (!choice) return;
+    setIndex(position);
+    onChoose?.(choice.id);
+  };
   return (
     <main className="opening-case">
       {back && (
@@ -119,7 +127,11 @@ export function OpeningCase({
       {movement && preview && (
         <section className="opening-path" aria-label="Observed movement preview">
           <div className="opening-path-nav">
-            <strong>{preview.scope}</strong>
+            <strong>
+              {preview.scope === 'Recorded movement' && preview.movements.length > 1
+                ? 'Recorded movements'
+                : preview.scope}
+            </strong>
             {preview.movements.length > 1 && (
               <>
                 <button
@@ -127,7 +139,7 @@ export function OpeningCase({
                   className="icon"
                   aria-label="Previous preview movement"
                   disabled={current === 0}
-                  onClick={() => setIndex(current - 1)}
+                  onClick={() => select(current - 1)}
                 >
                   <ChevronLeft size={16} />
                 </button>
@@ -139,13 +151,31 @@ export function OpeningCase({
                   className="icon"
                   aria-label="Next preview movement"
                   disabled={current === preview.movements.length - 1}
-                  onClick={() => setIndex(current + 1)}
+                  onClick={() => select(current + 1)}
                 >
                   <ChevronRight size={16} />
                 </button>
               </>
             )}
           </div>
+          {preview.movements.length > 1 && (
+            <label className="opening-choice">
+              Open map at movement
+              <select
+                value={movement.id}
+                onChange={(e) =>
+                  select(preview.movements.findIndex((m) => m.id === e.target.value))
+                }
+              >
+                {preview.movements.map((m, i) => (
+                  <option key={m.id} value={m.id}>
+                    {i + 1}. {formatAmount(m.amount, m.decimals, m.decimals)} {m.symbol} →{' '}
+                    {m.targetLabel || short(m.target)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           {preview.scopeCount > preview.movements.length && (
             <p className="opening-sample">
               Previewing {preview.movements.length} of {preview.scopeCount.toLocaleString()} saved
@@ -159,7 +189,7 @@ export function OpeningCase({
               {movement.sourceLabel && <small>{short(movement.source)}</small>}
             </div>
             <div className="opening-edge">
-              <b>
+              <b title={movement.mint}>
                 {formatAmount(movement.amount, movement.decimals, movement.decimals)}{' '}
                 {movement.symbol}
               </b>
@@ -173,9 +203,28 @@ export function OpeningCase({
               {movement.targetLabel && <small>{short(movement.target)}</small>}
             </div>
           </div>
-          <a target="_blank" rel="noreferrer" href={'https://solscan.io/tx/' + movement.signature}>
-            View transaction ↗
-          </a>
+          <div className="opening-evidence">
+            <a
+              target="_blank"
+              rel="noreferrer"
+              href={'https://solscan.io/tx/' + movement.signature}
+            >
+              View transaction ↗
+            </a>
+            {movement.time != null && (
+              <time dateTime={new Date(movement.time * 1000).toISOString()}>
+                {new Date(movement.time * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC
+              </time>
+            )}
+            {onChoose &&
+              (index === undefined ? (
+                <button className="link" type="button" onClick={() => select(current)}>
+                  Select this transfer
+                </button>
+              ) : (
+                <span role="status">Selected for the map</span>
+              ))}
+          </div>
         </section>
       )}
       {preview && (

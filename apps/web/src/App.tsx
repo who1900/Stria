@@ -2,6 +2,9 @@ import { CompactSlot, useCompactLayout } from './CompactSlot';
 import { OpeningCase, readJournal, type OpeningState } from './CaseOpening';
 import type { CaseOpening } from '../../../packages/core/case-opening';
 import { Connections } from './Connections';
+import { MapDiscover } from './MapDiscover';
+import { MapHighlightCommands, MapSignalKey, MovementEvidence } from './MapSignalKey';
+import { mapSignals, type MapSignalKind } from '../../../packages/core/map-signals';
 import { swapProceedsAtAuthority } from '../../../packages/core/swap-proceeds';
 import { swapAccounts, swapLegs } from './swap-legs';
 import { usdValue } from '../../../packages/core/valuation';
@@ -261,6 +264,7 @@ function Inspector({
         t.signature === action?.signature,
     );
   const leg = e && tx ? swapLegs(tx).get(e.id) : undefined;
+  const signals = e ? mapSignals(s).get(e.id) : undefined;
   const swapAmount = (ids: string[]) =>
     tx?.events
       .filter((event) => ids.includes(event.id))
@@ -315,7 +319,7 @@ function Inspector({
               : e
                 ? e.kind === 'tip'
                   ? 'Jito tip'
-                  : 'Transfer'
+                  : (signals?.[0]?.label ?? 'Transfer')
                 : action
                   ? action.protocol
                   : tx
@@ -377,6 +381,7 @@ function Inspector({
                 <p className="muted">
                   {money(s, e)} <span className="subtle">at observation</span>
                 </p>
+                <MovementEvidence signals={signals} />
                 <TransferResult s={s} event={e} {...historyControls} />
                 {e.asset.mint !== 'SOL' && (
                   <section className="mint-identity">
@@ -826,6 +831,9 @@ export function App() {
     undoStack.current = [];
     redoStack.current = [];
   }, [s?.id]);
+  const [revealMovement, setRevealMovement] = useState<{ id: string }>();
+  const [highlightCategory, setHighlightCategory] = useState<MapSignalKind>();
+  const [previewMovement, setPreviewMovement] = useState<Event | null>(null);
   const [selection, setSelection] = useState(''),
     [modal, setModal] = useState(''),
     [recent, setRecent] = useState<any[]>([]),
@@ -911,6 +919,7 @@ export function App() {
     return id ? { id, loaded: 0 } : null;
   });
   const openingRequest = useRef<AbortController | null>(null);
+  const openingChoice = useRef<string | null>(null);
   const unfinished = useRef<{
     preview: CaseOpening;
     transactions: Snapshot['transactions'];
@@ -918,7 +927,10 @@ export function App() {
   const reload = useCallback(
     async (id: string, retry = false) => {
       openingRequest.current?.abort();
-      if (!retry) unfinished.current = null;
+      if (!retry) {
+        unfinished.current = null;
+        openingChoice.current = null;
+      }
       const controller = new AbortController();
       openingRequest.current = controller;
       const { signal } = controller;
@@ -952,7 +964,10 @@ export function App() {
         );
         signal.throwIfAborted();
         setS(snapshot);
-        setStep(initialEvidenceStep(snapshot));
+        const chosenId = openingChoice.current;
+        const chosenIndex = chosenId ? eventList(snapshot).findIndex((e) => e.id === chosenId) : -1;
+        setStep(chosenIndex >= 0 ? chosenIndex : initialEvidenceStep(snapshot));
+        setRevealMovement(chosenId && chosenIndex >= 0 ? { id: chosenId } : undefined);
         setProgress(1);
         setSelection('');
         setDirty(false);
@@ -1243,7 +1258,12 @@ export function App() {
       )
     ) {
       const index =
-        (p.showContext !== undefined || p.showFocusContext !== undefined) && s && events[step]
+        (p.showContext !== undefined ||
+          p.showFocusContext !== undefined ||
+          p.showFees !== undefined ||
+          p.hideTips !== undefined) &&
+        s &&
+        events[step]
           ? eventList({ ...s, view: { ...s.view, ...p } }).findIndex(
               (e) => e.id === events[step].id,
             )
@@ -1252,7 +1272,7 @@ export function App() {
       setProgress(index >= 0 ? 1 : 0);
       setPlaying(false);
     }
-    setDirty(true);
+    if (!readonly) setDirty(true);
   };
   function boardChange(p: Partial<Snapshot['view']>) {
     if (!s || readonly) return;
@@ -1503,6 +1523,10 @@ export function App() {
   const proceedsAddress =
     routed?.owner ?? (proceedsOwners.size === 1 ? [...proceedsOwners][0] : undefined);
   const walletOverview = !!s?.view.walletAddress && !s.rootEventId && !s.view.focusEvents?.length;
+  const walletFeeCount = useMemo(
+    () => (walletOverview && s?.view.showFees ? events.filter((e) => e.kind === 'fee').length : 0),
+    [events, walletOverview, s?.view.showFees],
+  );
   const [walletPageSize, setWalletPageSize] = useState(20);
   const walletWindow = s ? walletWindowFor(s) : undefined;
   const originEvent = useMemo(
@@ -1519,6 +1543,7 @@ export function App() {
     [walletOverview, s],
   );
   const current = events[step],
+    caption = previewMovement ?? current,
     activeJob = jobs.find((j) => ['queued', 'running'].includes(j.state)),
     latestJob = jobs[0];
   const selectedPath = useMemo(
@@ -1689,6 +1714,9 @@ export function App() {
         <OpeningCase
           key={opening.id}
           state={opening}
+          onChoose={(id) => {
+            openingChoice.current = id;
+          }}
           back={
             s
               ? () => {
@@ -1793,6 +1821,14 @@ export function App() {
               )}
               {dirty && <span className="revision">Unsaved changes</span>}
             </div>
+            <MapHighlightCommands
+              snapshot={s}
+              events={events}
+              open={(kind) => {
+                setHighlightCategory(kind);
+                setModal('highlights');
+              }}
+            />
             {compact && (
               <button className="compact-tools-trigger" onClick={() => setModal('mapTools')}>
                 <Settings2 size={17} /> Tools
@@ -1917,7 +1953,12 @@ export function App() {
             <section className="wallet-scope" aria-label="Wallet activity">
               <div aria-live="polite">
                 <strong>
-                  {events.length} {events.length === 1 ? 'transfer' : 'transfers'} shown
+                  {events.length - walletFeeCount}{' '}
+                  {events.length - walletFeeCount === 1 ? 'transfer' : 'transfers'} shown
+                  {walletFeeCount > 0 &&
+                    ' · ' +
+                      walletFeeCount +
+                      (walletFeeCount === 1 ? ' network fee' : ' network fees')}
                 </strong>
                 <span>
                   {walletWindow.fromTime !== undefined && walletWindow.toTime !== undefined
@@ -2050,6 +2091,8 @@ export function App() {
                     compactDetail={compact ? mapDetail : undefined}
                     compactDock={compact ? mapDock : undefined}
                     snapshot={s}
+                    revealMovement={revealMovement}
+                    onPreviewMovement={setPreviewMovement}
                     step={step}
                     progress={motion ? progress : 1}
                     onSelect={select}
@@ -2452,35 +2495,38 @@ export function App() {
                   </div>
                 )}
                 {compact && <div className="mobile-map-detail" ref={setMapDetail} />}
-                {current && !selection && (!walletOverview || replayOpen) && (
-                  <aside className="transfer-caption" aria-label="Current movement">
-                    <button
-                      className="caption-inspect"
-                      onClick={() => setSelection(current.id)}
-                      title="Inspect this transfer"
-                    >
-                      <span>
-                        {short(current.sourceOwner ?? current.source)} →{' '}
-                        {short(current.targetOwner ?? current.target)}
-                      </span>
-                      <strong>
-                        <small>
-                          {current.kind === 'transfer' ? 'Total transferred' : current.kind}
-                        </small>{' '}
-                        {formatAmount(
-                          current.amount,
-                          current.asset.decimals,
-                          current.asset.decimals,
-                        )}{' '}
-                        {current.asset.symbol}
-                      </strong>
-                      {compact && selectedPath && (
-                        <CurrentPathLine s={s} event={current} path={selectedPath} />
-                      )}
-                    </button>
-                    <TransferResult s={s} event={current} {...historyControls} />
-                  </aside>
-                )}
+                {caption &&
+                  !selection &&
+                  (!walletOverview || replayOpen) &&
+                  !(compact && previewMovement) && (
+                    <aside className="transfer-caption" aria-label="Current movement">
+                      <button
+                        className="caption-inspect"
+                        onClick={() => setSelection(caption.id)}
+                        title="Inspect this transfer"
+                      >
+                        <span>
+                          {short(caption.sourceOwner ?? caption.source)} →{' '}
+                          {short(caption.targetOwner ?? caption.target)}
+                        </span>
+                        <strong>
+                          <small>
+                            {caption.kind === 'transfer' ? 'Total transferred' : caption.kind}
+                          </small>{' '}
+                          {formatAmount(
+                            caption.amount,
+                            caption.asset.decimals,
+                            caption.asset.decimals,
+                          )}{' '}
+                          {caption.asset.symbol}
+                        </strong>
+                        {compact && selectedPath && (
+                          <CurrentPathLine s={s} event={caption} path={selectedPath} />
+                        )}
+                      </button>
+                      <TransferResult s={s} event={caption} {...historyControls} />
+                    </aside>
+                  )}
                 {selection && (
                   <Inspector
                     s={s}
@@ -2562,6 +2608,7 @@ export function App() {
             (
               {
                 mapTools: 'Investigation tools',
+                highlights: 'Map highlights',
                 connections: 'Find connection',
                 period: 'Open wallet activity by date',
                 curate: 'Transactions hidden from this view',
@@ -2618,6 +2665,32 @@ export function App() {
                 <div ref={setMapTools} />
               </section>
             </div>
+          )}
+          {modal === 'highlights' && s && (
+            <MapDiscover
+              snapshot={s}
+              events={events}
+              initialCategory={highlightCategory}
+              onToggleContext={
+                s.view.focusEvents?.length || s.view.connectionPath?.length
+                  ? () => setView({ showFocusContext: !s.view.showFocusContext })
+                  : s.rootEventId
+                    ? () => setView({ showContext: !s.view.showContext })
+                    : undefined
+              }
+              onChoose={(id) => {
+                const index = events.findIndex((event) => event.id === id);
+                if (index < 0) return;
+                if (showSales) setSaleView({ id: s.id, open: false });
+                if (showPool) setPoolView({ id: s.id, open: false });
+                setPlaying(false);
+                setStep(index);
+                setProgress(1);
+                setSelection(id);
+                setRevealMovement({ id });
+                setModal('');
+              }}
+            />
           )}
           {modal === 'connections' && (
             <Connections
@@ -3216,6 +3289,7 @@ export function App() {
           )}
           {modal === 'legend' && (
             <div className="graph-legend">
+              <MapSignalKey />
               <h3>Transfers</h3>
               <dl>
                 <dt className="legend-arrow">→</dt>
@@ -3386,6 +3460,18 @@ export function App() {
                 </select>
               </label>
               <label className="switch">
+                Show small transfer and fee labels
+                <input
+                  type="checkbox"
+                  checked={!!s.view.showNoiseLabels}
+                  onChange={(e) => setView({ showNoiseLabels: e.target.checked })}
+                />
+              </label>
+              <small className="muted">
+                Ordinary routes below $1 in total have quieter labels. Without a price, only native
+                charges totalling up to 0.000005 SOL qualify. Select a line to see its amount.
+              </small>
+              <label className="switch">
                 Show network fees
                 <input
                   type="checkbox"
@@ -3491,6 +3577,7 @@ export function App() {
                     aggregateHours: 0,
                     hideTips: false,
                     showFees: false,
+                    showNoiseLabels: false,
                     focusEvents: [],
                   })
                 }

@@ -20,6 +20,21 @@ export interface Asset {
   symbolSource?: string;
 }
 export interface Event {
+  /** Instruction evidence for this individual movement. Never inferred from the signer count. */
+  movementEvidence?: {
+    role:
+      | 'collateral-deposit'
+      | 'collateral-withdraw'
+      | 'lending-borrow'
+      | 'lending-repay'
+      | 'multisig-execution'
+      | 'staking-deposit';
+    instruction: string;
+    path: string;
+    source: string;
+    address?: string;
+    multisigConfig?: string;
+  }[];
   id: string;
   signature: string;
   slot: number;
@@ -70,6 +85,7 @@ export interface Action {
   swap?: { input: string[]; output: string[]; owner: string };
 }
 export interface NormalizedTransaction {
+  movementDecoderVersion?: number;
   initializedMints?: string[];
   instructionPrograms?: string[];
   evidenceId?: string;
@@ -161,6 +177,7 @@ export interface ViewSettings {
   showUnpriced?: boolean;
   aggregateHours?: number;
   showFees?: boolean;
+  showNoiseLabels?: boolean;
   hideTips?: boolean;
   hiddenTransactions?: string[];
   contextEventIds?: string[];

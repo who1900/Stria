@@ -1,0 +1,96 @@
+:root {
+  --map-exchange: #64d8a3;
+  --map-swap: #bea4ff;
+  --map-bridge: #79b6ff;
+  --map-collateral: #f4c879;
+  --map-lending: #dfaa86;
+  --map-multisig: #f09bc8;
+  --map-staking: #73cfce;
+  --map-service: #b6c1d3;
+  --map-risk: #ff9499;
+  --map-large: #ebcc7a;
+  --map-noted: #b5c3dc;
+  --map-return: #79cbc4;
+}
+:root[data-theme='light'] {
+  --map-exchange: #176544;
+  --map-swap: #7145a3;
+  --map-bridge: #1c61a3;
+  --map-collateral: #845907;
+  --map-lending: #88542e;
+  --map-multisig: #973f70;
+  --map-staking: #11696e;
+  --map-service: #536375;
+  --map-risk: #a83147;
+  --map-large: #775d10;
+  --map-noted: #4d6282;
+  --map-return: #176b62;
+}
+.map-highlight-commands {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  margin-right: auto;
+}
+.workspace-bar .map-category-shortcut {
+  display: none;
+  align-items: center;
+  gap: 4px;
+  padding-inline: 4px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+@media (min-width: 1380px) {
+  .workspace-bar .map-category-shortcut {
+    display: inline-flex;
+  }
+}
+@media (max-width: 1510px) {
+  .map-category-shortcut span {
+    display: none;
+  }
+}
+.workspace-bar .map-highlights-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 6px;
+  padding-inline: 10px;
+  font-weight: 550;
+  font-size: 13px;
+}
+.movement-evidence {
+  margin-block: 12px 18px;
+  border-block: 1px solid var(--border);
+}
+.movement-evidence-item {
+  padding: 10px 0;
+}
+.movement-evidence-item + .movement-evidence-item {
+  border-top: 1px solid var(--border);
+}
+.movement-evidence-item strong {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+}
+.movement-evidence-item p {
+  margin: 5px 0;
+  font-size: 12px;
+}
+.movement-evidence-item a,
+.movement-evidence-item small {
+  font-size: 12px;
+}
+@media (max-width: 800px) {
+  .map-highlight-commands {
+    margin: 0;
+  }
+  .workspace-bar .map-highlights-trigger {
+    min-height: 44px;
+    margin: 0;
+  }
+}
