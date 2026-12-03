@@ -14,7 +14,7 @@ function fills(raw: any) {
     .filter((a) => propVenues.has(a.program) && a.poolSwap)
     .map((a) => {
       const f = a.poolSwap!;
-      assert.equal(f.inferred, true);
+      assert.equal(!!f.inferred, !['Deriverse', 'Hadron'].includes(a.protocol));
       return [a.protocol, f.pool, amounts.get(f.input), amounts.get(f.output), f.fees?.length ?? 0];
     });
 }
@@ -29,6 +29,45 @@ test('Observed markets use pair state, actual direction (including payout first)
     ['1DEX', 'DbuvwPuLvH8uy2B1sKuu18aCd2QpCvfZdfDtdRZztBd2', '2079560', '30296399', 2],
     ['Hadron', 'HceK1ayymRvvsges4jToufX5biuK7Nu2cmg8mSPzQ6q8', '27021', '10332742', 1],
   ]);
+});
+
+test('Official Deriverse and Hadron layouts bind both token programs, encoded quantities and minimum output', () => {
+  for (const [protocol, raw] of [
+    ['Deriverse', fixtures[2]],
+    ['Hadron', fixtures[3]],
+  ] as const) {
+    const decode = (t: any) =>
+      normalize(t, reg.programs, reg.tips).actions.find(
+        (a) => a.protocol === protocol && a.poolSwap,
+      );
+    const a = decode(raw)!;
+    assert.equal(a.args.amount, protocol === 'Deriverse' ? '6140680' : '27022');
+    assert.ok(
+      a.source.includes(
+        protocol === 'Deriverse' ? 'deriverse/jupiter-deriverse' : 'idl.solana.com',
+      ),
+    );
+    for (const mutation of ['min', 'side', 'program', 'shape']) {
+      const copy = structuredClone(raw);
+      const ix = copy.meta.innerInstructions
+        .flatMap((g: any) => g.instructions)
+        .find((i: any) => i.programId === a.program);
+      const b = Buffer.from(bs58.decode(ix.data));
+      if (mutation === 'min') b.writeBigInt64LE(999999999999n, protocol === 'Deriverse' ? 24 : 10);
+      if (mutation === 'side') b[1] ^= 1;
+      if (mutation === 'program') {
+        if (protocol === 'Deriverse')
+          ix.accounts[13] = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
+        else ix.accounts[0] = ix.accounts[1];
+      }
+      if (mutation === 'shape') {
+        if (protocol === 'Deriverse') ix.accounts.push(ix.accounts[0]);
+        else b[26] = 255;
+      }
+      ix.data = bs58.encode(b);
+      assert.equal(decode(copy), undefined, protocol + ' ' + mutation);
+    }
+  }
 });
 
 test('Reject inconsistent mint, authority, encoded input and gross fee evidence independently', () => {

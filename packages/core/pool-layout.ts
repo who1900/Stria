@@ -10,6 +10,8 @@ export type Leg = {
 };
 export type Layout = {
   instruction: string;
+  args?: Record<string, unknown>;
+  source?: string;
   user: string;
   legs: Leg[][];
   feeTargets?: string[];
@@ -20,6 +22,7 @@ export type Layout = {
     output: Event,
     events: Event[],
     authority: string | undefined,
+    inputAuthority?: string,
   ) => boolean;
 };
 export function bindAccounts(a: string[]) {

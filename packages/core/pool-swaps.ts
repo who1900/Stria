@@ -1,3 +1,4 @@
+import { officialClmm, officialClmmSources } from './official-clmm.js';
 import { bindAccounts, type Leg, type Layout } from './pool-layout.js';
 import bs58 from 'bs58';
 import { decodeSanctum, isSanctum } from './sanctum.js';
@@ -36,25 +37,21 @@ const quantum = 'QuaNtZsgYRe5Z9Bk4LZ4cTD9tbkVoyCNf1R2BN9bBDv';
 const solfi = 'SV2EYYJyRz2YhfXwXnhNAevDEui5Q6yrfyo13WtupPF';
 const fusion = 'fUSioN9YKKSa3CUC2YUc4tPkHJ5Y6XW1yz8y6F7qWz9';
 const dlmmPro = 'dPro1D5wiqnGMH8vMDG23jh35btTHoWdyqXjqkqxe8n';
-// Observed instruction layouts, without a pinned protocol IDL. In sampled
-// program-owned market accounts the two 32-byte vault addresses start at
-// offsets 137 (PancakeSwap and Byreal), 144 (GoonFi), 64 (Quantum), 120
-// (SolFi), and 75 (Fusion). BisonFi was corroborated by its vault authorities.
-// These sample checks cannot prove historical account state. Require both
-// authorities, the output signer and the encoded amount in each transaction.
-const empirical = new Set([bison, pancake, byreal, goon, quantum, solfi, fusion]);
+// Observed vault layouts. Verify both authorities and the encoded debit, but
+// keep the pool mapping explicitly inferred without a protocol schema.
+const empirical = new Set([bison, goon, quantum, solfi]);
 const saber = 'SSwpkEEcbUqx4vtoEByFjSkhKdCT862DNVb52nZg1UZ';
 const gh = 'https://github.com/';
 const venues = new Map<string, [string, string]>([
   ...propVenues,
   ...otherVenues,
   [bison, ['BisonFi', '']],
-  [pancake, ['PancakeSwap CLMM', '']],
-  [byreal, ['Byreal', '']],
+  [pancake, ['PancakeSwap CLMM', officialClmmSources.get(pancake)!]],
+  [byreal, ['Byreal', officialClmmSources.get(byreal)!]],
   [goon, ['GoonFi V2', '']],
   [quantum, ['Quantum', '']],
   [solfi, ['SolFi V2', '']],
-  [fusion, ['DefiTuna Fusion', '']],
+  [fusion, ['DefiTuna Fusion', officialClmmSources.get(fusion)!]],
   [dlmmPro, ['Meteora DLMM Pro', 'MeteoraAg/dlmm-pro-sdk/blob/main/commons/idls/dlmm_pro.json']],
   [amm, ['Raydium AMM v4', 'raydium-io/raydium-amm/blob/master/program/src/instruction.rs']],
   [cpmm, ['Raydium CPMM', 'raydium-io/raydium-idl/tree/master/raydium_cpmm']],
@@ -88,7 +85,7 @@ const venues = new Map<string, [string, string]>([
     ['Saber StableSwap', 'saber-hq/stable-swap/blob/master/stable-swap-client/src/instruction.rs'],
   ],
 ]);
-const version = 6;
+const version = 7;
 export const isPoolProgram = (program: string) => venues.has(program);
 export function needsPoolSwaps(tx: NormalizedTransaction) {
   if (tx.failed || (tx.poolDecoderVersion ?? 0) >= version) return false;
@@ -143,6 +140,7 @@ const ammNames: Record<number, string> = {
 function layout(program: string, data: string, a: string[]): Layout | undefined {
   const bytes = bs58.decode(data),
     n = a.length;
+  if (officialClmmSources.has(program)) return officialClmm(program, bytes, a);
   if (propVenues.has(program)) return propLayout(program, bytes, a);
   if (otherVenues.has(program)) return otherLayout(program, bytes, a);
   const leg = bindAccounts(a);
@@ -210,27 +208,10 @@ function layout(program: string, data: string, a: string[]): Layout | undefined 
     };
   }
   const tag = Array.from(bytes.slice(0, 8), (v) => v.toString(16).padStart(2, '0')).join('');
-  const instruction = program === byreal && tag === 'e52ed584692828e4' ? 'swap_v2' : tags[tag];
+  const instruction = tags[tag];
   if (!instruction) return;
   if (program === dlmmPro && instruction === 'swap')
     return { instruction, user: a[11], legs: [either(0, 5, 3, 4, 6, 8, 9)], feeTargets: [a[7]] };
-  if (program === fusion && instruction === 'swap' && bytes.length === 49 && bytes[40] === 1)
-    return {
-      instruction,
-      user: a[3],
-      legs: [[leg(4, 7, 9, 10, 8, 5, 6), leg(4, 8, 10, 9, 7, 6, 5)]],
-    };
-  if (
-    (program === pancake || program === byreal) &&
-    bytes.length === 41 &&
-    bytes[40] <= 1 &&
-    (instruction === 'swap_v2' || (program === pancake && instruction === 'swap'))
-  )
-    return {
-      instruction,
-      user: a[0],
-      legs: [[instruction === 'swap' ? leg(2, 3, 5, 6, 4) : leg(2, 3, 5, 6, 4, 11, 12)]],
-    };
   if (program === cpmm && ['swap_base_input', 'swap_base_output'].includes(instruction))
     return { instruction, user: a[0], legs: [[leg(3, 4, 6, 7, 5, 10, 11)]] };
   if (program === clmm && ['swap', 'swap_v2'].includes(instruction))
@@ -358,9 +339,15 @@ function makeAction(signature: string, path: string, program: string, l: Layout)
       vault_a: leg.into,
       vault_b: leg.out,
     },
-    args: {},
+    args: l.args ?? {},
     eventIds: [],
-    source: source ? gh + source : 'https://solscan.io/tx/' + signature,
+    source:
+      l.source ??
+      (source
+        ? source.startsWith('https://')
+          ? source
+          : gh + source
+        : 'https://solscan.io/tx/' + signature),
   };
 }
 
@@ -376,6 +363,7 @@ export function fixedPoolAction(
   if (
     !isPoolProgram(program) ||
     empirical.has(program) ||
+    officialClmmSources.has(program) ||
     propVenues.has(program) ||
     otherVenues.has(program)
   )
@@ -567,22 +555,23 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
         const fill = fills[0][0]!;
         const input = events.find((e) => e.id === fill.input)!;
         const output = events.find((e) => e.id === fill.output)!;
-        const info = instructions[Number(output.path.split('.')[1])]?.parsed?.info;
-        if (!l.validate?.(input, output, events, info?.authority ?? info?.multisigAuthority))
-          continue;
+        const authority = (e: Event) => {
+          const info = instructions[Number(e.path.split('.')[1])]?.parsed?.info;
+          return info?.authority ?? info?.multisigAuthority;
+        };
+        if (!l.validate?.(input, output, events, authority(output), authority(input))) continue;
         if (l.inferred) fill.inferred = true;
       }
       if (empirical.has(p)) {
         const bytes = bs58.decode(ix.data);
         const fill = fills[0][0]!;
-        const exactOut = (p === pancake || p === byreal) && bytes[40] === 0;
-        const offset = p === goon ? 2 : [pancake, byreal, fusion].includes(p) ? 8 : 1;
+        const offset = p === goon ? 2 : 1;
         const amount = new DataView(bytes.buffer, bytes.byteOffset).getBigUint64(offset, true);
         if (
           events.length !== 2 ||
           events[0].id !== fill.input ||
           events[1].id !== fill.output ||
-          BigInt(events[exactOut ? 1 : 0].amount) !== amount ||
+          BigInt(events[0].amount) !== amount ||
           instructions[Number(events[1].path.split('.')[1])]?.parsed?.info?.authority !== fill.pool
         )
           continue;
@@ -596,7 +585,15 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
       if (j >= 0) action.innerEnd = end;
       if (fills.length === 1) {
         action.poolSwap = fills[0][0];
-        if (p === amm && !action.accounts.pool_state)
+        if (officialClmmSources.has(p) || propVenues.has(p) || otherVenues.has(p)) {
+          // Refresh the old inferred label and source only after the new layout
+          // passed validation. Preserve IDs, accounting links and annotations.
+          const matched = makeAction(tx.signature, path, p, l);
+          action.source = matched.source;
+          action.instruction = matched.instruction;
+          Object.assign(action.args, matched.args);
+          Object.assign(action.accounts, matched.accounts);
+        } else if (p === amm && !action.accounts.pool_state)
           action.accounts = makeAction(tx.signature, path, p, l).accounts;
       } else {
         // One Orca instruction can execute two pools. Preserve the original

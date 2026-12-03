@@ -26,8 +26,8 @@ test('Additional venues bind their observed vault transfers and disclose empiric
     assert.equal(fill?.pool, pool, protocol);
     assert.equal(tx.events.find((e) => e.id === fill?.input)?.path, input);
     assert.equal(tx.events.find((e) => e.id === fill?.output)?.path, output);
-    assert.equal(!!fill?.inferred, protocol !== 'Meteora DLMM Pro');
-    if (!fill?.inferred) continue;
+    assert.equal(!!fill?.inferred, ['SolFi V2', 'GoonFi V2', 'Quantum'].includes(protocol));
+    if (protocol === 'Meteora DLMM Pro') continue;
     // Keeping account positions and balances intact cannot compensate for
     // missing proof that the market authority authorized the outbound transfer.
     const [outer, inner] = output.split('.').map(Number);

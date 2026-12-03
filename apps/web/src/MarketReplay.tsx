@@ -13,6 +13,7 @@ import { needsPoolSwaps } from '../../../packages/core/pool-swaps';
 import { isOrderBook } from '../../../packages/core/other-markets';
 import {
   marketRoutes,
+  jupiterComparison,
   nonPoolReasons,
   type MarketLeg,
   type MarketRoute,
@@ -356,6 +357,7 @@ function Execution({
         <span>{address}</span>
         <ExternalLink size={13} />
       </a>
+      <ExecutionEvidence tx={tx} leg={leg} route={route} />
       {settlement?.retained && (
         <small>
           Retained by the router · {amount(output, settlement.retained.amount)} in{' '}
@@ -379,7 +381,9 @@ function Execution({
         <>
           <div className="mr-rate">
             {settlement && fees.length > 0 && (
-              <small>{redeem ? 'Per token burned' : rfq ? 'Maker rate' : 'Staking rate'}</small>
+              <small className="mr-rate-caption">
+                {redeem ? 'Per token burned' : rfq ? 'Maker rate' : 'Staking rate'}
+              </small>
             )}
             <strong>{price(fill)}</strong> {quote.asset.symbol} per {base.asset.symbol}
           </div>
@@ -405,6 +409,133 @@ function Execution({
         </>
       )}
     </>
+  );
+}
+
+function ExecutionEvidence({
+  tx,
+  leg,
+  route,
+}: {
+  tx: NormalizedTransaction;
+  leg: MarketLeg;
+  route: MarketRoute;
+}) {
+  const { action, input, output } = leg,
+    swap = action.poolSwap,
+    e = swap.jupiterEvent;
+  const result = jupiterComparison(tx, leg);
+  const text = {
+    exact: 'Both amounts match the token transfers.',
+    native: 'Amounts match with SOL represented as WSOL by Jupiter.',
+    fees: 'Amounts reconcile after the itemized fees or rebate.',
+    'quote-budget':
+      'Jupiter reports the RFQ input budget. The maker received the executed amount above.',
+    'different-amounts':
+      'Router amounts differ from the venue transfers. Check the individual debits.',
+    'different-mints': 'Jupiter reports different mints. Check the original instruction.',
+    absent: 'No matching Jupiter execution event.',
+  }[result];
+  const conflict = result.startsWith('different-');
+  const inferred = !!swap.inferred;
+  const label = inferred
+    ? swap.settlement
+      ? 'Inferred settlement layout'
+      : 'Inferred pool layout'
+    : 'Instruction schema';
+  return (
+    <div className="mr-evidence">
+      {inferred ? (
+        <small className="mr-warning">
+          {label} ·{' '}
+          <a {...external} href={'https://solscan.io/tx/' + tx.signature}>
+            Check accounts ↗
+          </a>
+        </small>
+      ) : (
+        action.source?.startsWith('https://') && (
+          <small>
+            <a {...external} href={action.source}>
+              {label} ↗
+            </a>{' '}
+            · {action.instruction}
+          </small>
+        )
+      )}
+      {!e && route.router?.protocol === 'Jupiter' && (
+        <small>Jupiter amounts could not be checked for this stage.</small>
+      )}
+      {e && (
+        <details open={conflict || undefined}>
+          <summary className={conflict ? 'mr-warning' : undefined}>
+            {
+              {
+                exact: 'Jupiter amounts match',
+                native: 'Jupiter amounts match · SOL / WSOL',
+                fees: 'Jupiter amounts reconcile with fees',
+                'quote-budget': 'Jupiter reports the quote budget',
+                'different-amounts': 'Jupiter amounts differ',
+                'different-mints': 'Jupiter mints differ',
+                absent: '',
+              }[result]
+            }
+          </summary>
+          <small>
+            {text}{' '}
+            {inferred &&
+              'The event names the program. The pool or settlement account remains inferred.'}
+          </small>
+          <small>
+            Jupiter reported{' '}
+            {result === 'different-mints'
+              ? e.inputAmount +
+                ' raw ' +
+                e.inputMint +
+                ' → ' +
+                e.outputAmount +
+                ' raw ' +
+                e.outputMint
+              : amount(input, e.inputAmount) + ' → ' + amount(output, e.outputAmount)}
+          </small>
+          {result === 'different-amounts' &&
+            (
+              [
+                [input, e.inputAmount],
+                [output, e.outputAmount],
+              ] as const
+            ).map(([transfer, reported]) => {
+              const delta = BigInt(reported) - BigInt(transfer.amount);
+              return (
+                delta !== 0n && (
+                  <small key={transfer.id}>
+                    Jupiter reports {amount(transfer, String(delta < 0n ? -delta : delta))}{' '}
+                    {delta > 0n ? 'more' : 'less'} than the{' '}
+                    {transfer === input ? 'input' : 'output'} transfer.
+                  </small>
+                )
+              );
+            })}
+          <small>
+            Executed by{' '}
+            <a {...external} href={'https://solscan.io/account/' + action.program}>
+              {venueName(action)} ↗
+            </a>{' '}
+            · Jupiter adapter {e.variant}
+          </small>
+          <small>
+            <a {...external} href={'https://solscan.io/tx/' + tx.signature}>
+              Event {e.path} · entry {e.index + 1} ↗
+            </a>
+            {' · '}
+            {route.router?.source && (
+              <a {...external} href={route.router.source}>
+                Jupiter IDL ↗
+              </a>
+            )}
+          </small>
+        </details>
+      )}
+    </div>
   );
 }
 
@@ -755,12 +886,6 @@ export function MarketReplay({
           })}
         </nav>
       )}
-      {leg.action.poolSwap.inferred && (
-        <p className="mr-warning">
-          Market identified using an account layout inferred from on-chain trades. Check the linked
-          instruction and vault transfers.
-        </p>
-      )}
       {route.warnings.map((w) => (
         <p key={w} className="mr-warning">
           {w}
@@ -768,7 +893,9 @@ export function MarketReplay({
       ))}
       {verified.warnings
         .filter((w) =>
-          /^(Inferred rent refund|Trace origin adjusted|Token-2022 fee schedules)/.test(w),
+          /^(Inferred rent refund|Trace origin adjusted|Token-2022 fee schedules|Jupiter [\d.]+ · Cannot verify)/.test(
+            w,
+          ),
         )
         .map((w) => (
           <p key={w} className="mr-warning">

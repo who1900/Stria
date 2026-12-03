@@ -89,6 +89,16 @@ export interface Action {
     output: string;
     fees?: string[];
     hostRebate?: string;
+    /** Router evidence confirms execution quantities independently of the venue pool layout. */
+    jupiterEvent?: {
+      path: string;
+      index: number;
+      variant: string;
+      inputMint: string;
+      outputMint: string;
+      inputAmount: string;
+      outputAmount: string;
+    };
     inferred?: boolean;
   } & (
     | { pool: string; settlement?: never }

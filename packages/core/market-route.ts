@@ -16,6 +16,44 @@ export interface MarketLeg {
   onward: MarketMovement[];
   receipts: Event[];
 }
+// Compare the router's own execution record to the venue transfers at display
+// time. Token-2022 schedules may split a gross transfer after initial decoding.
+export function jupiterComparison(tx: NormalizedTransaction, leg: MarketLeg) {
+  const { action, input, output } = leg,
+    swap = action.poolSwap,
+    e = swap.jupiterEvent;
+  if (!e) return 'absent';
+  const native = (mint: string) => (mint === SOL.mint ? WSOL : mint);
+  if (
+    native(e.inputMint) !== native(input.asset.mint) ||
+    native(e.outputMint) !== native(output.asset.mint)
+  )
+    return 'different-mints';
+  if (e.inputAmount === input.amount && e.outputAmount === output.amount)
+    return e.inputMint === input.asset.mint && e.outputMint === output.asset.mint
+      ? 'exact'
+      : 'native';
+  let debit = BigInt(input.amount),
+    credit = BigInt(output.amount);
+  for (const fee of tx.events) {
+    if (!swap.fees?.includes(fee.id)) continue;
+    if (fee.source === input.source && fee.asset.mint === input.asset.mint)
+      debit += BigInt(fee.amount);
+    if (fee.id === swap.hostRebate && fee.asset.mint === output.asset.mint)
+      credit += BigInt(fee.amount);
+    if (fee.source === output.target && fee.asset.mint === output.asset.mint)
+      credit -= BigInt(fee.amount);
+  }
+  if (String(debit) === e.inputAmount && String(credit) === e.outputAmount) return 'fees';
+  if (
+    swap.settlement?.kind === 'rfq' &&
+    action.args.inputBudget === e.inputAmount &&
+    output.amount === e.outputAmount
+  )
+    return 'quote-budget';
+  return 'different-amounts';
+}
+
 export interface MarketRoute {
   router?: Action;
   legs: MarketLeg[];

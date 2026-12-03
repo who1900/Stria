@@ -275,3 +275,21 @@
 .mr-proceeds .secondary {
   margin-top: 9px;
 }
+
+.mr-evidence {
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.mr-evidence summary {
+  cursor: pointer;
+  font-size: 0.8rem;
+}
+.mr-evidence details small {
+  display: block;
+  margin-top: 5px;
+}
+
+.mr-rate-caption {
+  display: block;
+}

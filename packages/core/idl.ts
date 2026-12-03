@@ -20,6 +20,7 @@ class Reader {
   constructor(
     public bytes: Uint8Array,
     public types: any[],
+    private strict = false,
   ) {}
   take(n: number) {
     if (!Number.isSafeInteger(n) || n < 0 || n > 1_000_000 || this.pos + n > this.bytes.length)
@@ -31,11 +32,16 @@ class Reader {
   uint(n: number) {
     return [...this.take(n)].reverse().reduce((a, b) => (a << 8n) + BigInt(b), 0n);
   }
+  flag() {
+    const n = this.uint(1);
+    if (this.strict && n > 1n) throw new Error('Invalid Borsh flag');
+    return n !== 0n;
+  }
   read(t: any): any {
     if (!t) throw new Error('Missing IDL type');
     if (typeof t === 'string') {
       if (t === 'pubkey' || t === 'publicKey') return bs58.encode(this.take(32));
-      if (t === 'bool') return this.uint(1) !== 0n;
+      if (t === 'bool') return this.flag();
       if (t === 'string') return new TextDecoder().decode(this.take(Number(this.uint(4))));
       if (t === 'bytes') return Array.from(this.take(Number(this.uint(4))));
       if (/^u(8|16|32|64|128|256)$/.test(t)) return this.uint(Number(t.slice(1)) / 8).toString();
@@ -46,7 +52,7 @@ class Reader {
       }
       throw new Error(`Unsupported IDL type ${t}`);
     }
-    if (t.option !== undefined) return this.uint(1) === 0n ? null : this.read(t.option);
+    if (t.option !== undefined) return this.flag() ? this.read(t.option) : null;
     if (t.array) {
       const n = Number(t.array[1]);
       if (n > 1024) throw new Error('Array too large');
@@ -74,6 +80,13 @@ class Reader {
     }
     throw new Error('Unsupported IDL layout');
   }
+}
+// Unlike best-effort inspection, evidence checks require a complete Borsh record.
+export function exactFields(bytes: Uint8Array, types: any[], fields: any[]) {
+  const reader = new Reader(bytes, types, true);
+  const args = reader.read({ kind: 'struct', fields });
+  if (reader.pos !== bytes.length) throw new Error('Trailing instruction bytes');
+  return args;
 }
 const eventTag = [228, 69, 165, 46, 81, 203, 154, 29];
 export const isAnchorEvent = (bytes: Uint8Array) => eventTag.every((v, i) => bytes[i] === v);

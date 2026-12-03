@@ -30,7 +30,10 @@ export const otherVenues = new Map<string, [string, string]>([
   ],
   [lend, ['JupLend AMM', 'jup-ag/jupiter-lend/blob/main/target/idl/dex.json']],
   [archer, ['Archer', '']],
-  [riptide, ['Riptide', '']],
+  [
+    riptide,
+    ['Riptide', 'https://idl.solana.com/?cluster=mainnet-beta&mode=history&programId=' + riptide],
+  ],
   [kipseli, ['Kipseli', '']],
 ]);
 
@@ -134,15 +137,10 @@ export function otherLayout(program: string, b: Uint8Array, a: string[]): Layout
     };
   }
 
-  // These three layouts have no pinned IDL here. In the sampled program-owned
-  // accounts the two mints occur at offsets 40/72 (Archer) or 72/104.
-  // Require both vault authorities, the actual payout signer, both mints
-  // and unambiguous settlement. Never label these matches as documented.
-  const inferred = (directions: Leg[], amount?: bigint): Layout => ({
+  const settlement = (directions: Leg[], amount?: bigint): Layout => ({
     instruction: 'swap',
     user: a[0],
     legs: [directions],
-    inferred: true,
     validate: (input, output, events, authority) =>
       events.length === 2 &&
       events[0] === input &&
@@ -156,25 +154,95 @@ export function otherLayout(program: string, b: Uint8Array, a: string[]): Layout
     b[0] === 15 &&
     (b.length === 19 || b.length === 23) &&
     b[17] <= 1 &&
+    b[18] <= 1 &&
     token(a[9]) &&
     token(a[10])
-  )
-    // The instruction quantity can be in lots. Only use actual SPL transfers.
-    return inferred([b[17] ? leg(1, 7, 5, 6, 8, 3, 4) : leg(1, 8, 6, 5, 7, 4, 3)]);
+  ) {
+    const ask = b[17] === 1;
+    const trade = settlement([ask ? leg(1, 7, 5, 6, 8, 3, 4) : leg(1, 8, 6, 5, 7, 4, 3)]);
+    // Legacy callers can encode lots in 19 bytes. The SDK's 23-byte atom
+    // limits and builder fee cannot be applied to that different wire format.
+    if (b.length === 19) return { ...trade, inferred: true };
+    const books = a.slice(a[11] === 'Sysvar1nstructions1111111111111111111111111' ? 12 : 11);
+    const amount = u64(1),
+      threshold = u64(9),
+      exactOut = b[18] === 1;
+    const ppm = new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(19, true);
+    if (
+      !books.length ||
+      books.length > 48 ||
+      new Set(books).size !== books.length ||
+      !amount ||
+      (exactOut && !threshold) ||
+      ppm > 10000
+    )
+      return;
+    return {
+      ...trade,
+      source:
+        'https://github.com/ballista-tech/archer-sdk/blob/3422d8b4272462d3a02c8560a7c19430729977e9/src/onchain/builders/swap.rs',
+      args: {
+        amount: String(amount),
+        threshold: String(threshold),
+        side: b[17],
+        mode: b[18],
+        builder_fee_ppm: ppm,
+      },
+      validate: (input, output, events, authority) =>
+        trade.validate!(input, output, events, authority) &&
+        input.program === a[ask ? 9 : 10] &&
+        output.program === a[ask ? 10 : 9] &&
+        BigInt(input.amount) <= (exactOut ? threshold : amount) &&
+        BigInt(output.amount) >= (exactOut ? amount : threshold),
+    };
+  }
+  // Riptide v2.1.0 canonical PMP 3r2wJ9gWVibHU3BnnozhcsWWbmTNCKDcGxYMQzyA17L9.
+  // Decompressed SHA-256 dc84c88e467915010cbcd61efe1347fb898b95ae848645c57acc18cefefce045.
   if (
     program === riptide &&
-    b.length === 12 &&
     b[0] === 2 &&
-    b[9] === 1 &&
+    b[9] <= 1 &&
     token(a[8]) &&
-    token(a[9])
-  )
-    return inferred([leg(1, 4, 6, 7, 5, 2, 3)], u64(1));
+    token(a[9]) &&
+    a[10] === 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr' &&
+    a[11] === 'Sysvar1nstructions1111111111111111111111111'
+  ) {
+    // Only None and OtherAmountThreshold have a directly checkable bound.
+    if (
+      !((b[10] === 0 && b.length === 12) || (b[10] === 2 && b.length === 20)) ||
+      b[b.length - 1] > 1
+    )
+      return;
+    const inputA = b[9] === 1,
+      amount = u64(1),
+      minimum = b[10] === 2 ? u64(11) : 0n,
+      partial = b[b.length - 1] === 1;
+    const trade = settlement([inputA ? leg(1, 4, 6, 7, 5, 2, 3) : leg(1, 5, 7, 6, 4, 3, 2)]);
+    return {
+      ...trade,
+      instruction: 'SwapExactIn',
+      args: {
+        amountIn: String(amount),
+        amountIsTokenA: inputA,
+        slippageTolerance: b[10] === 2 ? { OtherAmountThreshold: String(minimum) } : 'None',
+        allowPartialFill: partial,
+      },
+      validate: (input, output, events, authority) =>
+        trade.validate!(input, output, events, authority) &&
+        input.program === a[inputA ? 8 : 9] &&
+        output.program === a[inputA ? 9 : 8] &&
+        (partial ? BigInt(input.amount) <= amount : BigInt(input.amount) === amount) &&
+        BigInt(output.amount) >= minimum,
+    };
+  }
   if (
     program === kipseli &&
     (b.length === 25 || b.length === 26) &&
     tag('f0e02621b01ff1af') &&
     token(a[8])
   )
-    return inferred([leg(1, 6, 2, 3, 7, 4, 5), leg(1, 7, 3, 2, 6, 5, 4)], u64(8));
+    return {
+      ...settlement([leg(1, 6, 2, 3, 7, 4, 5), leg(1, 7, 3, 2, 6, 5, 4)], u64(8)),
+      inferred: true,
+    };
 }

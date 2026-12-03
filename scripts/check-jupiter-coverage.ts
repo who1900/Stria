@@ -6,7 +6,11 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import bs58 from 'bs58';
 import { normalize, applyTransferFees } from '../packages/core/normalize.js';
-import { marketRoutes, type MarketRoute } from '../packages/core/market-route.js';
+import {
+  marketRoutes,
+  jupiterComparison,
+  type MarketRoute,
+} from '../packages/core/market-route.js';
 import { JUPITER } from '../packages/core/pool-routers.js';
 import { SOL, type Event } from '../packages/core/types.js';
 
@@ -104,6 +108,8 @@ const stats = {
   allReturned: 0,
   legs: 0,
   inferred: 0,
+  exactPlans: 0,
+  eventChecks: count(),
   byVenue: count(),
   withRouteInstruction: 0,
   routeInstructions: 0,
@@ -172,15 +178,31 @@ const rows = signatures.map((sig) => {
   for (const program of new Set(Object.values(missing))) add(stats.missingPrograms, program);
   for (const issue of issues) add(stats.blockers, issue);
   const strict = ok && !issues.size;
+  stats.exactPlans += actual.filter((c) =>
+    tx.actions.some((a) => a.program === JUPITER && a.path === c.path && a.args.jupiterSchema),
+  ).length;
+  for (const r of j) for (const leg of r.legs) add(stats.eventChecks, jupiterComparison(tx, leg));
   const venues = j.flatMap((r) =>
-    r.legs.map(({ action, receipts }) => ({
-      path: action.path,
-      program: action.program,
-      pool: action.poolSwap.pool,
-      settlement: action.poolSwap.settlement,
-      inferred: !!action.poolSwap.inferred,
-      receipts: receipts.length,
-    })),
+    r.legs.map((leg) => {
+      const { action, receipts } = leg;
+      return {
+        name: action.protocol,
+        instruction: action.instruction,
+        source: action.source,
+        comparison: jupiterComparison(tx, leg),
+        routerEvent: action.poolSwap.jupiterEvent,
+        inputMint: leg.input.asset.mint,
+        outputMint: leg.output.asset.mint,
+        input: leg.input.amount,
+        output: leg.output.amount,
+        path: action.path,
+        program: action.program,
+        pool: action.poolSwap.pool,
+        settlement: action.poolSwap.settlement,
+        inferred: !!action.poolSwap.inferred,
+        receipts: receipts.length,
+      };
+    }),
   );
   if (strict) stats.strict++;
   if (strict && venues.every((v) => !v.inferred)) stats.strictWithoutInferred++;
@@ -225,6 +247,25 @@ function compare(file: string) {
   assert(prior.every((r) => typeof r.ok === 'boolean'));
   return {
     ...changes('ok'),
+    newlyDocumented: rows
+      .filter(
+        (r) =>
+          r.strict &&
+          !r.venues.some((v) => v.inferred) &&
+          old.get(r.sig)?.venues?.some((v) => v.inferred),
+      )
+      .map((r) => r.sig),
+    lostDocumented: rows
+      .filter((r) => {
+        const o = old.get(r.sig);
+        return (
+          o?.strict &&
+          o.venues &&
+          !o.venues.some((v) => v.inferred) &&
+          (!r.strict || r.venues.some((v) => v.inferred))
+        );
+      })
+      .map((r) => r.sig),
     strictChanges: prior.every((r) => typeof r.strict === 'boolean')
       ? changes('strict')
       : undefined,

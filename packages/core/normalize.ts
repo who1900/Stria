@@ -1,3 +1,4 @@
+import { verifyJupiter } from './jupiter-evidence.js';
 import { settleNative } from './native-settlement.js';
 import { decodeNativeAdjustments } from './native-adjustments.js';
 import { splitWithheld } from './transfer-fees.js';
@@ -599,6 +600,7 @@ export function normalize(
   reconcile(tx);
   decodeOkxSwap(tx, raw);
   decodePoolSwaps(tx, raw);
+  verifyJupiter(tx, raw);
   decodeMovementEvidence(tx, raw);
   return tx;
 }
@@ -672,4 +674,5 @@ export function upgradePoolSwaps(tx: NormalizedTransaction, raw: any) {
     recheck(tx);
   }
   decodePoolSwaps(tx, raw);
+  verifyJupiter(tx, raw);
 }
