@@ -40,9 +40,13 @@ export function poolMap(tx: NormalizedTransaction, visible: ReadonlySet<string>)
       leg.action.id,
       (legs.length > 1 ? i + 1 + ' · ' : '') +
         (leg.action.poolSwap.settlement
-          ? { rfq: 'Maker', 'stake-deposit': 'Stake', 'stake-withdraw': 'Unstake' }[
-              leg.action.poolSwap.settlement.kind
-            ] +
+          ? {
+              rfq: 'Maker',
+              'stake-deposit': 'Stake',
+              'stake-withdraw': 'Unstake',
+              'lend-redeem': 'Redeem',
+              'hylo-exchange': 'Exchange',
+            }[leg.action.poolSwap.settlement.kind] +
             ' · ' +
             short(leg.action.poolSwap.settlement.address)
           : short(leg.action.poolSwap.pool)),

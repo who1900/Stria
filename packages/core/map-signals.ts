@@ -34,8 +34,10 @@ const operationLabels = {
 function bridgePrincipal(action: Action, e: Event) {
   const a = action.accounts;
   if (e.kind === 'burn') {
-    return (e.source === a.burn_token_account && e.asset.mint === a.burn_token_mint) ||
-      (e.source === a.from && e.asset.mint === a.mint);
+    return (
+      (e.source === a.burn_token_account && e.asset.mint === a.burn_token_mint) ||
+      (e.source === a.from && e.asset.mint === a.mint)
+    );
   }
   return (
     e.kind === 'transfer' &&
@@ -150,6 +152,36 @@ export function mapSignals(s: Snapshot): ReadonlyMap<string, readonly MapSignal[
         for (const side of ['input', 'output'] as const)
           for (const id of a.swap[side]) legs.set(id, { a, side });
       }
+    const special = new Map<string, MapSignal>();
+    for (const a of tx.actions) {
+      const swap = a.poolSwap;
+      if (!swap) continue;
+      const reward = swap.cashback;
+      if (reward)
+        special.set(reward.transfer, {
+          kind: 'swap',
+          role: 'cashback',
+          label: 'PumpSwap cashback',
+          detail: 'Accrued in the volume accumulator · event ' + reward.eventPath,
+          source: a.source,
+        });
+      const kind = swap.settlement?.kind;
+      if (kind === 'lend-redeem' || kind === 'hylo-exchange') {
+        const lending = kind === 'lend-redeem';
+        for (const id of [swap.input, swap.output])
+          special.set(id, {
+            kind: lending ? 'lending' : 'swap',
+            role: kind,
+            label: lending
+              ? id === swap.input
+                ? 'Lending shares burned'
+                : 'Redemption proceeds'
+              : 'Hylo exchange',
+            detail: a.protocol + ' · ' + a.instruction + ' · instruction ' + a.path,
+            source: a.source,
+          });
+      }
+    }
     for (const e of tx.events) {
       if (!['burn', 'transfer'].includes(e.kind) || BigInt(e.amount) <= 0n) continue;
       const signals: MapSignal[] = [];
@@ -171,7 +203,9 @@ export function mapSignals(s: Snapshot): ReadonlyMap<string, readonly MapSignal[
         });
       }
       const leg = legs.get(e.id);
-      if (leg && e.kind === 'transfer')
+      const specific = special.get(e.id);
+      if (specific) signals.push(specific);
+      else if (leg && e.kind === 'transfer')
         signals.push({
           kind: 'swap',
           role: 'swap-' + leg.side,

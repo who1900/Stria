@@ -3,6 +3,12 @@ import { bindAccounts, type Leg, type Layout } from './pool-layout.js';
 import { whaleLayout, whaleProgram } from './whale.js';
 import { flintLayout, flintProgram } from './flint.js';
 import { extraLayout, extraVenues } from './extra-venues.js';
+import {
+  isProtocolSettlement,
+  isHyloRouter,
+  protocolSettlement,
+  type SettlementCall,
+} from './protocol-settlements.js';
 import bs58 from 'bs58';
 import { decodeSanctum, isSanctum } from './sanctum.js';
 import { decodeRfq, isRfq } from './rfq.js';
@@ -92,7 +98,7 @@ const venues = new Map<string, [string, string]>([
     ['Saber StableSwap', 'saber-hq/stable-swap/blob/master/stable-swap-client/src/instruction.rs'],
   ],
 ]);
-const version = 8;
+export const poolDecoderVersion = 9;
 const lateLayout = (program: string) =>
   officialClmmSources.has(program) ||
   propVenues.has(program) ||
@@ -102,10 +108,22 @@ const lateLayout = (program: string) =>
   program === flintProgram;
 export const isPoolProgram = (program: string) => venues.has(program);
 export function needsPoolSwaps(tx: NormalizedTransaction) {
-  if (tx.failed || (tx.poolDecoderVersion ?? 0) >= version) return false;
+  if ((tx.poolDecoderVersion ?? 0) >= poolDecoderVersion) return false;
+  // A nonce advance can survive transaction failure. Old snapshots did not
+  // retain system instruction types, so inspect the selected transaction.
+  if (
+    tx.instructionPrograms?.includes(SYSTEM) ||
+    (!tx.instructionPrograms && tx.balances.some((b) => b.account === SYSTEM))
+  )
+    return true;
+  if (tx.failed) return false;
   if (tx.warnings.some((w) => /^Unexplained .+ delta /.test(w))) return true;
   const relevant = (id: string) =>
-    isPoolProgram(id) || isRouterProgram(id) || isSanctum(id) || isRfq(id);
+    isPoolProgram(id) ||
+    isRouterProgram(id) ||
+    isSanctum(id) ||
+    isRfq(id) ||
+    isProtocolSettlement(id);
   return (
     tx.instructionPrograms?.some(relevant) ??
     (tx.actions.some((a) => relevant(a.program)) || tx.balances.some((b) => relevant(b.account)))
@@ -430,6 +448,40 @@ function matchLeg(
   };
 }
 
+// Pump credits cashback to the trader's volume accumulator. This is an
+// executed payment to a separate account, not a second payout to the wallet.
+// Legacy buy and sell append different remaining accounts. V2 names the
+// accumulator directly. Never infer cashback from a router amount discrepancy.
+// https://github.com/pump-fun/pump-public-docs/blob/main/docs/PUMP_CASHBACK_README.md
+function pumpCashback(instruction: string, a: string[], reports: Action[], events: Event[]) {
+  if (reports.length !== 1) return;
+  const report = reports[0],
+    d = report.args,
+    buy = instruction.startsWith('buy'),
+    v2 = instruction.endsWith('_v2');
+  if (
+    report.instruction !== (buy ? 'BuyEvent' : 'SellEvent') ||
+    d.pool !== a[0] ||
+    d.user !== a[1] ||
+    d.user_base_token_account !== a[5] ||
+    d.user_quote_token_account !== a[6] ||
+    !/^[1-9][0-9]*$/.test(String(d.cashback))
+  )
+    return;
+  const accumulator = v2 ? a[12] : buy ? a[20] : a[22];
+  if (!accumulator) return;
+  const matches = events.filter(
+    (e) =>
+      e.source === a[buy ? 6 : 8] &&
+      e.asset.mint === a[4] &&
+      e.targetOwner === accumulator &&
+      e.amount === String(d.cashback) &&
+      (v2 || e.target === a[buy ? 23 : 21]),
+  );
+  if (matches.length !== 1) return;
+  return { transfer: matches[0].id, eventPath: report.path, accumulator };
+}
+
 // DLMM may pay the host into the very same account as the trader. The Swap
 // event binds the fee to the pair, user and exact amount. Refuse ties.
 function dlmmHostFee(data: string, accounts: string[], events: Event[]) {
@@ -468,15 +520,15 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
     );
   const key = (k: number | string): string => (typeof k === 'number' ? keys[k] : k);
   const program = (ix: any): string => ix.programId ?? keys[ix.programIdIndex];
-  const transfers = new Map<string, Event[]>();
+  const byPath = new Map<string, Event[]>();
   for (const e of tx.events) {
-    if (e.kind !== 'transfer' || ![TOKEN, TOKEN22, SYSTEM, curve].includes(e.program)) continue;
-    const group = transfers.get(e.path) ?? [];
+    const group = byPath.get(e.path) ?? [];
     group.push(e);
-    transfers.set(e.path, group);
+    byPath.set(e.path, group);
   }
   const actions = new Map(tx.actions.map((a) => [a.id, a]));
   for (const { index, instructions } of raw.meta.innerInstructions ?? []) {
+    let hyloEnd = -1;
     for (let j = -1; j < instructions.length; j++) {
       const ix = j < 0 ? msg.instructions[index] : instructions[j];
       if (!ix) continue;
@@ -484,34 +536,69 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
         path = j < 0 ? String(index) : index + '.' + j;
       const id = tx.signature + ':action:' + path;
       let action = actions.get(id);
-      if (!isPoolProgram(p) && action?.kind !== 'swap') continue;
+      if (!isPoolProgram(p) && !isProtocolSettlement(p) && action?.kind !== 'swap') continue;
+      // Bind a routed exchange only at its router path. If its CPI boundary
+      // is missing, do not promote a possible child to an independent trade.
+      if (j < hyloEnd && isProtocolSettlement(p)) continue;
+      if (isHyloRouter(p)) hyloEnd = instructions.length;
       const depth = j < 0 ? 1 : ix.stackHeight;
       if (depth == null) continue;
       let end = j + 1;
       while (end < instructions.length && instructions[end].stackHeight > depth) end++;
       if (end < instructions.length && instructions[end].stackHeight == null) continue;
       if (action && j >= 0) action.innerEnd = end;
+      if (isProtocolSettlement(p)) {
+        if (isHyloRouter(p)) hyloEnd = end;
+        const call = (inst: any, n: number): SettlementCall => ({
+          program: program(inst),
+          accounts: (inst.accounts ?? []).map(key),
+          data: inst.data ? bs58.decode(inst.data) : new Uint8Array(),
+          depth: n < 0 ? 1 : inst.stackHeight,
+          authority: inst.parsed?.info?.authority ?? inst.parsed?.info?.mintAuthority,
+          events: byPath.get(index + '.' + n) ?? [],
+        });
+        const child: SettlementCall[] = [];
+        for (let k = j + 1; k < end; k++) child.push(call(instructions[k], k));
+        const result = protocolSettlement(call(ix, j), child);
+        if (result) {
+          const matched = {
+            ...result,
+            kind: 'swap' as const,
+            ...(j >= 0 ? { innerEnd: end } : {}),
+          };
+          if (action) Object.assign(action, matched);
+          else
+            tx.actions.push({
+              id,
+              path,
+              signature: tx.signature,
+              program: p,
+              eventIds: [],
+              ...matched,
+            });
+        }
+        continue;
+      }
       if (!isPoolProgram(p) || !ix.data) continue;
       const accounts = (ix.accounts ?? []).map(key);
       const l = layout(p, ix.data, accounts);
       if (!l || !l.user) continue;
       const events: Event[] = [];
       let inVault = false;
-      let buybackFee: unknown;
+      const pumpReports: Action[] = [];
       for (let k = j + 1; k < end; k++) {
         const nested = instructions[k],
           height = nested.stackHeight;
-        // PumpSwap v1 puts an optional buyback recipient and its token account
-        // after the fixed accounts. Require the actual fee from this trade event.
         if (
           p === pump &&
-          !l.instruction.endsWith('_v2') &&
           height === depth + 1 &&
-          program(nested) === pump
+          program(nested) === pump &&
+          nested.accounts?.length === 1 &&
+          key(nested.accounts[0]) === accounts[15]
         ) {
-          const event = actions.get(tx.signature + ':action:' + index + '.' + k);
-          if (event && ['BuyEvent', 'SellEvent'].includes(event.instruction))
-            buybackFee = event.args.buyback_fee;
+          const report = actions.get(tx.signature + ':action:' + index + '.' + k);
+          if (report && ['BuyEvent', 'SellEvent'].includes(report.instruction))
+            pumpReports.push(report);
         }
         // DAMM v1 deposits/withdraws via its named dynamic vault program. No
         // arbitrary grandchildren (e.g. Token-2022 hooks) qualify as pool transfers.
@@ -522,13 +609,19 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
               program(nested) === dynamicVault &&
               [accounts[3], accounts[4]].includes(key(nested.accounts?.[0])));
         if (height !== depth + 1 && !(inVault && height === depth + 2)) continue;
-        for (const e of transfers.get(index + '.' + k) ?? [])
+        for (const e of byPath.get(index + '.' + k) ?? [])
           if (
+            e.kind === 'transfer' &&
+            [TOKEN, TOKEN22, SYSTEM, curve].includes(e.program) &&
             e.program === program(nested) &&
             (p === curve || e.program === TOKEN || e.program === TOKEN22)
           )
             events.push(e);
       }
+      const buybackFee =
+        !l.instruction.endsWith('_v2') && pumpReports.length === 1
+          ? pumpReports[0].args.buyback_fee
+          : undefined;
       if (
         buybackFee !== undefined &&
         accounts.length > 23 &&
@@ -596,7 +689,32 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
       if (action.kind !== 'swap' || action.program !== p) continue;
       if (j >= 0) action.innerEnd = end;
       if (fills.length === 1) {
-        action.poolSwap = fills[0][0];
+        action.poolSwap = fills[0][0]!;
+        if (p === pump) {
+          const cashback = pumpCashback(l.instruction, accounts, pumpReports, events);
+          if (cashback) {
+            action.poolSwap.cashback = cashback;
+            action.poolSwap.fees = [
+              ...new Set([...(action.poolSwap.fees ?? []), cashback.transfer]),
+            ];
+          }
+          // Older buys omit the trailing track_volume flag. Keep its value
+          // unknown and distinguish it from a truncated monetary field.
+          if (
+            ['buy', 'buy_exact_quote_in'].includes(l.instruction) &&
+            bs58.decode(ix.data).length === 24 &&
+            pumpReports.length === 1 &&
+            (action.args.min_base_amount_out !== undefined ||
+              action.args.max_quote_amount_in !== undefined)
+          ) {
+            const prefix = 'Pump AMM ' + path + ': ';
+            tx.warnings = tx.warnings.map((w) =>
+              w === prefix + 'Truncated instruction'
+                ? prefix + 'No trailing track_volume flag. Trade amounts are present.'
+                : w,
+            );
+          }
+        }
         if (lateLayout(p)) {
           // Refresh the old inferred label and source only after the new layout
           // passed validation. Preserve IDs, accounting links and annotations.
@@ -655,5 +773,5 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
     });
     tx.actions = [...tx.actions.filter((a) => !entries.has(a)), ...display];
   }
-  tx.poolDecoderVersion = version;
+  tx.poolDecoderVersion = poolDecoderVersion;
 }

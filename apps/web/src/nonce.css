@@ -1,0 +1,28 @@
+.nonce-panel {
+  margin: 10px 0 15px;
+  border-block: 1px solid var(--border);
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.nonce-panel summary {
+  cursor: pointer;
+  padding: 10px 0;
+  color: var(--text);
+  font-weight: 600;
+}
+.nonce-panel details[open] {
+  padding-bottom: 12px;
+}
+.nonce-panel p {
+  margin: 8px 0;
+  color: var(--muted);
+}
+.nonce-panel code {
+  display: block;
+  white-space: normal;
+  margin-bottom: 8px;
+}
+.nonce-panel [role='alert'] {
+  color: var(--red);
+}

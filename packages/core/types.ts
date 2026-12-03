@@ -72,6 +72,14 @@ export interface ZeroExecution {
   input: string;
   output: string;
 }
+interface JupiterAmounts {
+  path: string;
+  index: number;
+  inputMint: string;
+  outputMint: string;
+  inputAmount: string;
+  outputAmount: string;
+}
 export interface Action {
   zeroExecutions?: ZeroExecution[];
   /** Exclusive inner instruction index for this CPI subtree, when stack heights are available. */
@@ -101,24 +109,19 @@ export interface Action {
     output: string;
     fees?: string[];
     hostRebate?: string;
+    cashback?: { transfer: string; eventPath: string; accumulator: string };
     lotFill?: import('./lot-fills.js').LotFill;
-    /** Router evidence confirms execution quantities independently of the venue pool layout. */
-    jupiterEvent?: {
-      path: string;
-      index: number;
-      variant: string;
-      inputMint: string;
-      outputMint: string;
-      inputAmount: string;
-      outputAmount: string;
-    };
+    /** Strict evidence requires the entire plan and execution record. */
+    jupiterEvent?: JupiterAmounts & { variant: string };
+    /** An independently decoded event without a verified route plan. */
+    executionOnly?: JupiterAmounts;
     inferred?: boolean;
   } & (
     | { pool: string; settlement?: never }
     | {
         pool: null;
         settlement: {
-          kind: 'rfq' | 'stake-deposit' | 'stake-withdraw';
+          kind: 'rfq' | 'stake-deposit' | 'stake-withdraw' | 'lend-redeem' | 'hylo-exchange';
           address: string;
           retained?: { amount: string; account: string };
         };
@@ -133,6 +136,7 @@ export type TransferFeeSchedule = {
   newer: TransferFeeRate;
 };
 export interface NormalizedTransaction {
+  nonce?: import('./nonce.js').NonceOperation[];
   transferFeeSchedules?: Record<string, TransferFeeSchedule>;
   poolDecoderVersion?: number;
   movementDecoderVersion?: number;

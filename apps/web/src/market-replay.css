@@ -119,6 +119,16 @@
   margin-top: 10px;
   font-size: 12px;
 }
+.mr-fees small {
+  display: block;
+}
+.mr-fees[open] > :not(summary) {
+  margin-top: 5px;
+  overflow-wrap: anywhere;
+}
+.mr-fees[open] {
+  margin-bottom: 14px;
+}
 .mr-fees summary {
   cursor: pointer;
   color: var(--accent);

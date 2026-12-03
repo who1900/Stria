@@ -9,6 +9,9 @@ const aldrin = 'AMM55ShdkoGRB5jVYPjWziwk8m5MpwyDgsMWHaMSQWH6';
 const omni = 'omnixgS8fnqHfCcTGKWj6JtKjzpJZ1Y5y9pyFkQDkYE';
 const denali = 'DNL1tgEj3nJovHw9jtyCCQD3arssCJzkmpDizknwzey4';
 const peg = 'pegVkBpfR9GFi5Jaa9YXAHACyM9CzCNvhc5bf8GWNyW';
+const binary = 'B72M6nyCLFgWiJtAN4naUTminMiTmyGcEqQHXwVeRdht';
+const obsidian = 'HBVw6bZtcCaezhcBrmfyXBSBRWCdv72271xQ4GPvms2z';
+const instructions = 'Sysvar1nstructions1111111111111111111111111';
 
 export const extraVenues = new Map<string, [string, string]>([
   [
@@ -37,6 +40,8 @@ export const extraVenues = new Map<string, [string, string]>([
   ],
   [denali, ['Denali', '']],
   [peg, ['Sanctum Prop S', '']],
+  [binary, ['BinaryFi', '']],
+  [obsidian, ['Obsidian', '']],
 ]);
 const token = (p: string) => p === TOKEN || p === TOKEN22;
 
@@ -49,6 +54,63 @@ export function extraLayout(program: string, b: Uint8Array, a: string[]): Layout
   const u64 = (i: number) => v.getBigUint64(i, true);
   const swap = v.getBigUint64(0) === 0xf8c69e91e17587c8n;
   const leg = bindAccounts(a);
+  // Observed program-owned market layouts. BinaryFi stores authority, mints
+  // and vaults at offsets 10,42,74,106,138. Obsidian stores mints/vaults at
+  // 80,112,144,176 and each vault signs for itself. The wire formats remain
+  // inferred. Require one unambiguous direction and both settled CPIs.
+  if (program === binary || program === obsidian) {
+    const isBinary = program === binary;
+    if (isBinary) {
+      if (
+        !(
+          (b.length === 17 && a.length === 15) ||
+          (b.length === 18 && a.length === 16 && b[17] === 2)
+        ) ||
+        b[0] !== 8 ||
+        u64(9) !== 0n ||
+        a[12] !== instructions
+      )
+        return;
+    } else {
+      // Obsidian's optional trailing byte occurs with both trade directions.
+      // Only accept observed encodings. The actual mint/vault pairs determine
+      // direction, independently of the flag and of the Jupiter plan.
+      const compact = b.length === 9 && a.length === 13;
+      const flagged = b.length === 10 && a.length === 14 && b[9] <= 1;
+      if (b[0] !== 12 || (!compact && !flagged) || a[10] !== instructions) return;
+    }
+    const m = isBinary ? 4 : 6,
+      t = isBinary ? 10 : 8;
+    if (!token(a[t]) || !token(a[t + 1])) return;
+    const amount = String(u64(1));
+    return {
+      instruction: 'swap',
+      user: a[0],
+      inferred: true,
+      args: { amount_in: amount },
+      legs: [
+        isBinary
+          ? [leg(2, 8, 6, 7, 9, 4, 5), leg(2, 8, 7, 6, 9, 5, 4)]
+          : [leg(1, 4, 2, 3, 5, 6, 7), leg(1, 4, 3, 2, 5, 7, 6)],
+      ],
+      validate(input, output, events, authority, signer) {
+        const reverse = input.asset.mint !== a[m];
+        const owner = isBinary ? a[3] : output.source;
+        return (
+          events.length === 2 &&
+          events[0] === input &&
+          events[1] === output &&
+          input.amount === amount &&
+          signer === a[0] &&
+          authority === owner &&
+          input.targetOwner === (isBinary ? a[3] : input.target) &&
+          output.sourceOwner === owner &&
+          input.program === a[t + (reverse ? 1 : 0)] &&
+          output.program === a[t + (reverse ? 0 : 1)]
+        );
+      },
+    };
+  }
   // SPL's checked_ceil_div recomputes the source reserve after rounding
   // the destination. The instruction caps the debit; the CPI settles it.
   const capped = usesSwapLimit(program);

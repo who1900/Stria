@@ -4,7 +4,8 @@ import { settleNative } from './native-settlement.js';
 import { decodeNativeAdjustments } from './native-adjustments.js';
 import { splitWithheld } from './transfer-fees.js';
 import { decodeOkxSwap } from './okx-swap.js';
-import { decodePoolSwaps, fixedPoolAction } from './pool-swaps.js';
+import { nonceOperations, type NonceOperation } from './nonce.js';
+import { decodePoolSwaps, fixedPoolAction, poolDecoderVersion } from './pool-swaps.js';
 import { decodeMovementEvidence } from './movement-evidence.js';
 import { canonicalSymbol, missingSymbol } from './token-symbol.js';
 import { evidenceHash } from './evidence.js';
@@ -50,6 +51,42 @@ function findField(obj: any, names: string[]): any {
     if (found !== undefined) return found;
   }
 }
+function accountKeys(raw: any) {
+  const msg = raw.transaction.message,
+    m = raw.meta;
+  const keys: string[] = msg.accountKeys.map((k: any) => (typeof k === 'string' ? k : k.pubkey));
+  if (typeof msg.accountKeys[0] === 'string')
+    keys.push(...(m.loadedAddresses?.writable ?? []), ...(m.loadedAddresses?.readonly ?? []));
+  return keys;
+}
+function nonceWithdrawal(tx: NormalizedTransaction, n: NonceOperation) {
+  if (
+    n.kind !== 'withdraw' ||
+    n.status !== 'applied' ||
+    n.account === n.destination ||
+    n.lamports === '0'
+  )
+    return false;
+  const id = tx.signature + ':' + n.path + ':nonce-withdraw';
+  if (tx.events.some((e) => e.id === id)) return false;
+  tx.events.push({
+    id,
+    signature: tx.signature,
+    path: n.path,
+    ordinal: tx.events.length,
+    slot: tx.slot,
+    time: tx.time,
+    transactionIndex: tx.index,
+    kind: 'transfer',
+    source: n.account,
+    target: n.destination,
+    amount: n.lamports,
+    asset: SOL,
+    program: SYSTEM,
+    evidence: tx.signature + ' / instruction ' + n.path + ' · System nonce withdrawal',
+  });
+  return true;
+}
 export function normalize(
   raw: any,
   specs: ProgramSpec[],
@@ -61,15 +98,12 @@ export function normalize(
   if (!raw?.transaction?.message || !raw.meta)
     throw new Error('Missing transaction or execution metadata');
   const m = raw.meta,
-    msg = raw.transaction.message,
     signature = raw.transaction.signatures?.[0];
   if (typeof signature !== 'string' || bs58.decode(signature).length !== 64)
     throw new Error('Invalid transaction signature');
   if (!['legacy', 0, 1, undefined].includes(raw.version))
     throw new Error(`Unsupported transaction version ${raw.version}`);
-  const keys: string[] = msg.accountKeys.map((k: any) => (typeof k === 'string' ? k : k.pubkey));
-  if (typeof msg.accountKeys[0] === 'string')
-    keys.push(...(m.loadedAddresses?.writable ?? []), ...(m.loadedAddresses?.readonly ?? []));
+  const keys = accountKeys(raw);
   if (keys.length !== m.preBalances.length || keys.length !== m.postBalances.length)
     throw new Error('Account index / balance length mismatch');
   const tx: NormalizedTransaction = {
@@ -120,6 +154,8 @@ export function normalize(
   );
   tx.balances.push(...tokenBalances.values());
   const instructions = instructionRows(raw);
+  const nonce = nonceOperations(raw, keys, instructions);
+  if (nonce.length) tx.nonce = nonce;
   tx.initializedMints = instructions
     .filter(
       ({ ix }) =>
@@ -183,7 +219,10 @@ export function normalize(
     amount: tx.fee,
     program: SYSTEM,
   });
-  if (tx.failed) return tx;
+  if (tx.failed) {
+    tx.poolDecoderVersion = poolDecoderVersion;
+    return tx;
+  }
   // Initializers expose even transient token accounts that are absent from balance metadata.
   for (const { ix } of instructions) {
     const info = ix.parsed?.info;
@@ -390,6 +429,8 @@ export function normalize(
     const parent = stack.find(
       (a) => a.action.kind === 'swap' || a.action.kind === 'bridge',
     )?.action;
+    const operation = nonce.find((n) => n.path === path);
+    if (operation) nonceWithdrawal(tx, operation);
     const info = parsed?.info;
     if (!info) continue;
     const type = parsed.type;
@@ -723,6 +764,15 @@ export function upgradePoolSwaps(
   registry?: { programs: ProgramSpec[]; tips: string[] },
 ) {
   const rows = instructionRows(raw);
+  const nonce = nonceOperations(raw, accountKeys(raw), rows);
+  if (nonce.length) tx.nonce = nonce;
+  if (tx.failed) {
+    tx.poolDecoderVersion = poolDecoderVersion;
+    return;
+  }
+  let withdrawn = false;
+  for (const operation of nonce) if (nonceWithdrawal(tx, operation)) withdrawn = true;
+  if (withdrawn) sortEvents(tx);
   // A missed token batch changes accounting itself, including the owning
   // action and any native close. Replay from the verified original in that case.
   if (rows.some((r) => r.batchIndex != null) && !tx.events.some((e) => e.batchIndex != null)) {
@@ -755,7 +805,7 @@ export function upgradePoolSwaps(
     return;
   }
   const settled = settleNative(tx, rows);
-  if (decodeNativeAdjustments(tx, raw) || settled) {
+  if (decodeNativeAdjustments(tx, raw) || settled || withdrawn) {
     recheck(tx);
   }
   decodePoolSwaps(tx, raw);

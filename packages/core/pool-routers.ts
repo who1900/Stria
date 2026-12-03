@@ -1,5 +1,6 @@
 import bs58 from 'bs58';
 import { OKX_ROUTER } from './okx-swap.js';
+import { lending } from './protocol-settlements.js';
 import type { NormalizedTransaction } from './types.js';
 
 export const JUPITER = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4';
@@ -114,7 +115,7 @@ export function decodePoolRouters(tx: NormalizedTransaction, raw: any) {
       action.args.marketPlanSteps = count;
       if (innerEnd !== undefined) action.innerEnd = innerEnd;
       // Preserve the executed program identity even when a venue's pool layout is
-      // unknown. Only direct children with transfers in at least two mints qualify.
+      // unknown. Lending redemptions burn the input shares instead of transferring them.
       // This observes the invocation; it does not infer a pool or a fill.
       const calls: Record<string, string> = {};
       const depth = i < 0 ? 1 : ix.stackHeight;
@@ -124,16 +125,21 @@ export function decodePoolRouters(tx: NormalizedTransaction, raw: any) {
         let end = j + 1;
         while (end < inner.length && inner[end].stackHeight > child.stackHeight) end++;
         if (end === j + 1 || (end < inner.length && inner[end].stackHeight == null)) continue;
+        const program = key(child.programId ?? child.programIdIndex);
         const mints = new Set(
           tx.events
             .filter((e) => {
-              if (e.kind !== 'transfer' || BigInt(e.amount) <= 0n) return false;
+              if (
+                (e.kind !== 'transfer' && !(program === lending && e.kind === 'burn')) ||
+                BigInt(e.amount) <= 0n
+              )
+                return false;
               const [top, n] = e.path.split('.');
               return top === String(index) && Number(n) > j && Number(n) < end;
             })
             .map((e) => e.asset.mint),
         );
-        if (mints.size >= 2) calls[index + '.' + j] = key(child.programId ?? child.programIdIndex);
+        if (mints.size >= 2) calls[index + '.' + j] = program;
       }
       action.args.marketCalls = calls;
     }

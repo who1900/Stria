@@ -15,6 +15,7 @@ import { transactionAddresses } from './address-catalog.js';
 import { catalogLabels, catalogSize, transactionLabels } from './address-catalog.js';
 import { receipt } from './bridge-receipt.js';
 import { marketReplay } from './market-replay.js';
+import { checkNonce } from './nonce-check.js';
 import { knownAccounts } from '../../packages/core/entities.js';
 import { replayEvidence } from '../../packages/core/evidence-steps.js';
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
@@ -59,6 +60,7 @@ import {
   type Snapshot,
 } from '../../packages/core/types.js';
 import { needsPoolSwaps } from '../../packages/core/pool-swaps.js';
+import { alignNativeOrigin } from '../../packages/core/native-settlement.js';
 import { alignWithheldOrigin } from '../../packages/core/transfer-fees.js';
 async function ensurePoolSwaps(transactions: Snapshot['transactions']) {
   await upgradeMarkets(transactions);
@@ -81,6 +83,7 @@ async function getTrace(...args: Parameters<typeof readTrace>) {
   const old = visible.filter(needsPoolSwaps);
   if (old.length) {
     await ensurePoolSwaps(old);
+    alignNativeOrigin(s, old);
     alignWithheldOrigin(s, old);
   }
   return s;
@@ -591,6 +594,7 @@ async function newTrace(
   s.calculationVersion = calculationVersion;
   s.prices = imported?.prices ?? (await provider.priceEvidence(transactions));
   if (imported) {
+    alignNativeOrigin(s, transactions);
     alignWithheldOrigin(s, transactions);
     calculate(s);
   }
@@ -867,6 +871,7 @@ function walletHistoryRows(
       slot: tx.slot,
       time: tx.time,
       failed: tx.failed,
+      nonce: tx.nonce?.[0],
       movements: tx.events
         .filter((e) => e.kind === 'transfer')
         .map((e) => ({
@@ -1322,6 +1327,20 @@ app.post(
     return saveTrace(s);
   },
 );
+app.get(
+  '/api/nonce/:signature',
+  {
+    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+  },
+  async (req, reply) => {
+    const sig = signature.parse((req.params as any).signature);
+    const provider = new Provider(9);
+    const check = await checkNonce(sig, provider.rpc.bind(provider));
+    if (!check) throw fail('No first-instruction nonce candidate in finalized evidence.', 404);
+    if (check.result !== 'unknown') reply.header('Cache-Control', 'private, max-age=3600');
+    return check;
+  },
+);
 app.get('/api/raw/:signature', async (req) => {
   const sig = signature.parse((req.params as any).signature),
     hash = (req.query as any).hash;
@@ -1495,6 +1514,7 @@ app.post(
       }
       s.view = { ...s.view, [field]: [...keep] };
     }
+    alignNativeOrigin(s, s.transactions);
     alignWithheldOrigin(s, s.transactions);
     s.groups = coordination(s);
     return saveTrace(s);
@@ -1742,7 +1762,7 @@ const marketQuery = z.object({ revision: z.coerce.number().int().positive(), sig
 // A single split route may open many different charts. Upstream requests are
 // independently bounded and deduplicated by exact pool and execution minute.
 const marketBudget = { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } };
-async function marketTransaction(req: FastifyRequest) {
+async function marketTransaction(req: FastifyRequest, includeFailed = false) {
   const { revision, signature } = marketQuery.parse(req.query);
   const params = req.params as { id: string } | { token: string };
   const saved =
@@ -1755,14 +1775,18 @@ async function marketTransaction(req: FastifyRequest) {
     [saved.trace_id, revision, signature],
   );
   const tx = rows[0]?.tx;
-  if (!tx || tx.failed) throw fail('Executed transaction missing from this saved revision.', 404);
+  if (!tx || (tx.failed && !includeFailed))
+    throw fail('Transaction missing from this saved revision.', 404);
   await ensurePoolSwaps([tx]);
   return tx;
 }
 for (const path of ['/api/traces/:id', '/api/public/:token']) {
   app.get(path + '/market-swaps', marketBudget, async (req) => {
-    const { actions, events, warnings, transferFeeSchedules } = await marketTransaction(req);
-    return { actions, events, warnings, transferFeeSchedules };
+    const { actions, events, warnings, transferFeeSchedules, nonce } = await marketTransaction(
+      req,
+      true,
+    );
+    return { actions, events, warnings, transferFeeSchedules, nonce };
   });
   app.get(path + '/market-replay', marketBudget, async (req) => {
     const { actionId } = z.object({ actionId: z.string().min(1).max(300) }).parse(req.query);

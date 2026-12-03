@@ -22,7 +22,7 @@ export interface MarketLeg {
 export function jupiterComparison(tx: NormalizedTransaction, leg: MarketLeg) {
   const { action, input, output } = leg,
     swap = action.poolSwap,
-    e = swap.jupiterEvent;
+    e = swap.jupiterEvent ?? swap.executionOnly;
   if (!e) return 'absent';
   const native = (mint: string) => (mint === SOL.mint ? WSOL : mint);
   if (
@@ -30,6 +30,10 @@ export function jupiterComparison(tx: NormalizedTransaction, leg: MarketLeg) {
     native(e.outputMint) !== native(output.asset.mint)
   )
     return 'different-mints';
+  if (!swap.jupiterEvent)
+    return e.inputAmount === input.amount && e.outputAmount === output.amount
+      ? 'event-only'
+      : 'different-amounts';
   if (e.inputAmount === input.amount && e.outputAmount === output.amount)
     return e.inputMint === input.asset.mint && e.outputMint === output.asset.mint
       ? 'exact'
@@ -215,7 +219,10 @@ function routeInputs(route: MarketRoute, events: Event[]) {
         e.kind === 'unwrap' ||
         (e.kind === 'burn' &&
           legs.some(
-            (l) => l.input.id === e.id && l.action.poolSwap.settlement?.kind === 'stake-withdraw',
+            (l) =>
+              l.input.id === e.id &&
+              (l.action.poolSwap.settlement?.kind === 'stake-withdraw' ||
+                l.action.poolSwap.settlement?.kind === 'lend-redeem'),
           ))) &&
       e.source !== e.target &&
       BigInt(e.amount) > 0n &&

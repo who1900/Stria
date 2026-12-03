@@ -1,10 +1,26 @@
 import bs58 from 'bs58';
-import { SOL, SYSTEM, WSOL, type Event, type NormalizedTransaction } from './types.js';
+import {
+  SOL,
+  SYSTEM,
+  TOKEN,
+  TOKEN22,
+  WSOL,
+  type Event,
+  type NormalizedTransaction,
+} from './types.js';
 
 const stake = 'Stake11111111111111111111111111111111111111';
 const curve = '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P';
 const pumpSwap = 'pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA';
 const yolo = 'yoLovHV5eT4DNPMG2Bu1NLmq8nVygEAPrNT1Rx6vWFA';
+const limitOrder = '6Vo3245eszAb5wuqEMw8mGdbfRUdKbHhDHP5LcaGuTAB';
+const knownPrograms = new Set([stake, curve, pumpSwap, yolo, limitOrder]);
+
+function references(value: unknown, account: string): boolean {
+  if (typeof value === 'object' && value !== null)
+    return Object.values(value).some((v) => references(v, account));
+  return value === account;
+}
 
 function units(n: unknown) {
   if (typeof n === 'number' && !Number.isSafeInteger(n)) return;
@@ -36,7 +52,16 @@ export function decodeNativeAdjustments(tx: NormalizedTransaction, raw: any): bo
       depth: child.stackHeight,
     })),
   ]) as { ix: any; path: string; depth: number }[];
-  if (!rows.some((r) => [stake, curve, pumpSwap, yolo].includes(r.ix.programId))) return false;
+  const candidates = rows.filter(
+    ({ ix, depth }) =>
+      depth === 2 &&
+      ix.programId === SYSTEM &&
+      ix.parsed?.type === 'createAccount' &&
+      ix.parsed.info?.owner &&
+      !knownPrograms.has(ix.parsed.info.owner) &&
+      ![SYSTEM, TOKEN, TOKEN22].includes(ix.parsed.info.owner),
+  );
+  if (!candidates.length && !rows.some((r) => knownPrograms.has(r.ix.programId))) return false;
   const positions = new Map(rows.map((r, i) => [r.path, i]));
   const actions = new Map(tx.actions.map((a) => [a.path, a]));
   const balances = new Map(
@@ -52,6 +77,7 @@ export function decodeNativeAdjustments(tx: NormalizedTransaction, raw: any): bo
     n: bigint,
     actionId?: string,
     warning?: string,
+    lastUseOnly = false,
   ) => {
     if (
       !source ||
@@ -78,13 +104,19 @@ export function decodeNativeAdjustments(tx: NormalizedTransaction, raw: any): bo
       target,
       amount: String(n),
       asset: SOL,
-      evidence: tx.signature + ' / instruction ' + path,
+      evidence:
+        tx.signature + (lastUseOnly ? ' / inferred at last use ' : ' / instruction ') + path,
       ...(actionId ? { actionId } : {}),
       ...(warning ? { warning } : {}),
     });
     const action = actionId && tx.actions.find((a) => a.id === actionId);
     if (action && !action.eventIds.includes(id)) action.eventIds.push(id);
-    if (warning && !tx.warnings.includes(warning)) tx.warnings.push(warning);
+    if (warning && !tx.warnings.includes(warning)) {
+      // Keep this transaction-wide inference ahead of later route diagnostics,
+      // including when upgrading a snapshot that already has those diagnostics.
+      if (lastUseOnly) tx.warnings.unshift(warning);
+      else tx.warnings.push(warning);
+    }
     changed = true;
   };
   // Replay the amount available at the actual close. The same accumulator
@@ -230,6 +262,182 @@ export function decodeNativeAdjustments(tx: NormalizedTransaction, raw: any): bo
       'Inferred rent refund at instruction ' +
         path +
         ' · Jupiter YOLO appears to have returned the temporary account funding to its signer. The creation amount and signer credit match. No separate transfer was emitted.',
+    );
+  }
+  // ExecuteLimitOrder can close its own state without a System transfer.
+  // The layout is inferred. Require both escrow closures, exclusive use of
+  // the writable order account and an exact, otherwise unexplained signer credit.
+  for (const [index, ix] of msg.instructions.entries()) {
+    if (ix.programId !== limitOrder || tag(ix) !== '34213c1e2f642816' || !ix.accounts) continue;
+    const [payer, , mintIn, mintOut, , order, authority, base, input, quote, output] = ix.accounts;
+    if (
+      !order ||
+      mintIn !== base ||
+      mintOut !== quote ||
+      input === output ||
+      !msg.accountKeys.some((k: any) => k.pubkey === payer && k.signer && k.writable) ||
+      !msg.accountKeys.some((k: any) => k.pubkey === order && !k.signer && k.writable)
+    )
+      continue;
+    const state = balances.get(order),
+      signer = balances.get(payer);
+    if (!state || !signer || state.post !== '0' || BigInt(state.pre) <= 0n) continue;
+    if (
+      rows.some(
+        (r) =>
+          r.ix !== ix &&
+          (r.ix.accounts?.includes(order) ||
+            Object.values(r.ix.parsed?.info ?? {}).includes(order)),
+      )
+    )
+      continue;
+    const closes = (account: string, mint: string) => {
+      if (
+        !tx.balances.some(
+          (b) =>
+            b.account === account &&
+            b.owner === authority &&
+            b.asset.mint === mint &&
+            b.post === '0',
+        )
+      )
+        return false;
+      return (
+        groups.get(index)?.filter((child) => {
+          const info = child.parsed?.info;
+          return (
+            [TOKEN, TOKEN22].includes(child.programId) &&
+            child.stackHeight === 2 &&
+            child.parsed?.type === 'closeAccount' &&
+            info?.account === account &&
+            info.owner === authority &&
+            info.destination === payer
+          );
+        }).length === 1
+      );
+    };
+    const n = BigInt(state.pre);
+    if (
+      !closes(input, base) ||
+      !closes(output, quote) ||
+      lamports(order) !== n ||
+      lamports(payer) + n !== BigInt(signer.post)
+    )
+      continue;
+    const path = String(index);
+    emit(
+      path,
+      limitOrder,
+      'close',
+      order,
+      payer,
+      n,
+      undefined,
+      'Inferred rent refund at instruction ' +
+        path +
+        ' · ExecuteLimitOrder closed both token accounts to the signer. The order account emptied and the remaining signer credit matches it exactly. No separate SOL transfer was emitted.',
+    );
+  }
+  // A program can directly debit an account it owns. A zero final balance
+  // proves the account emptied, but cannot prove a particular direct write.
+  // Attribute only the net return of the original funding, at the final use.
+  // Do not infer how much of the funding was the rent-exempt reserve.
+  for (const { ix, path } of candidates) {
+    const {
+      source: payer,
+      newAccount: temp,
+      owner: program,
+      space,
+      lamports: amount,
+    } = ix.parsed.info;
+    const n = units(amount),
+      state = balances.get(temp),
+      signer = balances.get(payer);
+    if (
+      !n ||
+      !Number.isSafeInteger(space) ||
+      space <= 0 ||
+      !signer ||
+      msg.accountKeys.filter((k: any) => k.signer).length !== 1 ||
+      state?.pre !== '0' ||
+      state.post !== '0' ||
+      !msg.accountKeys.some((k: any) => k.pubkey === payer && k.signer && k.writable) ||
+      !msg.accountKeys.some((k: any) => k.pubkey === temp && !k.signer && k.writable)
+    )
+      continue;
+    const first = Number(path.split('.')[0]);
+    const uses = rows.filter(
+      (r) => r.ix !== ix && (references(r.ix.accounts, temp) || references(r.ix.parsed, temp)),
+    );
+    if (
+      uses.length !== 2 ||
+      uses[0].path !== String(first) ||
+      uses.some(
+        (r) => r.depth !== 1 || r.ix.programId !== program || !r.ix.accounts?.includes(payer),
+      ) ||
+      rows.filter((r) => r.ix.programId === program).length !== 2
+    )
+      continue;
+    const last = Number(uses[1].path);
+    const logs: string[] = raw.meta.logMessages ?? [];
+    if (
+      last <= first ||
+      groups.get(first)?.length !== 1 ||
+      logs.filter((x) => x === 'Program ' + program + ' invoke [1]').length !== 2 ||
+      logs.filter((x) => x === 'Program ' + program + ' success').length !== 2
+    )
+      continue;
+    // Any extra activity involving the temporary account, an opaque CPI
+    // at closing, or another unexplained balance makes the pairing ambiguous.
+    if (
+      (groups.get(last) ?? []).some((x, i) => {
+        const info = x.parsed?.info;
+        return (
+          x.stackHeight !== 2 ||
+          x.programId !== SYSTEM ||
+          x.parsed?.type !== 'transfer' ||
+          info?.source !== payer ||
+          !tx.events.some(
+            (e) =>
+              e.path === last + '.' + i &&
+              e.source === payer &&
+              e.target === info.destination &&
+              e.asset.mint === SOL.mint &&
+              e.amount === String(info.lamports),
+          )
+        );
+      })
+    )
+      continue;
+    const funding = tx.events.filter((e) => e.source === temp || e.target === temp);
+    if (
+      funding.length !== 1 ||
+      funding[0].path !== path ||
+      funding[0].kind !== 'rent' ||
+      funding[0].source !== payer ||
+      funding[0].target !== temp ||
+      funding[0].amount !== String(n) ||
+      lamports(temp) !== n ||
+      lamports(payer) + n !== BigInt(signer.post) ||
+      [...balances.values()].some(
+        (b) => b.account !== temp && b.account !== payer && lamports(b.account) !== BigInt(b.post),
+      )
+    )
+      continue;
+    emit(
+      String(last),
+      program,
+      'close',
+      temp,
+      payer,
+      n,
+      undefined,
+      'Inferred temporary account refund · The signer funded this program account at ' +
+        path +
+        '. It ended empty and the only unexplained credit exactly matches its funding. Shown at its last use (' +
+        last +
+        '). No explicit return transfer establishes the exact timing.',
+      true,
     );
   }
   return changed;

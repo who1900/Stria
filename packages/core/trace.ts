@@ -251,6 +251,12 @@ export function calculate(
         if (!allowed) attributed = 0n;
         add(dst, n, attributed);
       }
+      // Even a perfectly reconciled balance cannot prove a direct program
+      // refund or its ordering. Carry that uncertainty through later spends.
+      if (e.warning) {
+        reason ??= e.warning;
+        if (allowed) dst.reason ??= reason;
+      }
       if (started) {
         if (allowed) dst.reason ??= reason;
         result.allocations[e.id] = {

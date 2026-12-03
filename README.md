@@ -73,6 +73,24 @@ Connectivity, amount agreement and evidence for the pool address are separate ch
 
 The independent capture (SHA-256 `6eb43c9bcdd6466b80cd697164102fe01b8bd5cffcdc1fab2ac583d023f94b76`) starts at finalized slot 477084787 with the same spacing and no overlapping signatures. Use each capture's own fee schedule file. Five transactions still lack complete paths (BinaryFi twice, Obsidian, Hylo and Jupiter Lend). One Pump AMM amount differs. Three temporary WSOL accounts and one SOL balance pair retain warnings. All these limitations were present in the baseline. Of the 14 transactions outside the denominator, one invokes Jupiter to create a token account. Its discriminator remains unclassified by the benchmark. No previously strict transaction was lost in any capture.
 
+### Follow-up on 2,000 distinct finalized transactions
+
+The following results supersede the three captures above. The original ten exceptions now reconcile. BinaryFi and Obsidian layouts remain inferred. Hylo and Jupiter Lend show the collateral pair or lending market. Native accounting separates funded WSOL, remaining principal and rent. Inferred returns retain a warning. [Pump cashback](https://github.com/pump-fun/pump-public-docs/blob/main/docs/PUMP_CASHBACK_README.md) accrued to an accumulator is separate from a payment to the trader.
+
+| Sample | With routes | Positive fills throughout | Including proven zero fills | Also matched amounts and balances |
+| --- | ---: | ---: | ---: | ---: |
+| Original 1,200 | 1,167 | 1,159 | 1,167 | 1,167 |
+| Additional 400 used for development | 391 | 391 | 391 | 391 |
+| Independent 400 | 388 | 382 | 383 | 379 |
+
+These checks measure agreement with observed transfers, events and balances. In the original sample 637 routes use at least one inferred layout and ten transactions include inferred refunds. The fourth capture (SHA-256 `ab40f68204de782ef06d99452253c3c0ea5a8026315b6ffb40d7e98f1daeb76b`) prompted further changes. One extended plan still lacks an exact schema. Its two executions match separate Jupiter events and the inspector retains the plan warning.
+
+The independent capture (SHA-256 `92be261aeeaeca581d255ac1d432d95b57a8efe59db13e27cb268ed62e8efc66`) has nine distinct exceptions. Five routes are incomplete (Denali, native unwraps and a liquid staking conversion). Three input budgets differ from fills on Manifest and Phoenix. Three transactions have residual balances, including two of the incomplete routes. No previously strict route was lost.
+
+The inspector shows System Program nonce operations separately. An initial advance alone identifies a candidate. **Check nonce history** compares the message hash with the [durable nonce](https://solana.com/docs/core/transactions/durable-nonces) derived from prior chain history. Missing evidence remains inconclusive. A failed transaction can still consume a nonce.
+
+### Earlier balance audit
+
 Of the previous 393, 75 had unexplained balance changes. Token-2022 withholding explains 36, Pump volume account closures and buyback fees explain 38, and one Jupiter YOLO rent refund is inferred from the matched account lifecycle, funding and signer credit. The inspector retains that warning. A further discrepancy outside those 75 belonged to a newly decoded Sanctum withdrawal. All balances reconcile when the inferred refund is included.
 
 The optional final file freezes public mainnet mint schedules from finalized getMultipleAccounts (jsonParsed, observation slot per mint). Omitting it reproduces 36 unresolved cases. The decoder applies a known epoch rate with integer rounding and the mint cap only when every recorded balance for that mint agrees. Missing or conflicting historical rates leave discrepancies visible. The original RPC hash covers the transaction. The supplemental mint evidence travels separately in the snapshot.

@@ -24,6 +24,7 @@ import { BridgeReceipt } from './BridgeReceipt';
 import { accountLabel, labelRole, bridgeDestination } from '../../../packages/core/entities';
 import { TransferResult, type HistoryControls } from './TransferResult';
 import { MarketReplay } from './MarketReplay';
+import { NoncePanel, nonceTitle, standaloneNonce } from './NoncePanel';
 import { savedExecution, venueName } from './market-map';
 import { CurrentPathLine } from './PathAmounts';
 import { resolveConnectionPath } from '../../../packages/core/path-attribution';
@@ -384,6 +385,7 @@ function Inspector({
       <div className="inspector-scroll" key={selection}>
         {tab === 'Overview' && (
           <>
+            {tx && <NoncePanel tx={tx} selectedPath={e?.path} />}
             {tx && (
               <MarketReplay
                 key={selection}
@@ -422,6 +424,7 @@ function Inspector({
                 <p className="muted">
                   {money(s, e)} <span className="subtle">at observation</span>
                 </p>
+                {e.warning && <p className="notice">{e.warning}</p>}
                 <MovementEvidence signals={signals} />
                 <TransferResult s={s} event={e} {...historyControls} />
                 {e.asset.mint !== 'SOL' && (
@@ -750,6 +753,7 @@ function Inspector({
                 </span>
                 <h3>Transaction signature</h3>
                 <CopyValue value={tx.signature} />
+                <NoncePanel tx={tx} expanded />
                 <div className="facts">
                   <div>
                     <span>Slot / position</span>
@@ -923,6 +927,7 @@ export function App() {
       slot: number;
       time: number | null;
       failed: boolean;
+      nonce?: NonNullable<Snapshot['transactions'][number]['nonce']>[number];
       movements: {
         source: string;
         target: string;
@@ -1033,7 +1038,9 @@ export function App() {
         setStep(start >= 0 ? start : initialEvidenceStep(snapshot));
         setRevealMovement(reveal && start >= 0 ? { id: reveal } : undefined);
         setSelection(
-          chosenId && chosenIndex >= 0 && choice.inspect ? chosenId : (reopenSwap?.id ?? ''),
+          chosenId && chosenIndex >= 0 && choice.inspect
+            ? chosenId
+            : (reopenSwap?.id ?? standaloneNonce(snapshot)?.signature ?? ''),
         );
         setDirty(false);
         if (!shareToken) history.replaceState({}, '', '/?trace=' + id);
@@ -1470,7 +1477,12 @@ export function App() {
     setDirty(false);
     const transfers = allGraphEvents(next).filter((e) => e.kind === 'transfer');
     const execution = savedExecution(next);
-    if (execution) {
+    const nonce = standaloneNonce(next);
+    if (nonce) {
+      setSelection(nonce.signature);
+      setModal('');
+      setProgress(1);
+    } else if (execution) {
       setModal('');
       setSelection(execution.id);
       const output = execution.output;
@@ -1482,7 +1494,11 @@ export function App() {
       setPoolView({ id: next.id, open: false });
     } else if (poolMovements(next.transactions).length || decodedSales(next.transactions).length)
       setModal('');
-    else if (transfers.length === 1) chooseRoot(transfers[0]);
+    else if (next.transactions[0]?.nonce?.some((n) => n.kind === 'withdraw')) {
+      setModal('');
+      setStep(initialEvidenceStep(next));
+      setProgress(1);
+    } else if (transfers.length === 1) chooseRoot(transfers[0]);
     else setModal('origin');
     setPlaying(false);
   }
@@ -2342,6 +2358,14 @@ export function App() {
                       )}
                       {!walletOverview && (
                         <>
+                          {s.transactions.length === 1 && s.transactions[0].nonce?.length ? (
+                            <button
+                              className="outcome-trigger"
+                              onClick={() => setSelection(s.transactions[0].signature)}
+                            >
+                              {nonceTitle(s.transactions[0].nonce[0])} <ArrowUpRight size={12} />
+                            </button>
+                          ) : null}
                           <span>{events.length} replay steps</span>
                           <span>
                             {s.transactions.length}{' '}
@@ -2359,13 +2383,16 @@ export function App() {
                         </>
                       )}
                     </div>
-                    {!s.view.walletAddress && !s.rootEventId && !readonly && (
-                      <button className="origin-prompt" onClick={() => setModal('origin')}>
-                        <Waypoints size={17} />
-                        Choose an origin transfer to start tracing
-                        <ArrowRight size={15} />
-                      </button>
-                    )}
+                    {!s.view.walletAddress &&
+                      !s.rootEventId &&
+                      !readonly &&
+                      !standaloneNonce(s) && (
+                        <button className="origin-prompt" onClick={() => setModal('origin')}>
+                          <Waypoints size={17} />
+                          Choose an origin transfer to start tracing
+                          <ArrowRight size={15} />
+                        </button>
+                      )}
                   </CompactSlot>
                   {activeJob && (
                     <div className="job-card">
@@ -2747,12 +2774,13 @@ export function App() {
               });
               setS(next);
               history.replaceState({}, '', `/?trace=${next.id}`);
-              setSelection('');
+              const nonce = standaloneNonce(next);
+              setSelection(nonce?.signature ?? '');
               setDirty(false);
               setPlaying(false);
               setStep(initialEvidenceStep(next));
               setProgress(1);
-              setModal(next.rootEventId || next.view.walletAddress ? '' : 'origin');
+              setModal(next.rootEventId || next.view.walletAddress || nonce ? '' : 'origin');
             });
           e.target.value = '';
         }}
@@ -3202,7 +3230,13 @@ export function App() {
                           {first ? (
                             movement(first)
                           ) : (
-                            <b>{tx.failed ? 'Failed transaction' : 'No decoded transfers'}</b>
+                            <b>
+                              {tx.failed
+                                ? 'Failed transaction'
+                                : tx.nonce
+                                  ? nonceTitle(tx.nonce)
+                                  : 'No decoded transfers'}
+                            </b>
                           )}
                           <small>
                             {tx.time
@@ -3212,8 +3246,11 @@ export function App() {
                                   .slice(0, 19) + ' UTC'
                               : 'Slot ' + tx.slot}{' '}
                             ·{' '}
-                            {[...(tx.poolActivity ?? []), ...tx.protocols].join(' · ') ||
-                              short(tx.signature, 8)}
+                            {[
+                              ...(tx.nonce && (first || tx.failed) ? [nonceTitle(tx.nonce)] : []),
+                              ...(tx.poolActivity ?? []),
+                              ...tx.protocols,
+                            ].join(' · ') || short(tx.signature, 8)}
                           </small>
                         </div>
                         <ChevronRight size={16} />

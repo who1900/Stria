@@ -36,7 +36,12 @@ const captureSha256 = hash(signatures.map((sig) => JSON.stringify(sample.get(sig
 
 // Enumerate actual top-level and CPI calls independently of the decoder. Unknown
 // discriminators block strict credit. Exclude only event, ledger and ATA housekeeping.
-const auxiliary = new Set(['e445a52e51cb9a1d', 'e455b9704e4f4d02', '5368c096b4479cc6']);
+const auxiliary = new Set([
+  'e445a52e51cb9a1d',
+  'e455b9704e4f4d02',
+  '5368c096b4479cc6',
+  hash('global:create_token_account').slice(0, 16),
+]);
 const plans = new Map<string, number>();
 for (const prefix of ['', 'shared_accounts_'])
   for (const name of [
@@ -205,7 +210,9 @@ const rows = signatures.map((sig) => {
         source: action.source,
         comparison: jupiterComparison(tx, leg),
         routerEvent: action.poolSwap.jupiterEvent,
+        executionOnly: action.poolSwap.executionOnly,
         lotFill: action.poolSwap.lotFill,
+        cashback: action.poolSwap.cashback,
         inputMint: leg.input.asset.mint,
         outputMint: leg.output.asset.mint,
         input: leg.input.amount,
@@ -236,7 +243,8 @@ const rows = signatures.map((sig) => {
     unreachable,
     warnings,
     unexplained,
-    inferredRefunds: tx.warnings.filter((w) => w.startsWith('Inferred rent refund')),
+    nonce: tx.nonce,
+    inferredRefunds: tx.warnings.filter((w) => /^Inferred (rent|temporary account) refund/.test(w)),
     adjustments: tx.events
       .filter((e) => e.target.startsWith('withheld:') || e.id.includes(':native-'))
       .map((e) => ({

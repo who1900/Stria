@@ -112,16 +112,41 @@ export function verifyJupiter(tx: NormalizedTransaction, raw: any) {
       )
     )
       continue;
+    // The plan and the emitted execution records have separate schemas.
+    // An unknown plan extension invalidates adapter labels, but the router can
+    // still publish fully decodable amounts for each directly observed CPI.
+    // Replace the legacy combined diagnostic only for the call being rechecked.
+    const obsolete =
+      'Jupiter ' +
+      router.path +
+      ' · Cannot verify the full plan or execution event against the pinned IDL (';
+    tx.warnings = tx.warnings.filter((w) => !w.startsWith(obsolete));
+    const count = Number(router.args.marketPlanSteps);
+    let plan: { swap: { variant: string } }[] | undefined;
+    let decoded: Record<string, unknown> | undefined;
     try {
-      const args = exactFields(bytes.subarray(8), schema.types, spec.args);
-      const plan = args.route_plan;
-      if (!plan?.length || plan.length !== router.args.marketPlanSteps) continue;
-      // Older generic IDLs stop at unknown enum variants. Replace their partial
-      // parameters only on an exact decode, preserving event IDs and attribution.
+      decoded = exactFields(bytes.subarray(8), schema.types, spec.args);
+    } catch (error) {
+      const warning =
+        'Jupiter ' +
+        router.path +
+        ' · Plan not fully decoded (' +
+        (error as Error).message +
+        '). Execution events are checked separately.';
+      if (!tx.warnings.includes(warning)) tx.warnings.push(warning);
+    }
+    if (decoded) {
+      if (
+        !Array.isArray(decoded.route_plan) ||
+        !decoded.route_plan.length ||
+        decoded.route_plan.length !== count
+      )
+        continue;
+      plan = decoded.route_plan;
       router.args = {
         marketCalls: router.args.marketCalls,
-        marketPlanSteps: plan.length,
-        ...args,
+        marketPlanSteps: count,
+        ...decoded,
         jupiterSchema: schema.sha256,
       };
       router.instruction = spec.name;
@@ -131,6 +156,8 @@ export function verifyJupiter(tx: NormalizedTransaction, raw: any) {
           !w.startsWith('Jupiter ' + router.path + ': Unknown enum') &&
           !w.startsWith('Jupiter ' + router.path + ': Truncated instruction'),
       );
+    }
+    try {
       const depth = at < 0 ? 1 : ix.stackHeight;
       if (!depth) continue;
       const reports: { fill: Fill; path: string; index: number; position: number }[] = [];
@@ -177,7 +204,7 @@ export function verifyJupiter(tx: NormalizedTransaction, raw: any) {
               stages.push({ action, position: j });
         }
       }
-      if (!complete || reports.length !== plan.length || stages.length !== plan.length) continue;
+      if (!complete || reports.length !== count || stages.length !== count) continue;
       const zeros: ZeroExecution[] = [];
       const aligned = stages.every((stage, i) => {
         const { fill, path } = reports[i];
@@ -185,7 +212,7 @@ export function verifyJupiter(tx: NormalizedTransaction, raw: any) {
         if ('action' in stage) return fill.amm === stage.action.program;
         const { market, input, output } = stage.empty;
         if (
-          plan[i].swap.variant !== 'Manifest' ||
+          plan?.[i].swap.variant !== 'Manifest' ||
           fill.amm !== manifest ||
           fill.input_amount !== '0' ||
           fill.output_amount !== '0' ||
@@ -208,21 +235,22 @@ export function verifyJupiter(tx: NormalizedTransaction, raw: any) {
         if (!('action' in stage)) return;
         const { action } = stage;
         const { fill, path, index } = reports[i];
-        action.poolSwap!.jupiterEvent = {
+        const amounts = {
           path,
           index,
-          variant: plan[i].swap.variant,
           inputMint: fill.input_mint,
           outputMint: fill.output_mint,
           inputAmount: fill.input_amount,
           outputAmount: fill.output_amount,
         };
+        if (plan) action.poolSwap!.jupiterEvent = { ...amounts, variant: plan[i].swap.variant };
+        else action.poolSwap!.executionOnly = amounts;
       });
     } catch (error) {
       const warning =
         'Jupiter ' +
         router.path +
-        ' · Cannot verify the full plan or execution event against the pinned IDL (' +
+        ' · Cannot verify execution events against the pinned IDL (' +
         (error as Error).message +
         ').';
       if (!tx.warnings.includes(warning)) tx.warnings.push(warning);

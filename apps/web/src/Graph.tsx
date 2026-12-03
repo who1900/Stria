@@ -1,5 +1,6 @@
 import { ChevronLeft, ChevronRight, Map as MapIcon, MessageSquare, Scan } from 'lucide-react';
 import './graph-reading.css';
+import { standaloneNonce } from './NoncePanel';
 import { MapGlyph } from './MapGlyph';
 import {
   isQuietRoute,
@@ -2027,6 +2028,7 @@ function Canvas({
       }),
     );
   };
+  const nonceRecord = standaloneNonce(snapshot);
   return (
     <ReactFlow
       nodes={[...nodes.map((n) => ({ ...n, selected: picks.includes(n.id) })), ...noteNodes]}
@@ -2632,17 +2634,34 @@ function Canvas({
           </ControlButton>
         </Controls>
       )}
-      {!nodes.length && (
-        <div className="graph-empty">
-          <Route size={28} />
-          <p>No visible transfers</p>
-          <span>
-            {snapshot.view.walletAddress && !snapshot.rootEventId
-              ? 'Lower the USD minimum to see smaller transfers. Set it to 0 to include unpriced assets.'
-              : 'Adjust the asset or amount filter.'}
-          </span>
-        </div>
-      )}
+      {!nodes.length &&
+        (nonceRecord ? (
+          <div className="graph-empty">
+            <p>{nonceRecord.failed ? 'Transaction failed' : 'Nonce account activity'}</p>
+            <span>
+              No transfer to trace. The transaction details include fees and nonce instructions.
+            </span>
+            <p>
+              <button
+                className="secondary nodrag nopan"
+                style={{ pointerEvents: 'auto' }}
+                onClick={() => onSelect(nonceRecord.signature)}
+              >
+                View transaction
+              </button>
+            </p>
+          </div>
+        ) : (
+          <div className="graph-empty">
+            <Route size={28} />
+            <p>No visible transfers</p>
+            <span>
+              {snapshot.view.walletAddress && !snapshot.rootEventId
+                ? 'Lower the USD minimum to see smaller transfers. Set it to 0 to include unpriced assets.'
+                : 'Adjust the asset or amount filter.'}
+            </span>
+          </div>
+        ))}
     </ReactFlow>
   );
 }
