@@ -1095,7 +1095,7 @@ function Canvas({
           snapshot.transactions.length === 1 ||
           (inspected && tx.events.some((e) => pinned.has(e.id)));
         const pools = detail && poolMap(tx, visible);
-        if (pools && (pools.legs.length > 1 || !pools.legs[0].action.swap)) {
+        if (pools && (pools.hasHints || pools.legs.length > 1 || !pools.legs[0].action.swap)) {
           const steps = new Set(
             pools.legs.flatMap((l) => [
               l.input.id,
@@ -1127,8 +1127,15 @@ function Canvas({
         }
         for (const a of tx.actions.filter((a) => a.swap)) {
           const swap = a.swap!;
+          if (
+            !swap.input.some((id) => visible.has(id)) ||
+            !swap.output.some((id) => visible.has(id))
+          )
+            continue;
           addNode(a.id, a);
-          for (const id of a.eventIds) collapsed.add(id);
+          // Only consume the edges drawn below. The same instruction may
+          // include separate payments, refunds and nested calls.
+          for (const id of [...swap.input, ...swap.output]) collapsed.add(id);
           for (const id of swap.input) {
             const e = eventById.get(id)?.event;
             if (e) addEdge(e, owner(e, 'source'), a.id);

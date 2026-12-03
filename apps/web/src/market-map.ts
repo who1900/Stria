@@ -1,4 +1,5 @@
 import { marketRoutes } from '../../../packages/core/market-route';
+import { reviewRoute } from '../../../packages/core/market-review';
 import { needsPoolSwaps } from '../../../packages/core/pool-swaps';
 import {
   short,
@@ -7,6 +8,24 @@ import {
   type NormalizedTransaction,
   type Snapshot,
 } from '../../../packages/core/types';
+
+// A transaction can contain another router invocation for which no
+// execution could be verified. Keep that gap visible even with zero cards.
+export function missingMarketInstructions(
+  tx: NormalizedTransaction,
+  shown: Iterable<string | undefined>,
+) {
+  const ids = new Set(shown);
+  return tx.actions
+    .filter((a) => Number(a.args.marketPlanSteps) > 0 && !ids.has(a.id))
+    .map(
+      (a) =>
+        a.protocol +
+        ' · Instruction ' +
+        a.path +
+        ' has no verified execution. Raw movements remain available.',
+    );
+}
 
 export function venueName(action: Action) {
   switch (action.protocol) {
@@ -31,6 +50,24 @@ export function poolMap(tx: NormalizedTransaction, visible: ReadonlySet<string>)
   const source = new Map<string, Action>(),
     target = new Map<string, Action>();
   const labels = new Map<string, string>();
+  const hints = new Map<string, string>();
+  for (const route of routes) {
+    const check = reviewRoute(tx, route);
+    for (const { action } of route.legs) {
+      const hint = !check.pathComplete
+        ? 'Partial path'
+        : check.balances.length
+          ? 'Check balance'
+          : check.unmatched.length
+            ? 'Check amounts'
+            : action.poolSwap.inferred
+              ? 'Inferred'
+              : action.poolSwap.aggregateEvent
+                ? 'Split fill'
+                : '';
+      if (hint) hints.set(action.id, hint);
+    }
+  }
   const relays = new Set<string>();
   const terminals = new Set(routes.flatMap((r) => r.receipts.map((e) => e.id)));
   for (const [i, leg] of legs.entries()) {
@@ -39,6 +76,7 @@ export function poolMap(tx: NormalizedTransaction, visible: ReadonlySet<string>)
     labels.set(
       leg.action.id,
       (legs.length > 1 ? i + 1 + ' · ' : '') +
+        (hints.has(leg.action.id) ? hints.get(leg.action.id) + ' · ' : '') +
         (leg.action.poolSwap.settlement
           ? {
               rfq: 'Maker',
@@ -64,7 +102,7 @@ export function poolMap(tx: NormalizedTransaction, visible: ReadonlySet<string>)
   for (const leg of legs) if (funded.has(leg.input.source)) relays.add(leg.input.source);
   const side = (e: Event, end: 'source' | 'target', owner: string) =>
     (end === 'source' ? source : target).get(e.id)?.id ?? (relays.has(e[end]) ? e[end] : owner);
-  return { legs, labels, side };
+  return { legs, labels, side, hasHints: hints.size > 0 };
 }
 
 type StageBookmark = { caseId: string; signature: string; output: string };

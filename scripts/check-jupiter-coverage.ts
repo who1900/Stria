@@ -1,28 +1,34 @@
-// Offline. From repository root run tsx scripts/check-jupiter-coverage.ts CAPTURE_DIR [PREVIOUS_JSON] [FEE_SCHEDULES_JSON].
-// CAPTURE_DIR contains Jupiter1.json ... Jupiter4.json arrays of jsonParsed mainnet transactions.
+// Offline. From repository root run tsx scripts/check-jupiter-coverage.ts CAPTURE_DIR [PREVIOUS_JSON] [FEE_SCHEDULES_JSON] [EXCLUDE_REPORT ...].
+// CAPTURE_DIR contains numbered Jupiter*.json arrays of jsonParsed mainnet transactions.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import bs58 from 'bs58';
+import { auditLedger } from './jupiter-ledger.js';
 import { normalize, applyTransferFees } from '../packages/core/normalize.js';
 import {
   marketRoutes,
+  positiveStepPaths,
   jupiterComparison,
   type MarketRoute,
 } from '../packages/core/market-route.js';
+import { matchedExecution, reviewRoute } from '../packages/core/market-review.js';
 import { JUPITER } from '../packages/core/pool-routers.js';
+import { calculate } from '../packages/core/trace.js';
 import { SOL, type Event } from '../packages/core/types.js';
 
-const [dir, previous, feeFile] = process.argv.slice(2);
+const [dir, baseline, feesPath, ...exclude] = process.argv.slice(2);
+const previous = baseline === '-' ? undefined : baseline;
+const feeFile = feesPath === '-' ? undefined : feesPath;
 assert(dir, 'Expected capture directory and optional previous JSON report');
 const read = (file: string) => JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
 const registry = read('data/registry.json');
 const schedules = feeFile ? read(feeFile).accounts : {};
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 const sample = new Map<string, any>();
-for (let i = 1; i <= 4; i++) {
-  for (const raw of read(join(dir, 'Jupiter' + i + '.json'))) {
+for (const file of readdirSync(dir).filter((f) => /^Jupiter[0-9]+\.json$/.test(f))) {
+  for (const raw of read(join(dir, file))) {
     const sig = raw.transaction.signatures[0];
     assert(sig);
     if (sample.has(sig)) assert.deepEqual(raw, sample.get(sig), 'Conflicting records for ' + sig);
@@ -31,6 +37,14 @@ for (let i = 1; i <= 4; i++) {
 }
 const signatures = [...sample.keys()].sort();
 assert(signatures.length);
+for (const file of exclude) {
+  const prior = read(file);
+  assert(Array.isArray(prior.rows) && prior.rows.length, 'Missing exclusion signatures');
+  for (const { sig } of prior.rows) {
+    assert(typeof sig === 'string' && sig.length, 'Invalid exclusion signature');
+    assert(!sample.has(sig), 'Overlapping evaluation signature ' + sig);
+  }
+}
 const signaturesSha256 = hash(signatures.join('\n'));
 const captureSha256 = hash(signatures.map((sig) => JSON.stringify(sample.get(sig))).join('\n'));
 
@@ -177,10 +191,10 @@ const rows = signatures.map((sig) => {
       continue;
     }
     const zero = action?.zeroExecutions ?? [];
-    const paths = new Set([...decoded, ...zero.map((z) => z.path)]);
-    if (paths.size !== steps || paths.size !== decoded.size + zero.length)
-      allStepsAccounted = false;
-    if (decoded.size !== steps) issues.add('planned step count mismatch');
+    const fills = positiveStepPaths(route.legs);
+    const paths = new Set([...fills, ...zero.map((z) => z.path)]);
+    if (paths.size !== steps || paths.size !== fills.size + zero.length) allStepsAccounted = false;
+    if (fills.size !== steps) issues.add('planned step count mismatch');
     if (!route.inputs.length) issues.add('missing source debit');
     if (route.legs.some((l) => !l.receipts.length)) issues.add('missing reachable receipt');
     unreachable.push(...disconnected(route, tx.events));
@@ -209,6 +223,7 @@ const rows = signatures.map((sig) => {
         instruction: action.instruction,
         source: action.source,
         comparison: jupiterComparison(tx, leg),
+        aggregateEvent: action.poolSwap.aggregateEvent,
         routerEvent: action.poolSwap.jupiterEvent,
         executionOnly: action.poolSwap.executionOnly,
         lotFill: action.poolSwap.lotFill,
@@ -234,20 +249,66 @@ const rows = signatures.map((sig) => {
   const nativeWarnings = tx.warnings.filter((w) =>
     /^(Unverified WSOL replay|WSOL (reserve on|close backing))/.test(w),
   );
+  const reviews = j.map((r) => reviewRoute(tx, r));
+  const ledger = auditLedger(raw, tx.events);
+  // Exercise the actual attribution engine independently of route coverage.
+  // One deterministic seed per invocation. Bounds are necessary invariants,
+  // never evidence of ownership or of the uniquely correct attribution.
+  const limits = new Map(tx.events.map((e) => [e.id, BigInt(e.amount)]));
+  const attribution = j.flatMap((route) => {
+    const seed = route.inputs.find((e) => e.kind === 'transfer' && BigInt(e.amount) > 0n);
+    if (!seed) return [];
+    return (['LIFO', 'FIFO', 'HAIRCUT'] as const).map((model) => {
+      const result = calculate({
+        transactions: [tx],
+        rootEventId: seed.id,
+        rootAmount: seed.amount,
+        model,
+        coverage: [],
+        days: 7,
+      });
+      for (const a of Object.values(result.allocations)) {
+        const n = BigInt(a.amount);
+        assert(n >= 0n && n <= limits.get(a.eventId)!, 'Invalid allocation ' + a.eventId);
+      }
+      for (const b of result.balances)
+        assert(
+          BigInt(b.tracked) >= 0n && BigInt(b.tracked) <= BigInt(b.total),
+          'Invalid tracked balance ' + sig,
+        );
+      return {
+        model,
+        seed: seed.path,
+        receipts: route.receipts.map((e) => {
+          const allocation = result.allocations[e.id];
+          return {
+            path: e.path,
+            amount: allocation?.unavailable ? null : allocation?.amount,
+            status: allocation?.status ?? 'before seed',
+            reason: allocation?.reason,
+          };
+        }),
+      };
+    });
+  });
   const amountsChecked =
     venues.length > 0 &&
-    venues.every((v) =>
-      [
-        'exact',
-        'native',
-        'fees',
-        'event-only',
-        'input-limit',
-        'quote-budget',
-        'lot-budget',
-        'book-budget',
-      ].includes(v.comparison),
-    );
+    j.every((r) => r.legs.every((l) => matchedExecution(jupiterComparison(tx, l))));
+  const missingLayouts = Object.entries(missing).map(([path, program]) => {
+    const [index, inner] = path.split('.').map(Number);
+    const ix =
+      inner === undefined
+        ? raw.transaction.message.instructions[index]
+        : raw.meta.innerInstructions?.find((g: any) => g.index === index)?.instructions[inner];
+    const data = ix?.data ? Buffer.from(bs58.decode(ix.data)) : undefined;
+    return {
+      path,
+      program,
+      tag: data?.toString('hex', 0, 8),
+      bytes: data?.length,
+      accounts: ix?.accounts?.length,
+    };
+  });
   return {
     sig,
     ok,
@@ -255,9 +316,16 @@ const rows = signatures.map((sig) => {
     accounted,
     amountsChecked,
     nativeWarnings,
+    limitations: tx.warnings.filter((w) => w.startsWith('Manifest self-match at ')),
+    reviews,
+    attribution,
+    ledger,
+    missingLayouts,
     reconciled:
       accounted &&
       amountsChecked &&
+      reviews.every((r) => r.matched) &&
+      !ledger.differences.length &&
       !unexplained.length &&
       nativeWarnings.every((w) => w.startsWith('WSOL reserve on')),
     zero,
@@ -290,16 +358,31 @@ const rows = signatures.map((sig) => {
 function compare(file: string) {
   const report = read(file);
   if (report.captureSha256) assert.equal(report.captureSha256, captureSha256, 'Capture changed');
+  if (report.feeSchedulesSha256)
+    assert.equal(report.feeSchedulesSha256, feeHash, 'Fee schedules changed');
   const prior = (report.rows ?? report) as typeof rows;
   assert.deepEqual(prior.map((r) => r.sig).sort(), signatures, 'Signature sample changed');
   const old = new Map(prior.map((r) => [r.sig, r]));
-  const changes = (key: 'ok' | 'strict') => ({
+  const changes = (key: 'ok' | 'strict' | 'accounted' | 'reconciled') => ({
     gained: rows.filter((r) => r[key] && !old.get(r.sig)![key]).map((r) => r.sig),
     lost: rows.filter((r) => !r[key] && old.get(r.sig)![key]).map((r) => r.sig),
   });
   assert(prior.every((r) => typeof r.ok === 'boolean'));
   return {
     ...changes('ok'),
+    accountedChanges: prior.every((r) => typeof r.accounted === 'boolean')
+      ? changes('accounted')
+      : undefined,
+    reconciledChanges: prior.every((r) => typeof r.reconciled === 'boolean')
+      ? changes('reconciled')
+      : undefined,
+    newResiduals: rows
+      .filter(
+        (r) =>
+          r.ledger.differences.length &&
+          (old.get(r.sig)?.ledger?.differences ?? old.get(r.sig)?.unexplained)?.length === 0,
+      )
+      .map((r) => r.sig),
     newlyDocumented: rows
       .filter(
         (r) =>
@@ -324,6 +407,38 @@ function compare(file: string) {
       : undefined,
   };
 }
+const feeHash = feeFile ? hash(JSON.stringify(read(feeFile))) : undefined;
+const comparison = previous ? compare(previous) : undefined;
+// Group by failure mechanism and instruction shape. Keep the actual
+// signatures for reproduction, including failures outside the denominator.
+const groups = new Map<string, Set<string>>();
+for (const r of rows) {
+  const reasons = new Set<string>();
+  if (r.ledger.differences.length) reasons.add('RPC balance mismatch');
+  if (r.calls.length && !r.reconciled) {
+    for (const warning of r.limitations) reasons.add(warning.split(' at ')[0]);
+    for (const m of r.missingLayouts)
+      reasons.add(['Unverified invocation', m.program, m.tag, m.bytes, m.accounts].join(' / '));
+    for (const issue of r.issues) reasons.add(issue);
+    for (const v of r.venues)
+      if (v.comparison === 'absent' || v.comparison.startsWith('different-'))
+        reasons.add(v.name + ' / ' + v.comparison);
+    if (!reasons.size) reasons.add(r.reviews.find((x) => !x.matched)?.title ?? 'Review required');
+  }
+  for (const reason of reasons) {
+    if (!groups.has(reason)) groups.set(reason, new Set());
+    groups.get(reason)!.add(r.sig);
+  }
+}
+const regressions = new Set([
+  ...(comparison?.lost ?? []),
+  ...(comparison?.strictChanges?.lost ?? []),
+  ...(comparison?.accountedChanges?.lost ?? []),
+  ...(comparison?.reconciledChanges?.lost ?? []),
+  ...(comparison?.newResiduals ?? []),
+  ...(comparison?.lostDocumented ?? []),
+]);
+if (regressions.size || rows.some((r) => r.ledger.differences.length)) process.exitCode = 1;
 console.log(
   JSON.stringify(
     {
@@ -332,10 +447,16 @@ console.log(
       jupiterStages: rows.reduce((n, r) => n + r.venues.length, 0),
       unexplainedTransactions: rows.filter((r) => r.unexplained.length).length,
       inferredRefundTransactions: rows.filter((r) => r.inferredRefunds.length).length,
-      feeSchedulesSha256: feeFile ? hash(JSON.stringify(read(feeFile))) : undefined,
+      feeSchedulesSha256: feeHash,
+      checkedPairs: rows.reduce((n, r) => n + r.ledger.pairs + r.ledger.temporaryPairs, 0),
+      modelRuns: rows.reduce((n, r) => n + r.attribution.length, 0),
+      regressions: [...regressions],
+      failureGroups: [...groups]
+        .map(([reason, ids]) => ({ reason, count: ids.size, signatures: [...ids] }))
+        .sort((a, b) => b.count - a.count),
       signaturesSha256,
       captureSha256,
-      ...(previous ? compare(previous) : {}),
+      ...comparison,
       rows,
     },
     null,

@@ -1,6 +1,6 @@
 import bs58 from 'bs58';
-import { accountRefunds, perps, references } from './account-refunds.js';
-import { VAULT_LIQUID } from './vault-liquid.js';
+import { accountRefunds, checksRefunds, references } from './account-refunds.js';
+import { lifetimeEnded } from './closure-evidence.js';
 import {
   SOL,
   SYSTEM,
@@ -57,9 +57,7 @@ export function decodeNativeAdjustments(tx: NormalizedTransaction, raw: any): bo
       !knownPrograms.has(ix.parsed.info.owner) &&
       ![SYSTEM, TOKEN, TOKEN22].includes(ix.parsed.info.owner),
   );
-  const checkRefunds = rows.some(
-    ({ ix }) => ix.programId === perps || ix.programId === VAULT_LIQUID,
-  );
+  const checkRefunds = rows.some(({ ix }) => checksRefunds(ix.programId));
   if (!checkRefunds && !candidates.length && !rows.some((r) => knownPrograms.has(r.ix.programId)))
     return false;
   const positions = new Map(rows.map((r, i) => [r.path, i]));
@@ -167,7 +165,10 @@ export function decodeNativeAdjustments(tx: NormalizedTransaction, raw: any): bo
         event.instruction === 'CloseUserVolumeAccumulatorEvent'
       ) {
         const account = a.user_volume_accumulator;
-        if (balances.get(account)?.post === '0')
+        if (
+          ix.accounts?.[3] === program &&
+          lifetimeEnded(rows, j + 1, program, account, balances.get(account)?.post)
+        )
           emit(path, program, 'close', account, a.user, lamports(account, i), parent.id);
       }
       if (
@@ -181,7 +182,53 @@ export function decodeNativeAdjustments(tx: NormalizedTransaction, raw: any): bo
       ) {
         const amount = units(event.args.buyback_fee),
           fee = units(event.args.fee);
-        if (amount && fee && amount <= fee && a.buyback_fee_recipient !== SYSTEM)
+        if (amount && fee && amount <= fee && a.buyback_fee_recipient !== SYSTEM) {
+          // TradeEvent reports the fee even when the buyer already paid it
+          // via System CPI. Check both complete journals before retiring a
+          // redundant synthetic entry from a saved transaction.
+          const target = a.buyback_fee_recipient,
+            curveAccount = a.bonding_curve;
+          const id = tx.signature + ':' + child.path + ':native-fee';
+          const old = tx.events.find((e) => e.id === id);
+          const direct = tx.events.filter((e) => {
+            const k = positions.get(e.path);
+            return (
+              k !== undefined &&
+              k > i &&
+              k < j &&
+              rows[k].depth === depth + 1 &&
+              e.kind === 'transfer' &&
+              e.program === SYSTEM &&
+              e.asset.mint === SOL.mint &&
+              e.target === target &&
+              e.amount === String(amount)
+            );
+          });
+          if (
+            balances.has(curveAccount) &&
+            balances.has(target) &&
+            direct.length === 1 &&
+            (!old ||
+              (old.source === curveAccount &&
+                old.target === target &&
+                old.amount === String(amount)))
+          ) {
+            const extra = old ? amount : 0n;
+            if (
+              String(lamports(curveAccount, rows.length) + extra) ===
+                balances.get(curveAccount)?.post &&
+              String(lamports(target, rows.length) - extra) === balances.get(target)?.post
+            ) {
+              if (old) {
+                tx.events = tx.events.filter((e) => e !== old);
+                for (const action of tx.actions)
+                  action.eventIds = action.eventIds.filter((key) => key !== id);
+                (tx.replacedFees ??= {})[id] = direct[0].id;
+                changed = true;
+              }
+              continue;
+            }
+          }
           emit(
             child.path,
             program,
@@ -191,6 +238,7 @@ export function decodeNativeAdjustments(tx: NormalizedTransaction, raw: any): bo
             amount,
             parent.id,
           );
+        }
       }
     }
   }
@@ -287,9 +335,7 @@ export function decodeNativeAdjustments(tx: NormalizedTransaction, raw: any): bo
     if (
       rows.some(
         (r) =>
-          r.ix !== ix &&
-          (r.ix.accounts?.includes(order) ||
-            Object.values(r.ix.parsed?.info ?? {}).includes(order)),
+          r.ix !== ix && (r.ix.accounts?.includes(order) || references(r.ix.parsed?.info, order)),
       )
     )
       continue;
@@ -446,7 +492,10 @@ export function decodeNativeAdjustments(tx: NormalizedTransaction, raw: any): bo
     const writable = new Set<string>(
       msg.accountKeys.filter((k: any) => k.writable).map((k: any) => k.pubkey),
     );
-    for (const r of accountRefunds(tx, rows, writable, lamports))
+    const signers = new Set<string>(
+      msg.accountKeys.filter((k: any) => k.signer).map((k: any) => k.pubkey),
+    );
+    for (const r of accountRefunds(tx, rows, writable, signers, lamports))
       emit(
         r.path,
         r.program,

@@ -1,9 +1,12 @@
+import bs58 from 'bs58';
 import { bindAccounts, type Layout, type Leg } from './pool-layout.js';
-import { SYSTEM, TOKEN, TOKEN22, WSOL } from './types.js';
+import { SYSTEM, TOKEN, TOKEN22, WSOL, type Event } from './types.js';
 import { VAULT_LIQUID, vaultBuy, vaultIdl } from './vault-liquid.js';
+import { NUMERAIRE, numeraireLayout } from './numeraire.js';
 
 const spl = 'SwaPpA9LAaLfeLi3a68M4DjnLqgtticKg6CnyNwgAC8';
 const orca = 'DjVE6JNiYqPL2QXyCUUh8rNjHrbz9hXHNYt99MQ59qw1';
+export const orcaV2 = '9W959DqEETiGZocYWCQPaJ6sBmUzgfxXfqGeTEdp3aQP';
 const dexlab = 'DSwpgjMvXhtGn6BsbqmacdBZyfLj6jSWf3HJpdJtmg6N';
 const bonk = 'BSwp6bEBihVLdqJRKGgzjcGLHkcTuzmSo1TQkHepzH8p';
 const aldrin = 'AMM55ShdkoGRB5jVYPjWziwk8m5MpwyDgsMWHaMSQWH6';
@@ -30,6 +33,13 @@ export const extraVenues = new Map<string, [string, string]>([
     ],
   ],
   [dexlab, ['DexLab', '']],
+  [
+    orcaV2,
+    [
+      'Orca Token Swap',
+      'orca-so/typescript-sdk/blob/c57a4aaa4ca625153365a2b834fb21493dfe992d/src/public/utils/web3/instructions/pool-instructions.ts',
+    ],
+  ],
   [bonk, ['BonkSwap', 'https://idl.solana.com/api/idl?programId=' + bonk]],
   [aldrin, ['Aldrin', 'https://unpkg.com/@aldrin_exchange/sdk@0.4.51/dist/esm/pools/pool.js']],
   [
@@ -44,11 +54,12 @@ export const extraVenues = new Map<string, [string, string]>([
   [peg, ['Sanctum Prop S', '']],
   [binary, ['BinaryFi', '']],
   [obsidian, ['Obsidian', '']],
+  [NUMERAIRE, ['Perena Numeraire', 'https://idl.solana.com/api/idl?programId=' + NUMERAIRE]],
 ]);
 const token = (p: string) => p === TOKEN || p === TOKEN22;
 
 export const usesSwapLimit = (program: string) =>
-  program === spl || program === orca || program === dexlab;
+  program === spl || program === orca || program === orcaV2 || program === dexlab;
 
 export function extraLayout(program: string, b: Uint8Array, a: string[]): Layout | undefined {
   if (b.length < 8) return;
@@ -56,6 +67,7 @@ export function extraLayout(program: string, b: Uint8Array, a: string[]): Layout
   const u64 = (i: number) => v.getBigUint64(i, true);
   const swap = v.getBigUint64(0) === 0xf8c69e91e17587c8n;
   const leg = bindAccounts(a);
+  if (program === NUMERAIRE) return numeraireLayout(b, a);
   if (program === VAULT_LIQUID) {
     const buy = vaultBuy(program, b, a);
     if (!buy) return;
@@ -104,10 +116,7 @@ export function extraLayout(program: string, b: Uint8Array, a: string[]): Layout
     const isBinary = program === binary;
     if (isBinary) {
       if (
-        !(
-          (b.length === 17 && a.length === 15) ||
-          (b.length === 18 && a.length === 16 && b[17] === 2)
-        ) ||
+        !((b.length === 17 && a.length === 15) || (b.length === 18 && a.length === 16)) ||
         b[0] !== 8 ||
         u64(9) !== 0n ||
         a[12] !== instructions
@@ -124,18 +133,19 @@ export function extraLayout(program: string, b: Uint8Array, a: string[]): Layout
     const m = isBinary ? 4 : 6,
       t = isBinary ? 10 : 8;
     if (!token(a[t]) || !token(a[t + 1])) return;
+    if (isBinary && new Set(a.slice(2, 10)).size !== 8) return;
     const amount = String(u64(1));
     return {
       instruction: 'swap',
       user: a[0],
       inferred: true,
-      args: { amount_in: amount },
+      args: { amount_in: amount, ...(isBinary && b.length === 18 ? { opaque_tag: b[17] } : {}) },
       legs: [
         isBinary
           ? [leg(2, 8, 6, 7, 9, 4, 5), leg(2, 8, 7, 6, 9, 5, 4)]
           : [leg(1, 4, 2, 3, 5, 6, 7), leg(1, 4, 3, 2, 5, 7, 6)],
       ],
-      validate(input, output, events, authority, signer) {
+      validate(input, output, events, authority, signer, evidence) {
         const reverse = input.asset.mint !== a[m];
         const owner = isBinary ? a[3] : output.source;
         return (
@@ -148,7 +158,10 @@ export function extraLayout(program: string, b: Uint8Array, a: string[]): Layout
           input.targetOwner === (isBinary ? a[3] : input.target) &&
           output.sourceOwner === owner &&
           input.program === a[t + (reverse ? 1 : 0)] &&
-          output.program === a[t + (reverse ? 0 : 1)]
+          output.program === a[t + (reverse ? 0 : 1)] &&
+          (!isBinary ||
+            b.length === 17 ||
+            binaryReturn(evidence.records()?.returns, b[17], reverse, input, output))
         );
       },
     };
@@ -175,7 +188,7 @@ export function extraLayout(program: string, b: Uint8Array, a: string[]): Layout
     },
     inferred: program === dexlab || program === peg || program === denali,
     feeTargets: referral ? [referral.target] : [],
-    validate(input, output, events, authority, signer) {
+    validate(input, output, events, authority, signer, evidence) {
       if (
         !owner ||
         authority !== owner ||
@@ -194,12 +207,19 @@ export function extraLayout(program: string, b: Uint8Array, a: string[]): Layout
         if (input.program !== a[11] || output.program !== a[12]) return false;
       } else if (program === denali) {
         if (input.program !== a[6 + b[8]] || output.program !== a[7 - b[8]]) return false;
+        if (
+          u64(17) !== 0n &&
+          (u64(17) !== BigInt(output.amount) ||
+            !denaliEvent(evidence.children(), a, input, output, evidence.slot))
+        )
+          return false;
       } else if (input.program !== TOKEN || output.program !== TOKEN) return false;
       if (events.length === 2) return true;
       const fee = events[2];
       return (
         events.length === 3 &&
         !!referral &&
+        (fee.target !== output.target || fee.amount === '0') &&
         fee.program === output.program &&
         fee.asset.id === output.asset.id &&
         fee.source === output.source &&
@@ -213,7 +233,7 @@ export function extraLayout(program: string, b: Uint8Array, a: string[]): Layout
   // The original Orca SDK uses SPL directly. DexLab matches the multi-token
   // layout, but lacks an independently verified deployment schema.
   if (
-    (program === spl || program === orca) &&
+    (program === spl || program === orca || program === orcaV2) &&
     b.length === 17 &&
     b[0] === 1 &&
     [10, 11].includes(a.length) &&
@@ -277,14 +297,13 @@ export function extraLayout(program: string, b: Uint8Array, a: string[]): Layout
       args: { ...l.args, price_limit: String((u64(24) << 64n) | u64(16)), x_to_y: xToY },
     };
   }
-  // Only the observed payloads are supported. Do not assign semantics
-  // to trailing zero bytes without a published schema.
+  // A nonzero trailing value needs independent evidence from the emitted
+  // settlement below. Its instruction semantics remain undocumented.
   if (
     program === denali &&
     b.length === 25 &&
     v.getBigUint64(0) === 0x68688356a1bdb4d8n &&
     b[8] <= 1 &&
-    u64(17) === 0n &&
     a.length === 14 &&
     token(a[6]) &&
     token(a[7]) &&
@@ -292,6 +311,7 @@ export function extraLayout(program: string, b: Uint8Array, a: string[]): Layout
   )
     return {
       ...trade(b[8] ? leg(1, 11, 5, 4, 10, 3, 2) : leg(1, 10, 4, 5, 11, 2, 3), a[0], a[1], u64(9)),
+      args: { amount_in: String(u64(9)), opaque_value: String(u64(17)) },
       instruction: 'swap_exact_in',
     };
   // Per-LST state is account 4. The shared vault authority (6) is not a pool.
@@ -304,4 +324,52 @@ export function extraLayout(program: string, b: Uint8Array, a: string[]): Layout
     a[7] === TOKEN
   )
     return trade({ ...leg(4, 0, 1, 3, 2), inputMint: WSOL }, a[5], a[6], u64(1));
+}
+
+// An unknown field is never interpreted as a direction or price. Only use
+// layouts whose fixed accounts and independently emitted execution agree.
+function binaryReturn(
+  records: string[] | undefined,
+  tag: number,
+  reverse: boolean,
+  input: Event,
+  output: Event,
+) {
+  if (records?.length !== 1 || !/^[A-Za-z0-9+/]{159}=$/.test(records[0])) return false;
+  const bytes = Uint8Array.from(atob(records[0]), (c) => c.charCodeAt(0));
+  const view = new DataView(bytes.buffer);
+  // Inferred return layout. The final instruction byte is echoed at 116.
+  // Check both quantities and the actual direction against the vault mints.
+  return (
+    bytes.length === 119 &&
+    bytes[0] === 0 &&
+    bytes[1] === Number(reverse) &&
+    bytes[116] === tag &&
+    bytes[118] === 1 &&
+    view.getBigUint64(2, true) === BigInt(input.amount) &&
+    view.getBigUint64(10, true) === BigInt(output.amount)
+  );
+}
+function denaliEvent(
+  children: { accounts: string[]; data: string }[],
+  accounts: string[],
+  input: Event,
+  output: Event,
+  slot: number,
+) {
+  const records = children.filter((c) => c.accounts.length === 1 && c.accounts[0] === accounts[12]);
+  if (records.length !== 1) return false;
+  const bytes = bs58.decodeUnsafe(records[0].data);
+  if (!bytes || bytes.length !== 105) return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return (
+    view.getBigUint64(0) === 0xe445a52e51cb9a1dn &&
+    view.getBigUint64(8) === 0x96a61ae11c59264fn &&
+    bs58.encode(bytes.slice(16, 48)) === accounts[1] &&
+    bs58.encode(bytes.slice(48, 80)) === accounts[0] &&
+    bytes[80] === Number(input.asset.mint !== accounts[2]) &&
+    view.getBigUint64(81, true) === BigInt(input.amount) &&
+    view.getBigUint64(89, true) === BigInt(output.amount) &&
+    view.getBigUint64(97, true) === BigInt(slot)
+  );
 }

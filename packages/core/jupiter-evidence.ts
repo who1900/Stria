@@ -2,6 +2,7 @@ import bs58 from 'bs58';
 import schema from './jupiter-schema.json' with { type: 'json' };
 import { exactFields, isAnchorEvent } from './idl.js';
 import { manifest, otherLayout } from './other-markets.js';
+import { aggregateMatches, splitCandidates, type Step } from './jupiter-aggregate.js';
 import {
   TOKEN,
   TOKEN22,
@@ -80,12 +81,102 @@ function emptyBook(
   return { market: leg.pool, input, output };
 }
 
+type Report = { fill: Fill; path: string; index: number; position: number };
+type Stage =
+  | { action: Action; position: number }
+  | { empty: NonNullable<ReturnType<typeof emptyBook>>; position: number };
+
+function amounts({ fill, path, index }: Report) {
+  return {
+    path,
+    index,
+    inputMint: fill.input_mint,
+    outputMint: fill.output_mint,
+    inputAmount: fill.input_amount,
+    outputAmount: fill.output_amount,
+  };
+}
+
+function combined(
+  report: Report,
+  routerPath: string,
+  stepIndex: number,
+  variant: string,
+  paths: string[],
+) {
+  return {
+    ...amounts(report),
+    variant,
+    paths,
+    routerPath,
+    stepIndex,
+    reportedProgram: report.fill.amm,
+  };
+}
+
+// DynamicV2 can report a single total for several candidate pools. Match
+// contiguous prefixes only. Each state records how many CPIs have been
+// consumed; null means two or more partitions led there. Never guess between
+// partitions, skip unknown CPIs or cross a report boundary.
+function align(
+  tx: NormalizedTransaction,
+  routerPath: string,
+  reports: Report[],
+  stages: Stage[],
+  plan?: Step[],
+) {
+  if (stages.length < reports.length) return;
+  let states = new Map<number, Stage[][] | null>([[0, []]]);
+  for (const [i, report] of reports.entries()) {
+    const swap = plan?.[i].swap;
+    const { limit } = splitCandidates(swap);
+    const next = new Map<number, Stage[][] | null>();
+    const lastInBatch = reports[i + 1]?.position !== report.position;
+    for (const [start, prefix] of states) {
+      const group: Stage[] = [];
+      const paths: string[] = [];
+      const max = Math.min(Math.max(1, limit), stages.length - start - (reports.length - i - 1));
+      for (let n = 1; n <= max; n++) {
+        const stage = stages[start + n - 1];
+        if (stage.position >= report.position) break;
+        if ('action' in stage) {
+          paths.push(stage.action.path);
+        } else if (n > 1 || report.fill.amm !== manifest) break;
+        group.push(stage);
+        const end = start + n;
+        if (lastInBatch && stages[end]?.position < report.position) continue;
+        // A split report can name only its final venue. Earlier calls still
+        // have to bind to distinct decoded candidates and the exact totals.
+        if ('action' in stage && stage.action.program !== report.fill.amm) continue;
+        if (
+          n > 1 &&
+          (paths.length !== n ||
+            !aggregateMatches(tx, combined(report, routerPath, i, swap!.variant, paths)))
+        )
+          continue;
+        next.set(end, next.has(end) || !prefix ? null : [...prefix, [...group]]);
+      }
+    }
+    if (!next.size) return;
+    states = next;
+  }
+  return states.get(stages.length) ?? undefined;
+}
+
 // Scope by call depth, not just signature. The event's "amm" field is the
 // invoked program. It cannot establish which of that program's pools was used.
 export function verifyJupiter(tx: NormalizedTransaction, raw: any) {
   if (tx.failed) return;
   const routers = tx.actions.filter((a) => a.program === schema.program && a.args.marketPlanSteps);
   if (!routers.length) return;
+  // On upgrades the old snapshot may already contain execution evidence.
+  // A failed recheck must not leave a stale match attached to a leg.
+  for (const { poolSwap } of tx.actions)
+    if (poolSwap) {
+      delete poolSwap.jupiterEvent;
+      delete poolSwap.executionOnly;
+      delete poolSwap.aggregateEvent;
+    }
   const msg = raw.transaction.message,
     loaded = raw.meta.loadedAddresses;
   const keys = msg.accountKeys.map((k: any) => k.pubkey ?? k);
@@ -95,6 +186,12 @@ export function verifyJupiter(tx: NormalizedTransaction, raw: any) {
   const program = (ix: any) => key(ix.programId ?? ix.programIdIndex);
   for (const router of routers) {
     delete router.zeroExecutions;
+    if (router.args.jupiterSchema) {
+      router.args = {
+        marketCalls: router.args.marketCalls,
+        marketPlanSteps: router.args.marketPlanSteps,
+      };
+    }
     const [top, at = -1] = router.path.split('.').map(Number);
     const inner = raw.meta.innerInstructions?.find((g: any) => g.index === top)?.instructions ?? [];
     const ix = at < 0 ? msg.instructions[top] : inner[at];
@@ -122,7 +219,7 @@ export function verifyJupiter(tx: NormalizedTransaction, raw: any) {
       ' · Cannot verify the full plan or execution event against the pinned IDL (';
     tx.warnings = tx.warnings.filter((w) => !w.startsWith(obsolete));
     const count = Number(router.args.marketPlanSteps);
-    let plan: { swap: { variant: string } }[] | undefined;
+    let plan: Step[] | undefined;
     let decoded: Record<string, unknown> | undefined;
     try {
       decoded = exactFields(bytes.subarray(8), schema.types, spec.args);
@@ -160,11 +257,8 @@ export function verifyJupiter(tx: NormalizedTransaction, raw: any) {
     try {
       const depth = at < 0 ? 1 : ix.stackHeight;
       if (!depth) continue;
-      const reports: { fill: Fill; path: string; index: number; position: number }[] = [];
-      const stages: (
-        | { action: Action; position: number }
-        | { empty: NonNullable<ReturnType<typeof emptyBook>>; position: number }
-      )[] = [];
+      const reports: Report[] = [];
+      const stages: Stage[] = [];
       let complete = true;
       for (let j = at + 1; j < inner.length; j++) {
         const child = inner[j];
@@ -186,7 +280,7 @@ export function verifyJupiter(tx: NormalizedTransaction, raw: any) {
           if (!batch) continue;
           // A legacy event closes a single execution. V2 publishes the vector
           // together. Never pair a report with a later or unrelated call.
-          if (stages.length !== reports.length + batch.length) {
+          if (!batch.length || stages.length < reports.length + batch.length) {
             complete = false;
             break;
           }
@@ -204,12 +298,19 @@ export function verifyJupiter(tx: NormalizedTransaction, raw: any) {
               stages.push({ action, position: j });
         }
       }
-      if (!complete || reports.length !== count || stages.length !== count) continue;
+      if (!complete || reports.length !== count) continue;
+      const observed = new Set(stages.map((stage) => top + '.' + stage.position));
+      if (
+        Object.keys((router.args.marketCalls ?? {}) as object).some((path) => !observed.has(path))
+      )
+        continue;
+      const groups = align(tx, router.path, reports, stages, plan);
+      if (!groups) continue;
       const zeros: ZeroExecution[] = [];
-      const aligned = stages.every((stage, i) => {
+      const aligned = groups.every(([stage], i) => {
         const { fill, path } = reports[i];
         if (reports[i].position <= stage.position) return false;
-        if ('action' in stage) return fill.amm === stage.action.program;
+        if ('action' in stage) return true; // Program identity already checked in align().
         const { market, input, output } = stage.empty;
         if (
           plan?.[i].swap.variant !== 'Manifest' ||
@@ -231,20 +332,17 @@ export function verifyJupiter(tx: NormalizedTransaction, raw: any) {
       });
       if (!aligned) continue;
       if (zeros.length) router.zeroExecutions = zeros;
-      stages.forEach((stage, i) => {
-        if (!('action' in stage)) return;
-        const { action } = stage;
-        const { fill, path, index } = reports[i];
-        const amounts = {
-          path,
-          index,
-          inputMint: fill.input_mint,
-          outputMint: fill.output_mint,
-          inputAmount: fill.input_amount,
-          outputAmount: fill.output_amount,
-        };
-        if (plan) action.poolSwap!.jupiterEvent = { ...amounts, variant: plan[i].swap.variant };
-        else action.poolSwap!.executionOnly = amounts;
+      groups.forEach((group, i) => {
+        const paths = group.map((s) => top + '.' + s.position);
+        const totals = amounts(reports[i]);
+        for (const stage of group) {
+          if (!('action' in stage)) continue;
+          const swap = stage.action.poolSwap!;
+          if (!plan) swap.executionOnly = totals;
+          else if (group.length > 1)
+            swap.aggregateEvent = combined(reports[i], router.path, i, plan[i].swap.variant, paths);
+          else swap.jupiterEvent = { ...totals, variant: plan[i].swap.variant };
+        }
       });
     } catch (error) {
       const warning =

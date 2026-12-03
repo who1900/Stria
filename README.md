@@ -89,6 +89,36 @@ The independent capture (SHA-256 `92be261aeeaeca581d255ac1d432d95b57a8efe59db13e
 
 The inspector shows System Program nonce operations separately. An initial advance alone identifies a candidate. **Check nonce history** compares the message hash with the [durable nonce](https://solana.com/docs/core/transactions/durable-nonces) derived from prior chain history. Missing evidence remains inconclusive. A failed transaction can still consume a nonce.
 
+### Decoder 13 · transaction audit
+
+The map, Market Replay and standalone payment report distinguish a continuous path, matched execution amounts, reconciled balances and inferred evidence. A linked credit can still contain other funds. Where attribution cannot cross a conversion, inspect the credit and start a separate trace. An unknown share has no numerical estimate.
+
+The decoder keeps physical fills separate when Jupiter reports a combined execution. It checks order budgets against fills, counts withheld Token-2022 fees on fee payments, checks direct SOL payments before inferring another fee, and handles verified mint/burn settlements. New coverage includes Perena Numeraire, Hylo stable-to-lever EXO, BinaryFi variants and older Denali layouts. Inferred layouts remain labelled. A Manifest self-match with zero debit cannot establish a transfer from the preceding swap.
+
+Each row below counts unique successful mainnet transactions containing at least one Jupiter route. The denominator includes omitted routes. A match requires every invocation, including any proven zero execution, to pass connectivity, amount and balance checks. It does not establish wallet ownership, exhaustive history, exact attribution or independent certification of an inferred layout.
+
+| Capture | Transactions | With routes | Previous decoder | First check during audit | Final replay |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original six series | 2,400 | 2,336 | 2,329 | 2,336 | 2,336 |
+| Diagnostic | 400 | 391 | 386 | 390 | 390 |
+| First control | 800 | 784 | 731 | 732 | 784 |
+| Second control | 800 | 795 | 758 | 784 | 788 |
+| Last control | 800 | 780 | 736 | 763 | 763 |
+
+The first two controls informed subsequent changes. The last control was scored before inspection. A later compatibility fix restored Orca action ownership on saved maps. Replaying the same data preserved the coverage result. These time-separated captures share protocols and market activity. The combined score is a regression measure. Of 5,061 matches, 2,625 include an inferred venue layout. Four of 226,380 account/asset comparisons remain unresolved across two transactions. Both transactions fail the gate.
+
+Replaying saved decoder 10 records retained 48,887 previous events and added four. One obsolete synthetic Pump buyback duplicated an observed System payment. Its notes follow the recorded payment. A trace seeded on the obsolete fee requires a new selection because the original payer was incorrect.
+
+Run the offline audit from the repository root. The capture folder contains numbered Jupiter*.json arrays of jsonParsed RPC responses. Preserve large integer quantities as decimal strings. Supply the captured Token-2022 schedules in the accounts field of the fees file.
+
+```sh
+npm run --silent audit:routes -- CAPTURE_DIR - fees.json > baseline.json
+npm run --silent audit:routes -- CAPTURE_DIR baseline.json fees.json > replay.json
+npm run --silent audit:routes -- NEW_DIR - new-fees.json baseline.json > independent.json
+```
+
+Additional trailing reports exclude already studied signatures. A baseline comparison checks signatures, capture hashes and available fee hashes. Lost coverage or an RPC ledger mismatch causes a nonzero exit. Inspect failureGroups even on a successful run. A new incomplete route can have balanced accounts. Each eligible invocation also exercises all three allocation models from its first positive transfer debit. The script checks numerical bounds and records unknown shares separately. CI runs offline fixtures, including rejection of overlapping samples and a one-unit discrepancy.
+
 ### Decoder 10 · follow-up on 2,400 transactions
 
 The nine exceptions above now reconcile. Reverse Denali swaps retain an inferred layout label. [The Vault](https://github.com/SolanaVault/liquid-unstaker-client/blob/b4ab3ee905e1d4505cea6ce714281db53091d2f9/programs/liquid-unstaker/idls/liquid_unstaker.json) uses the BuyLst accounts. Direct reserve returns, including [Jupiter Perps](https://idl.solana.com/api/idl?programId=PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu) request closures, retain an inference warning. Phoenix and Manifest show the unspent budget only when matching fills support the calculation. WSOL accounting follows withdrawals and repeated account creation in execution order. Self-transfers preserve the lot order.

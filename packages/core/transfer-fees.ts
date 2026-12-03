@@ -136,7 +136,10 @@ export function splitWithheld(
       tx.events.splice(tx.events.indexOf(transfer) + 1, 0, fee);
       for (const a of tx.actions) {
         if (a.id === fee.actionId && !a.eventIds.includes(fee.id)) a.eventIds.push(fee.id);
-        if (a.poolSwap && [a.poolSwap.input, a.poolSwap.output].includes(transfer.id))
+        if (
+          a.poolSwap &&
+          [a.poolSwap.input, a.poolSwap.output, ...(a.poolSwap.fees ?? [])].includes(transfer.id)
+        )
           a.poolSwap.fees = [...new Set([...(a.poolSwap.fees ?? []), fee.id])];
       }
     }

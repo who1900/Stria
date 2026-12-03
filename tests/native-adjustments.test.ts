@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { alignNativeOrigin } from '../packages/core/native-settlement.js';
 import test from 'node:test';
 import { normalize, upgradePoolSwaps } from '../packages/core/normalize.js';
 
@@ -78,4 +79,52 @@ test('YOLO temporary funding is visibly inferred and requires a matching executi
     assert.ok(!partial.events.some((e) => e.id === refund.id));
     assert.ok(partial.warnings.some((w) => w.startsWith('Unexplained SOL')));
   }
+});
+
+test('A direct buyback payment supersedes the synthetic fee only with two balanced accounts. Saved notes survive and an invalid origin is cleared', () => {
+  const raw = read('tests/fixtures/pump-direct-buyback.json');
+  const tx = decode(raw),
+    buy = tx.actions.find((a) => a.path === '7')!,
+    actual = tx.events.find((e) => e.path === '7.5')!;
+  const id = tx.signature + ':7.6:native-fee';
+  assert.equal(actual.amount, '186515');
+  assert.ok(!tx.events.some((e) => e.id === id));
+  assert.ok(!tx.warnings.some((w) => w.startsWith('Unexplained')));
+  const saved = structuredClone(tx);
+  saved.events.push({
+    ...actual,
+    id,
+    kind: 'fee',
+    path: '7.6',
+    source: buy.accounts.bonding_curve,
+    program: buy.program,
+    actionId: buy.id,
+  });
+  saved.actions.find((a) => a.id === buy.id)!.eventIds.push(id);
+  saved.poolDecoderVersion = 10;
+  upgradePoolSwaps(saved, raw, registry);
+  assert.equal(saved.replacedFees?.[id], actual.id);
+  assert.deepEqual(
+    saved.events.map((e) => e.id),
+    tx.events.map((e) => e.id),
+  );
+  const s = {
+    rootEventId: id,
+    rootAmount: actual.amount,
+    comments: [{ id: 'note', eventId: id, text: 'Review payer', createdAt: 'today' }],
+  };
+  alignNativeOrigin(s, [saved]);
+  assert.equal(s.rootEventId, null);
+  assert.equal(s.comments[0].eventId, actual.id);
+  assert.equal(s.comments[0].text, 'Review payer');
+  const copy = structuredClone(raw);
+  const keys = copy.transaction.message.accountKeys;
+  for (const [address, delta] of [
+    [buy.accounts.bonding_curve, -186515n],
+    [actual.target, 186515n],
+  ] as const) {
+    const i = keys.findIndex((k: any) => k.pubkey === address);
+    copy.meta.postBalances[i] = String(BigInt(copy.meta.postBalances[i]) + delta);
+  }
+  assert.equal(decode(copy).events.find((e) => e.id === id)?.amount, actual.amount);
 });

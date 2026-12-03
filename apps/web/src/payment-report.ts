@@ -1,4 +1,11 @@
+import { missingMarketInstructions } from './market-map';
 import { addressWarnings, warningStatus } from '../../../packages/core/address-warnings';
+import {
+  executionAmounts,
+  jupiterComparison,
+  marketRoutes,
+} from '../../../packages/core/market-route';
+import { reviewRoute } from '../../../packages/core/market-review';
 import { accountLabel, labelRole, bridgeDestination } from '../../../packages/core/entities';
 import { incidentAddress, modelAllocations } from '../../../packages/core/incidents';
 import {
@@ -406,7 +413,7 @@ export function paymentReport(
       const row = element(body, 'tr');
       element(row, 'th', model);
       const fmt = (a: typeof allocation) =>
-        a
+        a && !a.unavailable
           ? amount(payment, a.amount) + (a.status === 'uncertain' ? ' (uncertain)' : '')
           : 'Unknown';
       element(
@@ -527,6 +534,81 @@ export function paymentReport(
       'h3',
       roles.join(' · ') || (tx.failed ? 'Failed transaction' : 'Recorded transaction'),
     );
+    const routes = marketRoutes(tx);
+    for (const message of missingMarketInstructions(
+      tx,
+      routes.map((r) => r.router?.id),
+    ))
+      element(article, 'p', message);
+    for (const route of routes) {
+      const check = reviewRoute(tx, route);
+      const details = element(article, 'details');
+      element(
+        details,
+        'summary',
+        (route.router?.protocol ?? route.legs[0].action.protocol) +
+          ' · ' +
+          check.title +
+          (check.qualified ? ' · Inferred details' : ''),
+      );
+      if (!check.pathComplete || check.unmatched.length || check.balances.length)
+        details.open = true;
+      element(
+        details,
+        'small',
+        'Execution evidence for the full transaction. Attribution to the selected payment is calculated separately.',
+      );
+      for (const leg of route.legs) {
+        const swap = leg.action.poolSwap;
+        const account = swap.pool ?? swap.settlement.address;
+        const line = element(
+          details,
+          'p',
+          leg.action.path +
+            ' · ' +
+            leg.action.protocol +
+            ' · ' +
+            amount(leg.input) +
+            ' → ' +
+            amount(leg.output) +
+            ' · ',
+        );
+        const link = element(line, 'a', account);
+        link.href = 'https://solscan.io/account/' + encodeURIComponent(account);
+        link.style.overflowWrap = 'anywhere';
+        if (swap.aggregateEvent)
+          element(
+            details,
+            'small',
+            'Jupiter reports one combined execution for instructions ' +
+              swap.aggregateEvent.paths.join(', ') +
+              '. The transfers above belong to this fill.',
+          );
+        const { debit, credit } = executionAmounts(tx, leg);
+        if (debit.toString() !== leg.input.amount || credit.toString() !== leg.output.amount)
+          element(
+            details,
+            'small',
+            'Including recorded fees and rebates · ' +
+              amount(leg.input, String(debit)) +
+              ' → ' +
+              amount(leg.output, String(credit)),
+          );
+        if (jupiterComparison(tx, leg) === 'input-limit' && swap.jupiterEvent)
+          element(
+            details,
+            'small',
+            'Input limit · ' +
+              amount(leg.input, swap.jupiterEvent.inputAmount) +
+              ' · Unspent ' +
+              amount(leg.input, String(BigInt(swap.jupiterEvent.inputAmount) - debit)),
+          );
+        const budget = swap.bookBudget ?? swap.lotFill;
+        if (budget)
+          element(details, 'small', 'Unspent budget · ' + amount(leg.input, budget.remainder));
+      }
+      for (const issue of check.details) element(details, 'p', issue);
+    }
     for (const e of events.filter((e) =>
       pathAnchors ? pathAnchors.has(e.id) : e.kind !== 'fee' || e.id === eventId,
     )) {

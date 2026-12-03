@@ -124,10 +124,130 @@ function redeem(ix: SettlementCall, children: SettlementCall[]): Result | undefi
 const slippage = (b: Uint8Array, i: number) =>
   (b[i] === 0 && b.length === i + 1) || (b[i] === 1 && b.length === i + 19);
 
+// A stable-to-lever EXO conversion burns the net input and mints the
+// output. The reverse operation has a different fee and event layout.
+function convertExo(
+  ix: SettlementCall,
+  swap: SettlementCall,
+  children: SettlementCall[],
+): Result | undefined {
+  const a = swap.accounts,
+    b = swap.data;
+  if (
+    tag(b) !== 0xdf26fce20cfbc2d7n ||
+    !slippage(b, 16) ||
+    a.length !== 18 ||
+    a[15] !== TOKEN ||
+    a[17] !== exchange ||
+    a[11] === a[12]
+  )
+    return;
+  const [src, dst, mIn, mOut, issuer] = [10, 9, 11, 12, 3];
+  const amount = view(b).getBigUint64(8, true);
+  const routed = ix !== swap,
+    v2 = tag(ix.data) === 0xbb64facc31c4af14n;
+  if (
+    routed &&
+    ((!v2 && tag(ix.data) !== 0xe517cb977ae3ad2an) ||
+      !slippage(ix.data, 80) ||
+      swap.depth !== ix.depth + 1 ||
+      !same(ix.accounts.slice(v2 ? 1 : 0), a) ||
+      address(ix.data, 8) !== a[mIn] ||
+      address(ix.data, 40) !== a[mOut] ||
+      view(ix.data).getBigUint64(72, true) !== amount)
+  )
+    return;
+  const calls = routed ? children.slice(1) : children;
+  const report = calls.at(-1);
+  if (
+    !report ||
+    report.program !== exchange ||
+    !same(report.accounts, [a[16]]) ||
+    tag(report.data) !== 0xe445a52e51cb9a1dn ||
+    tag(report.data.subarray(8)) !== 0xfeee3e0d26df5d3en ||
+    calls.some((c) => c.depth !== swap.depth + 1)
+  )
+    return;
+  const events = moves(calls);
+  if (
+    events.length < 2 ||
+    events.length > 3 ||
+    events.some(({ e, c }) => e.program !== TOKEN || c.program !== TOKEN || BigInt(e.amount) <= 0n)
+  )
+    return;
+  const burn = events.find(({ e }) => e.kind === 'burn'),
+    mint = events.find(({ e }) => e.kind === 'mint'),
+    fee = events.find(({ e }) => e.kind === 'transfer');
+  if (
+    !burn ||
+    !mint ||
+    events.length !== 2 + Number(!!fee) ||
+    events.indexOf(burn) > events.indexOf(mint) ||
+    burn.c.authority !== a[0] ||
+    burn.e.source !== a[src] ||
+    burn.e.asset.mint !== a[mIn] ||
+    mint.c.authority !== a[issuer] ||
+    mint.e.target !== a[dst] ||
+    mint.e.asset.mint !== a[mOut]
+  )
+    return;
+  if (
+    fee &&
+    (fee.c.authority !== a[0] ||
+      fee.e.source !== a[src] ||
+      fee.e.asset.mint !== a[mIn] ||
+      fee.e.target !== a[8] ||
+      fee.e.targetOwner !== a[6])
+  )
+    return;
+  if (BigInt(burn.e.amount) + BigInt(fee?.e.amount ?? 0) !== amount) return;
+  // The event stores unsigned fixed-point values with a signed exponent.
+  const matches = (offset: number, n: string, decimals: number) =>
+    view(report.data).getBigUint64(offset, true) === BigInt(n) &&
+    view(report.data).getInt8(offset + 8) === -decimals;
+  if (
+    report.data.length < 84 ||
+    address(report.data, 16) !== a[13] ||
+    !matches(48, burn.e.amount, burn.e.asset.decimals) ||
+    !matches(57, fee?.e.amount ?? '0', burn.e.asset.decimals) ||
+    !matches(75, mint.e.amount, mint.e.asset.decimals)
+  )
+    return;
+  return {
+    protocol: 'Hylo Exchange',
+    instruction: 'convert_stable_to_lever_exo',
+    source: hyloSource + 'hylo_exchange.json',
+    accounts: {
+      user: a[0],
+      user_source: a[src],
+      user_destination: a[dst],
+      exo_pair: a[2],
+      exchange,
+    },
+    args: {
+      amount: String(amount),
+      ...(routed
+        ? {
+            router_instruction: v2 ? 'route_v2' : 'route',
+            router_source: hyloSource + 'hylo_router.json',
+          }
+        : {}),
+    },
+    poolSwap: {
+      pool: null,
+      input: burn.e.id,
+      output: mint.e.id,
+      fees: fee ? [fee.e.id] : [],
+      settlement: { kind: 'hylo-exchange', address: a[2] },
+    },
+  };
+}
+
 function hylo(ix: SettlementCall, children: SettlementCall[]): Result | undefined {
   const routed = ix.program === router;
   const swap = routed ? children[0] : ix;
   if (!swap || swap.program !== exchange) return;
+  if (swap.accounts.length === 18) return convertExo(ix, swap, children);
   const { accounts: a, data: b } = swap;
   const reverse = tag(b) === 0x0edf46c0e5c471a6n;
   if (

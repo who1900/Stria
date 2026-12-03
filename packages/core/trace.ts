@@ -1,3 +1,6 @@
+import { linkedReceipts, marketRoutes } from './market-route.js';
+import { reviewRoute } from './market-review.js';
+import { JUPITER } from './pool-routers.js';
 import {
   assetKey,
   short,
@@ -157,6 +160,93 @@ export function calculate(
         if (typeof s.reason !== 'object')
           s.reason = { address: b.owner ?? b.account, fromSlot: root.slot, toSlot: tx.slot };
     }
+    // Build settlement boundaries lazily. Many router instructions have
+    // no legacy swap (split fills, same-mint round trips or nested CPIs).
+    // Only model a new conversion for one debit and later, linked credits
+    // of one mint to the same trader. Never treat a shared signer as trader.
+    let routes: ReturnType<typeof marketRoutes> | undefined;
+    const modeled = new Map<string, (typeof tx.actions)[number]>();
+    const issues = new Map<string, string>();
+    const unresolved = new Map<string, string>();
+    const boundaries = new Set<string>();
+    const hasRouter = tx.actions.some((a) => a.program === JUPITER);
+    function inspectDebit(id: string) {
+      for (const route of (routes ??= marketRoutes(tx))) {
+        const router = route.router;
+        if (router?.program !== JUPITER || !route.inputs.some((e) => e.id === id)) continue;
+        const review = reviewRoute(tx, route);
+        const owner = router.accounts.userTransferAuthority,
+          input = route.inputs[0],
+          outputs = linkedReceipts(route);
+        const reason = !review.matched
+          ? review.title + '. ' + (review.details[0] ?? '')
+          : route.legs.some((l) =>
+                l.onward.some(
+                  (h) => h.mixed && (h.nextActionId || outputs.some((o) => o.id === h.event.id)),
+                ),
+              )
+            ? 'Intermediate funds mixed. The share attributed across the route is modeled.'
+            : '';
+        boundaries.add(id);
+        if (
+          router.swap &&
+          review.pathComplete &&
+          router.swap.output.every((key) => outputs.some((o) => o.id === key))
+        ) {
+          issues.set(router.id, reason);
+          continue;
+        }
+        const eligible =
+          review.matched &&
+          owner &&
+          owner !== router.accounts.programAuthority &&
+          route.inputs.length === 1 &&
+          input.kind === 'transfer' &&
+          input.sourceOwner === owner &&
+          outputs.length &&
+          outputs.every(
+            (o) =>
+              o.kind === 'transfer' &&
+              o.ordinal > input.ordinal &&
+              o.targetOwner === owner &&
+              o.asset.id === outputs[0].asset.id,
+          );
+        if (!eligible) {
+          const warning =
+            'Automatic attribution stops at this Jupiter conversion. Inspect the receipt and follow it separately. ' +
+            reason;
+          if (!result.warnings.includes(warning)) result.warnings.push(warning);
+          for (const key of [...route.receipts.map((o) => o.id), ...(router.swap?.output ?? [])]) {
+            unresolved.set(key, warning);
+            const prior = result.allocations[key];
+            const credit = tx.events.find((e) => e.id === key);
+            const debit = tx.events.find((e) => e.id === id);
+            if (credit && debit && credit.ordinal < debit.ordinal && key !== snapshot.rootEventId) {
+              if (prior) {
+                prior.status = 'uncertain';
+                prior.reason ??= warning;
+                if (prior.amount === '0') prior.unavailable = true;
+              } else
+                result.allocations[key] = {
+                  eventId: key,
+                  amount: '0',
+                  status: 'uncertain',
+                  unavailable: true,
+                  reason: warning,
+                };
+            }
+          }
+          unresolved.set(id, warning);
+          continue;
+        }
+        const action = {
+          ...router,
+          swap: { owner, input: [id], output: outputs.map((o) => o.id) },
+        };
+        for (const key of [id, ...action.swap.output]) modeled.set(key, action);
+        issues.set(router.id, reason);
+      }
+    }
     const conversions = new Map<
       string,
       {
@@ -209,7 +299,6 @@ export function calculate(
         }
         if (!allowed) attributed = 0n;
         add(native, n, attributed);
-        if (allowed) native.reason ??= reason;
       } else {
         attributed = e.kind === 'mint' ? 0n : take(src, n);
         reason = src.reason;
@@ -218,9 +307,12 @@ export function calculate(
           attributed = seed;
           reason = undefined;
         }
-        const swap = tx.actions.find(
-          (a) => a.swap?.input.includes(e.id) || a.swap?.output.includes(e.id),
-        );
+        if (hasRouter && attributed > 0n && allowed) inspectDebit(e.id);
+        reason ??= unresolved.get(e.id);
+        const swap = unresolved.has(e.id)
+          ? undefined
+          : (modeled.get(e.id) ??
+            tx.actions.find((a) => a.swap?.input.includes(e.id) || a.swap?.output.includes(e.id)));
         if (swap?.swap) {
           if (swap.swap.input.includes(e.id)) {
             const c = conversions.get(swap.id) ?? {
@@ -242,7 +334,7 @@ export function calculate(
             )
               c.reason ??=
                 'The path includes only part of this swap. Its individual input share is modeled.';
-            c.reason ??= reason;
+            c.reason ??= reason ?? e.warning;
             conversions.set(swap.id, c);
             display = allowed ? attributed : 0n;
             attributed = 0n;
@@ -253,6 +345,11 @@ export function calculate(
               attributed = scaled / c.amount;
               c.remainder = scaled % c.amount;
               reason = c.reason;
+              if (attributed > 0n && swap.program === JUPITER && e.id !== root.id) {
+                const issue =
+                  issues.get(swap.id) ?? 'The intermediate executions could not be verified.';
+                if (issue) reason ??= 'Modeled across Jupiter endpoints. ' + issue;
+              }
             } else {
               attributed = 0n;
               reason = 'The full same-asset swap input is unresolved at this output.';
@@ -263,20 +360,29 @@ export function calculate(
           attributed = seed;
           reason = undefined;
         }
+        if (boundaries.has(e.id) && unresolved.has(e.id)) {
+          display = allowed ? attributed : 0n;
+          attributed = 0n;
+          reason ??= unresolved.get(e.id);
+        }
         if (!allowed) attributed = 0n;
         add(dst, n, attributed);
       }
       // Even a perfectly reconciled balance cannot prove a direct program
       // refund or its ordering. Carry that uncertainty through later spends.
-      if (e.warning) {
-        reason ??= e.warning;
-        if (allowed) dst.reason ??= reason;
+      reason ??= e.warning ?? (e.id !== root.id ? unresolved.get(e.id) : undefined);
+      if (allowed && (started || e.warning)) {
+        const destination = e.kind === 'unwrap' ? get(e.target, SOL) : dst;
+        destination.reason ??= reason;
       }
       if (started) {
-        if (allowed) dst.reason ??= reason;
         result.allocations[e.id] = {
           eventId: e.id,
           amount: (display ?? attributed).toString(),
+          ...(boundaries.has(e.id) ? { swapInput: true } : {}),
+          ...(unresolved.has(e.id) && !boundaries.has(e.id) && e.id !== root.id
+            ? { unavailable: true }
+            : {}),
           status: reason ? 'uncertain' : 'calculated',
           ...(typeof reason === 'object'
             ? {

@@ -1,7 +1,9 @@
 import bs58 from 'bs58';
 import { manifest, otherLayout } from './other-markets.js';
 import { JUPITER } from './pool-routers.js';
-import type { Action, Event, NormalizedTransaction } from './types.js';
+import { TOKEN, TOKEN22, type Action, type Event, type NormalizedTransaction } from './types.js';
+import { orderedCalls, invocationRecords, type Call } from './invocation-records.js';
+import schema from './jupiter-schema.json' with { type: 'json' };
 
 /** All quantities are atomic. The remainder was not spent by this leg. */
 export interface BookBudget {
@@ -23,7 +25,6 @@ const archer = 'Archer8kgiavM61GyusMzaaS2ft5sALtNsD1HxkUPMhy';
 const pubkey = (b: Buffer, i: number) => bs58.encode(b.subarray(i, i + 32));
 const uint = (b: Buffer, i: number) => b.readBigUInt64LE(i);
 type Proof = Omit<LotFill, 'budget' | 'spent' | 'remainder'>;
-type Call = { path: string; program: string; accounts: string[]; ix: any };
 
 // Token-ledger routes spend the change since the last snapshot of this exact
 // account. Pre-existing inventory and later credits are not part of the budget.
@@ -42,7 +43,9 @@ function ledgerBudget(tx: NormalizedTransaction, calls: Call[], router: Action, 
     const data = bs58.decodeUnsafe(c.ix.data);
     if (data && Buffer.from(data).toString('hex').startsWith('e455b9704e4f4d02')) break;
   }
-  if (start < 0) return;
+  // A ledger can have been set in a separate transaction. Its delta cannot
+  // be reconstructed here. A Phoenix bid still encodes its exact quote cap.
+  if (start < 0) return source === input.source ? 'external' : undefined;
   const snapshot = calls[start];
   if (bs58.decode(snapshot.ix.data).length !== 8 || snapshot.accounts[1] !== source) return;
   const range = new Set(calls.slice(start + 1, end).map((c) => c.path));
@@ -82,14 +85,137 @@ function ledgerBudget(tx: NormalizedTransaction, calls: Call[], router: Action, 
   };
 }
 
-// A small difference alone proves nothing. Require the input token account to
-// reconcile, and a full-size Jupiter step funded by the route or its previous hop.
+function parentCredit(tx: NormalizedTransaction, path: string, input: Event) {
+  const parent = tx.actions.find((a) => a.path === path)?.poolSwap;
+  const credit = tx.events.find((e) => e.id === parent?.output);
+  if (
+    credit?.kind === 'transfer' &&
+    !credit.warning &&
+    credit.target === input.source &&
+    credit.asset.id === input.asset.id &&
+    credit.ordinal < input.ordinal &&
+    parent?.jupiterEvent?.outputAmount === credit.amount &&
+    parent.jupiterEvent.outputMint === input.asset.mint
+  )
+    return credit;
+}
+
+// Jupiter can charge the input or the output. Deduct only a direct transfer
+// from the same source to the route's fee account for the exact declared rate.
+// V2 passes this account first in remaining_accounts. The CPI can occur last.
+function routeBudget(tx: NormalizedTransaction, router: Action, input: Event, ordered: Call[]) {
+  if (!/^\d+$/.test(String(router.args.in_amount))) return;
+  const amount = BigInt(String(router.args.in_amount)),
+    gross = { amount, evidence: '' };
+  const bps = router.args.platform_fee_bps;
+  if (!/^\d+$/.test(String(bps))) return;
+  if (!Number(bps)) return gross;
+  const spec = schema.instructions.find((s) => s.name === router.instruction);
+  const i = ordered.findIndex((c) => c.path === router.path && c.program === JUPITER);
+  if (!spec || i < 0) return;
+  const call = ordered[i],
+    depth = call.path.includes('.') ? call.ix.stackHeight : 1;
+  const feeIndex = spec.accounts.findIndex((a) => a.name === 'platform_fee_account');
+  const target = call.accounts[feeIndex < 0 ? spec.accounts.length : feeIndex];
+  if (!depth || !target || target === input.source) return;
+  const direct = new Set<string>();
+  for (
+    let j = i + 1;
+    j < ordered.length && ordered[j].path.includes('.') && ordered[j].ix.stackHeight > depth;
+    j++
+  ) {
+    const c = ordered[j];
+    if (c.ix.stackHeight === depth + 1 && c.program === input.program) direct.add(c.path);
+  }
+  const fees = tx.events.filter(
+    (e) =>
+      direct.has(e.path) &&
+      e.kind === 'transfer' &&
+      e.program === input.program &&
+      e.source === input.source &&
+      e.asset.id === input.asset.id,
+  );
+  if (!fees.length) return gross;
+  const fee = fees[0],
+    expected = (amount * BigInt(String(bps))) / 10000n;
+  if (
+    fees.length !== 1 ||
+    fee.warning ||
+    fee.target !== target ||
+    expected <= 0n ||
+    expected >= amount ||
+    fee.amount !== String(expected)
+  )
+    return;
+  return { amount: amount - expected, evidence: ' · input fee ' + bps + ' bps at ' + fee.path };
+}
+
+// A split allocates integer shares, leaving the rounding residue to the last
+// branch. Cross-check every reported allocation on this same input account.
+function splitFunding(
+  tx: NormalizedTransaction,
+  router: Action,
+  paths: string[],
+  input: Event,
+  index: string,
+  ordered: Call[],
+) {
+  const plan = router.args.route_plan;
+  if (!Array.isArray(plan)) return false;
+  const steps = plan.map((s, i) => ({ s, path: paths[i], i }));
+  const peers = steps.filter(({ s }) => s.input_index === index);
+  const parents = steps.filter(({ s }) => s.output_index === index);
+  if (peers.length < 2) return false;
+  let total: bigint,
+    after = -1,
+    evidence = '';
+  if (index === '0') {
+    const budget = routeBudget(tx, router, input, ordered);
+    if (parents.length || !budget) return false;
+    total = budget.amount;
+    evidence = budget.evidence;
+  } else {
+    if (parents.length !== 1 || parents[0].i >= peers[0].i) return false;
+    const credit = parentCredit(tx, parents[0].path, input);
+    if (!credit) return false;
+    total = BigInt(credit.amount);
+    after = credit.ordinal;
+  }
+  const scale = peers[0].s.bps === undefined ? 100n : 10000n;
+  let weights = 0n,
+    allocated = 0n;
+  for (const [i, { s, path }] of peers.entries()) {
+    const share = scale === 100n ? s.percent : s.bps;
+    if (!/^\d+$/.test(share) || BigInt(share) <= 0n) return false;
+    weights += BigInt(share);
+    const part = i === peers.length - 1 ? total - allocated : (total * BigInt(share)) / scale;
+    allocated += part;
+    const leg = tx.actions.find((a) => a.path === path)?.poolSwap;
+    const debit = tx.events.find((e) => e.id === leg?.input);
+    if (
+      !debit ||
+      debit.kind !== 'transfer' ||
+      debit.ordinal <= after ||
+      debit.source !== input.source ||
+      debit.asset.id !== input.asset.id ||
+      BigInt(debit.amount) > part ||
+      leg?.jupiterEvent?.inputAmount !== String(part) ||
+      leg.jupiterEvent.inputMint !== input.asset.mint
+    )
+      return false;
+    after = debit.ordinal;
+  }
+  return weights === scale && 'Jupiter split · ' + router.path + evidence;
+}
+
+// Require the input account to reconcile and the budget to match the route.
 function funded(
   tx: NormalizedTransaction,
   action: Action,
   input: Event,
   budget: string,
   ordered: Call[],
+  exactQuoteCap: boolean,
 ) {
   const balance = tx.balances.find(
     (b) => b.account === input.source && b.asset.id === input.asset.id,
@@ -99,9 +225,11 @@ function funded(
   for (const e of tx.events) {
     if (e.asset.id !== input.asset.id || (e.source !== input.source && e.target !== input.source))
       continue;
-    if (e.kind !== 'transfer' || (e === input && amount < BigInt(budget))) return false;
-    if (e.source === input.source) amount -= BigInt(e.amount);
-    if (e.target === input.source) amount += BigInt(e.amount);
+    if (e.warning || (e === input && amount < BigInt(budget))) return false;
+    if (!['transfer', 'wrap', 'unwrap'].includes(e.kind)) return false;
+    if (e.kind !== 'wrap' && e.source === input.source) amount -= BigInt(e.amount);
+    if (e.kind !== 'unwrap' && e.target === input.source) amount += BigInt(e.amount);
+    if (amount < 0n) return false;
   }
   if (String(amount) !== balance.post) return false;
   const router = tx.actions.find(
@@ -117,29 +245,33 @@ function funded(
   );
   const i = calls.indexOf(action.path),
     step = plan[i];
-  if (calls.length !== plan.length || !(step?.percent === '100' || step?.bps === '10000'))
-    return false;
+  if (calls.length !== plan.length) return false;
+  if (!(step?.percent === '100' || step?.bps === '10000'))
+    return step && splitFunding(tx, router, calls, input, step.input_index, ordered);
   if (!i) {
     if (step.input_index !== '0') return false;
-    if (router.args.in_amount !== undefined) return router.args.in_amount === budget;
+    if (router.args.in_amount !== undefined) {
+      const cap = routeBudget(tx, router, input, ordered);
+      return (
+        cap &&
+        String(cap.amount) === budget &&
+        (cap.evidence ? 'Jupiter ' + router.path + cap.evidence : true)
+      );
+    }
     const ledger = ledgerBudget(tx, ordered, router, input);
+    if (ledger === 'external')
+      return (
+        exactQuoteCap && 'Phoenix quote cap matches Jupiter · earlier ledger snapshot unavailable'
+      );
     return ledger?.amount === budget && ledger.evidence;
   }
   if (plan[i - 1].output_index !== step.input_index) return false;
-  const prior = tx.actions.find((a) => a.path === calls[i - 1])?.poolSwap;
-  const credit = tx.events.find((e) => e.id === prior?.output);
-  return (
-    prior?.jupiterEvent?.outputAmount === budget &&
-    credit?.amount === budget &&
-    credit.target === input.source &&
-    credit.asset.id === input.asset.id &&
-    credit.ordinal < input.ordinal
-  );
+  return parentCredit(tx, calls[i - 1], input)?.amount === budget;
 }
 
-// Phoenix Swap / ImmediateOrCancel ask, no limit price or deposited funds.
+// Phoenix Swap / ImmediateOrCancel, no limit price or deposited funds.
 // Derive lot size from SPL settlement and the venue's own filled lot count.
-function phoenixAsk(
+function phoenixFill(
   packet: Buffer,
   log: Buffer,
   path: string,
@@ -152,8 +284,9 @@ function phoenixAsk(
   // Legacy encoding can omit the two trailing None expiry options.
   if (
     !(packet.length >= 55 && packet.length <= 57 && packet.subarray(55).every((v) => v === 0)) ||
-    packet.readUInt32LE(0) !== 0x010200 ||
-    uint(packet, 12) !== 0n ||
+    ![0x010200, 0x000200].includes(packet.readUInt32LE(0)) ||
+    uint(packet, packet[2] === 0 ? 4 : 12) !== 0n ||
+    packet[36] > 2 ||
     packet[37] !== 0 ||
     packet[54] !== 0
   )
@@ -171,14 +304,23 @@ function phoenixAsk(
     return;
   const count = log.readUInt16LE(91) - 1;
   if (count < 1 || log.length !== 93 + count * 67 + 43) return;
+  const bid = packet[2] === 0;
   let lots = 0n,
+    lastTick = 0n,
     tickLots = 0n,
     pos = 93;
   for (let i = 0; i < count; i++, pos += 67) {
     if (log[pos] !== 2 || log.readUInt16LE(pos + 1) !== i) return;
     const filled = uint(log, pos + 51),
       ticks = uint(log, pos + 43);
-    if (!filled || !ticks) return;
+    if (
+      !filled ||
+      !ticks ||
+      (i > 0 && (bid ? ticks < lastTick : ticks > lastTick)) ||
+      pubkey(log, pos + 3) === action.accounts.user
+    )
+      return;
+    lastTick = ticks;
     lots += filled;
     tickLots += filled * ticks;
   }
@@ -188,54 +330,136 @@ function phoenixAsk(
     log.readUInt16LE(pos + 1) !== count ||
     !log.subarray(pos + 3, pos + 19).equals(packet.subarray(38, 54)) ||
     !lots ||
-    lots !== uint(packet, 4) ||
+    lots < uint(packet, 20) ||
+    quote < uint(packet, 28) ||
     lots !== uint(log, pos + 19) ||
     uint(log, pos + 35) !== 0n ||
     !quote ||
     quote % tickLots ||
-    received % quote ||
-    spent % lots
+    (bid ? spent : received) % quote ||
+    (bid ? received : spent) % lots
   )
     return;
-  const size = spent / lots;
-  if (budget / size !== lots) return;
+  const size = (bid ? received : spent) / lots;
+  if (bid) {
+    if (
+      uint(packet, 12) * (spent / quote) !== budget ||
+      budget - spent >= lastTick * (spent / tickLots)
+    )
+      return;
+  } else if (uint(packet, 4) !== lots || budget / size !== lots) return;
   return {
     lots: String(lots),
-    lotAsset: 'input',
+    lotAsset: bid ? 'output' : 'input',
     lotAmount: String(size),
+    ...(bid && tickLots === lastTick * lots ? { costPerLot: String(spent / lots) } : {}),
     source:
       'https://github.com/Ellipsis-Labs/phoenix-v1/blob/6ae54af5f07f4d0ae8430b08cbe81d10432cd34c/src/program/events.rs',
-    evidence: 'Phoenix FillSummary · ' + path,
+    evidence:
+      'Phoenix FillSummary · ' +
+      path +
+      ' · ' +
+      (bid ? 'bid' : 'ask') +
+      ' · ' +
+      count +
+      ' fill' +
+      (count === 1 ? '' : 's'),
   };
 }
 
-// Program data has no instruction index. Match every invocation of this
-// program in execution order and ignore nested programs' data.
-function venueEvents(logs: string[], calls: Call[], action: Action) {
-  const stack: { program: string; selected: boolean }[] = [],
-    records: Buffer[] = [];
-  const frames = calls.filter((c) => c.program === action.program);
-  let index = 0;
-  for (const line of logs) {
-    const start = /^Program (\w+) invoke \[(\d+)\]$/.exec(line);
-    const end = /^Program (\w+) success$/.exec(line);
-    if (start) {
-      const depth = Number(start[2]);
-      let selected = false;
-      if (start[1] === action.program) {
-        const call = frames[index++];
-        if (!call || (call.ix.stackHeight ?? (call.path.includes('.') ? undefined : 1)) !== depth)
-          return;
-        selected = call.path === action.path;
-      }
-      if (stack.push({ program: start[1], selected }) !== depth) return;
-    } else if (end) {
-      if (stack.pop()?.program !== end[1]) return;
-    } else if (stack.at(-1)?.selected && line.startsWith('Program data: ')) {
-      records.push(Buffer.from(line.slice(14), 'base64'));
-    }
+function venueEvents(logs: string[], calls: Call[], action: Pick<Call, 'program' | 'path'>) {
+  return invocationRecords(logs, calls, action)?.data.map((line) => Buffer.from(line, 'base64'));
+}
+
+function manifestTotals(
+  records: Buffer[],
+  pool: string,
+  user: string,
+  bid: boolean,
+  input: Event,
+  output: Event,
+) {
+  let allSelf = true;
+  let base = 0n,
+    quote = 0n,
+    count = 0;
+  let sequence: bigint | undefined;
+  for (const b of records) {
+    if (b.toString('hex', 0, 8) !== '3ae6f2034b7104a9') continue;
+    if (
+      b.length !== 232 ||
+      pubkey(b, 8) !== pool ||
+      pubkey(b, 72) !== user ||
+      pubkey(b, 104) !== (bid ? output : input).asset.mint ||
+      pubkey(b, 136) !== (bid ? input : output).asset.mint ||
+      b[216] !== Number(bid) ||
+      b[217] > 1 ||
+      (sequence !== undefined && uint(b, 208) !== sequence)
+    )
+      return;
+    allSelf &&= pubkey(b, 40) === user;
+    sequence = uint(b, 208);
+    base += uint(b, 184);
+    quote += uint(b, 192);
+    count++;
   }
-  if (!stack.length && index === frames.length) return records;
+  if (count) return { base, quote, count, sequence, allSelf };
+}
+
+// A self-match can release inventory from the trader's own standing order.
+// With zero actual debit there is no causal edge to the previous route leg.
+const selfPrefix = 'Manifest self-match at ';
+function explainSelfMatches(tx: NormalizedTransaction, logs: string[], calls: Call[]) {
+  for (const [i, call] of calls.entries()) {
+    if (call.program !== manifest || !call.ix.data) continue;
+    const bytes = bs58.decodeUnsafe(call.ix.data);
+    if (!bytes) continue;
+    const layout = otherLayout(manifest, bytes, call.accounts);
+    if (!layout) continue;
+    const leg = layout.legs[0][0],
+      depth = call.path.includes('.') ? call.ix.stackHeight : 1;
+    if (!depth) continue;
+    const movements: Event[] = [];
+    for (let j = i + 1; j < calls.length && calls[j].ix.stackHeight > depth; j++) {
+      const child = calls[j];
+      if (child.ix.stackHeight === depth + 1 && [TOKEN, TOKEN22].includes(child.program))
+        movements.push(
+          ...tx.events.filter(
+            (e) => e.path === child.path && e.kind === 'transfer' && e.program === child.program,
+          ),
+        );
+    }
+    const [input, output] = movements;
+    if (
+      movements.length !== 2 ||
+      input.source !== leg.source ||
+      input.target !== leg.into ||
+      output.source !== leg.out ||
+      output.target !== leg.target ||
+      input.amount !== '0' ||
+      BigInt(output.amount) <= 0n
+    )
+      continue;
+    const records = venueEvents(logs, calls, call),
+      bid = bytes[17] === 0;
+    const totals = records && manifestTotals(records, leg.pool, layout.user, bid, input, output);
+    if (
+      !totals?.allSelf ||
+      totals.base <= 0n ||
+      totals.quote <= 0n ||
+      (bid ? totals.base : totals.quote) !== BigInt(output.amount)
+    )
+      continue;
+    tx.warnings.push(
+      selfPrefix +
+        call.path +
+        ' · The fill records identify the same maker and taker. The token debit at ' +
+        input.path +
+        ' was zero. The payout at ' +
+        output.path +
+        ' cannot be attributed to the preceding swap.',
+    );
+  }
 }
 
 // Manifest Swap and SwapV2 exact-in set an upper budget. Matching may use
@@ -267,28 +491,9 @@ function manifestFill(
   )
     return;
   const bid = packet[17] === 0;
-  let base = 0n,
-    quote = 0n,
-    count = 0;
-  let sequence: bigint | undefined;
-  for (const b of records) {
-    if (b.toString('hex', 0, 8) !== '3ae6f2034b7104a9') continue;
-    if (
-      b.length !== 232 ||
-      pubkey(b, 8) !== leg.pool ||
-      pubkey(b, 72) !== layout.user ||
-      pubkey(b, 104) !== (bid ? output : input).asset.mint ||
-      pubkey(b, 136) !== (bid ? input : output).asset.mint ||
-      b[216] !== Number(bid) ||
-      b[217] > 1 ||
-      (sequence !== undefined && uint(b, 208) !== sequence)
-    )
-      return;
-    sequence = uint(b, 208);
-    base += uint(b, 184);
-    quote += uint(b, 192);
-    count++;
-  }
+  const totals = manifestTotals(records, leg.pool, layout.user, bid, input, output);
+  if (!totals || totals.allSelf) return;
+  const { count, base, quote, sequence } = totals;
   if (
     !count ||
     (bid ? quote : base) !== BigInt(input.amount) ||
@@ -327,14 +532,12 @@ function archerBid(
     uint(packet, 1) !== budget
   )
     return;
-  const [maker, fill] = records,
+  const fill = records.at(-1),
     spent = BigInt(input.amount),
     received = BigInt(output.amount);
   if (
-    maker.length !== 58 ||
-    maker.toString('hex', 0, 8) !== '3c0e4201ccca2aa1' ||
-    maker[9] !== 1 ||
-    uint(maker, 42) !== 0n ||
+    !fill ||
+    records.length < 2 ||
     fill.length !== 209 ||
     fill.toString('hex', 0, 8) !== '3bcc728f22e128bd' ||
     fill[72] !== 0 ||
@@ -349,31 +552,53 @@ function archerBid(
     uint(fill, 201) !== 0n
   )
     return;
-  const ticks = uint(maker, 10),
-    lots = uint(maker, 26),
-    quote = uint(maker, 34);
-  if (
-    !ticks ||
-    !lots ||
-    !quote ||
-    spent % quote ||
-    quote % (lots * ticks) ||
-    received % lots ||
-    budget / (spent / lots) !== lots
-  )
+  // A single taker may cross several makers and price levels. Each fill must
+  // agree on the order sequence and quote lots per tick per base lot.
+  let lots = 0n,
+    quote = 0n,
+    lastTick = 0n,
+    rate = 0n;
+  for (const maker of records.slice(0, -1)) {
+    if (
+      maker.length !== 58 ||
+      maker.toString('hex', 0, 8) !== '3c0e4201ccca2aa1' ||
+      maker[9] !== 1 ||
+      uint(maker, 42) !== 0n ||
+      uint(maker, 50) !== uint(records[0], 50)
+    )
+      return;
+    const tick = uint(maker, 10),
+      base = uint(maker, 26),
+      cost = uint(maker, 34);
+    if (!tick || tick < lastTick || !base || !cost || cost % (base * tick)) return;
+    rate ||= cost / (base * tick);
+    if (cost !== base * tick * rate) return;
+    lastTick = tick;
+    lots += base;
+    quote += cost;
+  }
+  if (spent % quote || received % lots || budget - spent >= (spent / quote) * rate * lastTick)
     return;
   return {
     lots: String(lots),
     lotAsset: 'output',
     lotAmount: String(received / lots),
-    costPerLot: String(spent / lots),
+    ...(quote === lots * lastTick * rate ? { costPerLot: String(spent / lots) } : {}),
     source:
       'https://github.com/ballista-tech/archer-sdk/blob/3422d8b4272462d3a02c8560a7c19430729977e9/src/onchain/events.rs',
-    evidence: 'Archer MakerFillEvent + SyncFillEvent · ' + action.path,
+    evidence:
+      'Archer MakerFillEvent × ' + (records.length - 1) + ' + SyncFillEvent · ' + action.path,
   };
 }
 
 export function verifyLotFills(tx: NormalizedTransaction, raw: any) {
+  tx.warnings = tx.warnings.filter((w) => !w.startsWith(selfPrefix));
+  let calls: Call[] | undefined;
+  if (!tx.failed && tx.events.some((e) => e.kind === 'transfer' && e.amount === '0')) {
+    calls = orderedCalls(raw);
+    explainSelfMatches(tx, raw.meta.logMessages ?? [], calls);
+  }
+
   for (const action of tx.actions) {
     const swap = action.poolSwap;
     if (!swap) continue;
@@ -403,35 +628,13 @@ export function verifyLotFills(tx: NormalizedTransaction, raw: any) {
       spent = BigInt(input.amount),
       received = BigInt(output.amount);
     if (spent <= 0n || received <= 0n || spent >= budget) continue;
-    const [top, at] = action.path.split('.').map(Number);
-    const inner = raw.meta.innerInstructions?.find((g: any) => g.index === top)?.instructions;
-    const ix = inner?.[at];
-    if (!ix?.data || !ix.stackHeight || !action.innerEnd) continue;
-    const msg = raw.transaction.message,
-      loaded = raw.meta.loadedAddresses;
-    const keys = msg.accountKeys.map((k: any) => k.pubkey ?? k);
-    if (typeof msg.accountKeys[0] === 'string')
-      keys.push(...(loaded?.writable ?? []), ...(loaded?.readonly ?? []));
-    const key = (k: number | string): string => (typeof k === 'number' ? keys[k] : k);
-    const program = (x: any) => key(x.programId ?? x.programIdIndex);
-    if (program(ix) !== action.program) continue;
-    const data = bs58.decodeUnsafe(ix.data);
+    const ordered = (calls ??= orderedCalls(raw));
+    const index = ordered.findIndex((c) => c.path === action.path && c.program === action.program);
+    const call = ordered[index];
+    if (!call?.ix.data || !call.ix.stackHeight || !action.innerEnd) continue;
+    const data = bs58.decodeUnsafe(call.ix.data);
     if (!data) continue;
     const packet = Buffer.from(data);
-    const ordered: Call[] = [];
-    const add = (child: any, path: string) =>
-      ordered.push({
-        path,
-        ix: child,
-        program: program(child),
-        accounts: (child.accounts ?? []).map(key),
-      });
-    msg.instructions.forEach((child: any, i: number) => {
-      add(child, String(i));
-      raw.meta.innerInstructions
-        ?.find((g: any) => g.index === i)
-        ?.instructions.forEach((nested: any, j: number) => add(nested, i + '.' + j));
-    });
     const amounts = {
       budget: report.inputAmount,
       spent: input.amount,
@@ -440,32 +643,32 @@ export function verifyLotFills(tx: NormalizedTransaction, raw: any) {
     if (action.program === manifest && report.variant === 'Manifest') {
       const records = venueEvents(raw.meta.logMessages ?? [], ordered, action);
       const fill =
-        records &&
-        manifestFill(packet, (ix.accounts ?? []).map(key), records, action, input, output, budget);
+        records && manifestFill(packet, call.accounts, records, action, input, output, budget);
       if (fill) swap.bookBudget = { ...fill, ...amounts };
       continue;
     }
-    const funding = funded(tx, action, input, report.inputAmount, ordered);
-    if (!funding) continue;
     let proof: Proof | undefined;
     if (action.program === phoenix && report.variant === 'Phoenix') {
-      const logs = inner.slice(at + 1, action.innerEnd).filter((x: any) => program(x) === phoenix);
+      const at = Number(action.path.split('.')[1]);
+      const logs = ordered
+        .slice(index + 1, index + action.innerEnd - at)
+        .filter((c) => c.program === phoenix);
       const log = logs[0];
       if (
         logs.length !== 1 ||
-        !log.data ||
-        log.stackHeight !== ix.stackHeight + 1 ||
-        log.accounts?.length !== 1 ||
-        !ix.accounts?.[1] ||
-        key(log.accounts[0]) !== key(ix.accounts[1])
+        !log.ix.data ||
+        log.ix.stackHeight !== call.ix.stackHeight + 1 ||
+        log.accounts.length !== 1 ||
+        !call.accounts[1] ||
+        log.accounts[0] !== call.accounts[1]
       )
         continue;
-      const bytes = bs58.decodeUnsafe(log.data);
+      const bytes = bs58.decodeUnsafe(log.ix.data);
       if (!bytes) continue;
-      proof = phoenixAsk(
+      proof = phoenixFill(
         packet,
         Buffer.from(bytes),
-        top + '.' + inner.indexOf(log),
+        log.path,
         tx.slot,
         action,
         spent,
@@ -474,9 +677,18 @@ export function verifyLotFills(tx: NormalizedTransaction, raw: any) {
       );
     } else if (action.program === archer && report.variant === 'Archer') {
       const records = venueEvents(raw.meta.logMessages ?? [], ordered, action);
-      if (records?.length === 2) proof = archerBid(packet, records, action, input, output, budget);
+      if (records) proof = archerBid(packet, records, action, input, output, budget);
     }
     if (proof) {
+      const funding = funded(
+        tx,
+        action,
+        input,
+        report.inputAmount,
+        ordered,
+        action.program === phoenix && proof.lotAsset === 'output',
+      );
+      if (!funding) continue;
       if (typeof funding === 'string') proof.evidence += ' · ' + funding;
       swap.lotFill = { ...proof, ...amounts };
     }

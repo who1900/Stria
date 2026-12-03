@@ -1,4 +1,5 @@
 import { usesSwapLimit } from './extra-venues.js';
+import { aggregateMatches } from './jupiter-aggregate.js';
 import { JUPITER } from './pool-routers.js';
 import { SOL, WSOL, type Action, type Event, type NormalizedTransaction } from './types.js';
 
@@ -17,12 +18,35 @@ export interface MarketLeg {
   onward: MarketMovement[];
   receipts: Event[];
 }
+// Keep physical instructions visible, but count a proved multi-fill only once
+// when comparing execution coverage with the router's planned step count.
+export function positiveStepPaths(legs: MarketLeg[]) {
+  return new Set(legs.map(({ action }) => action.poolSwap.aggregateEvent?.paths[0] ?? action.path));
+}
+export function executionAmounts(tx: NormalizedTransaction, { action, input, output }: MarketLeg) {
+  const swap = action.poolSwap;
+  let debit = BigInt(input.amount),
+    credit = BigInt(output.amount);
+  for (const fee of tx.events) {
+    if (!swap.fees?.includes(fee.id)) continue;
+    if (fee.source === input.source && fee.asset.mint === input.asset.mint)
+      debit += BigInt(fee.amount);
+    if (fee.id === swap.hostRebate && fee.asset.mint === output.asset.mint)
+      credit += BigInt(fee.amount);
+    if (fee.source === output.target && fee.asset.mint === output.asset.mint)
+      credit -= BigInt(fee.amount);
+  }
+  return { debit, credit };
+}
+
 // Compare the router's own execution record to the venue transfers at display
 // time. Token-2022 schedules may split a gross transfer after initial decoding.
 export function jupiterComparison(tx: NormalizedTransaction, leg: MarketLeg) {
   const { action, input, output } = leg,
     swap = action.poolSwap,
     e = swap.jupiterEvent ?? swap.executionOnly;
+  if (swap.aggregateEvent)
+    return aggregateMatches(tx, swap.aggregateEvent) ? 'aggregate' : 'different-amounts';
   if (!e) return 'absent';
   const native = (mint: string) => (mint === SOL.mint ? WSOL : mint);
   if (
@@ -38,17 +62,7 @@ export function jupiterComparison(tx: NormalizedTransaction, leg: MarketLeg) {
     return e.inputMint === input.asset.mint && e.outputMint === output.asset.mint
       ? 'exact'
       : 'native';
-  let debit = BigInt(input.amount),
-    credit = BigInt(output.amount);
-  for (const fee of tx.events) {
-    if (!swap.fees?.includes(fee.id)) continue;
-    if (fee.source === input.source && fee.asset.mint === input.asset.mint)
-      debit += BigInt(fee.amount);
-    if (fee.id === swap.hostRebate && fee.asset.mint === output.asset.mint)
-      credit += BigInt(fee.amount);
-    if (fee.source === output.target && fee.asset.mint === output.asset.mint)
-      credit -= BigInt(fee.amount);
-  }
+  const { debit, credit } = executionAmounts(tx, leg);
   if (String(debit) === e.inputAmount && String(credit) === e.outputAmount) return 'fees';
   if (
     swap.settlement?.kind === 'rfq' &&
@@ -57,10 +71,21 @@ export function jupiterComparison(tx: NormalizedTransaction, leg: MarketLeg) {
   )
     return 'quote-budget';
   if (
-    usesSwapLimit(action.program) &&
-    action.args.maximum_amount_in === e.inputAmount &&
-    BigInt(input.amount) < BigInt(e.inputAmount) &&
-    output.amount === e.outputAmount
+    ((usesSwapLimit(action.program) && action.args.maximum_amount_in === e.inputAmount) ||
+      (action.program === 'pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA' &&
+        /^buy_exact_quote_in(_v2)?$/.test(action.instruction) &&
+        action.args.spendable_quote_in === e.inputAmount &&
+        !tx.events.some(
+          (x) =>
+            contains(action, x.path) &&
+            x.source === input.source &&
+            x.asset.mint === input.asset.mint &&
+            BigInt(x.amount) > 0n &&
+            x.id !== input.id &&
+            !swap.fees?.includes(x.id),
+        ))) &&
+    debit < BigInt(e.inputAmount) &&
+    String(credit) === e.outputAmount
   )
     return 'input-limit';
   const fill = swap.lotFill ?? swap.bookBudget;
@@ -82,6 +107,7 @@ export interface MarketRoute {
   receipts: Event[];
   warnings: string[];
   circularSettlement?: boolean;
+  outsideSettlement?: Event[];
   rebates?: Event[];
   alternateReceipt?: boolean;
 }
@@ -174,12 +200,50 @@ function movements(
         maxAmount: String(high),
       });
     if (dst.total !== undefined) dst.total += n;
-    if (!nextActionId && ['transfer', 'wrap', 'unwrap'].includes(event.kind)) {
+    // Only an explicitly selected issuance seeds the new units. Unrelated
+    // mint instructions increase the account total without contributing.
+    if (
+      !nextActionId &&
+      (['transfer', 'wrap', 'unwrap'].includes(event.kind) ||
+        (event.kind === 'mint' && event.id === root.id))
+    ) {
       dst.low += low;
       dst.high += high;
     }
   }
   return result;
+}
+
+// A transfer into a relay does not fund that relay forever. Replay the
+// available upper bound in execution order and stop at each conversion.
+// Reachability says only that a contribution is possible, never how much.
+export function unreachableSteps(tx: NormalizedTransaction, route: MarketRoute) {
+  const inputs = new Map(route.legs.map((l) => [l.input.id, l.action.id]));
+  const reached = new Set<string>();
+  const events = [...tx.events].sort((a, b) => a.ordinal - b.ordinal);
+  for (const debit of route.inputs) {
+    const direct = inputs.get(debit.id);
+    if (direct) {
+      reached.add(direct);
+      continue;
+    }
+    if (!['transfer', 'wrap', 'unwrap'].includes(debit.kind)) continue;
+    for (const hop of movements(tx, events, debit, inputs))
+      if (hop.nextActionId) reached.add(hop.nextActionId);
+  }
+  for (const id of reached) {
+    const leg = route.legs.find((l) => l.action.id === id);
+    for (const hop of leg?.onward ?? [])
+      if (hop.nextActionId && BigInt(hop.maxAmount) > 0n) reached.add(hop.nextActionId);
+  }
+  return route.legs.filter((l) => !reached.has(l.action.id)).map((l) => l.action.path);
+}
+
+// Follow only receipts reached from a decoded output. The router's named
+// destination can also receive an unrelated payment in the same call.
+export function linkedReceipts(route: MarketRoute) {
+  const linked = new Set(route.legs.flatMap((l) => l.receipts.map((e) => e.id)));
+  return route.receipts.filter((e) => linked.has(e.id));
 }
 
 function destinations(router: Action, events: Event[]) {
@@ -222,7 +286,8 @@ function routeInputs(route: MarketRoute, events: Event[]) {
             (l) =>
               l.input.id === e.id &&
               (l.action.poolSwap.settlement?.kind === 'stake-withdraw' ||
-                l.action.poolSwap.settlement?.kind === 'lend-redeem'),
+                l.action.poolSwap.settlement?.kind === 'lend-redeem' ||
+                l.action.poolSwap.settlement?.kind === 'hylo-exchange'),
           ))) &&
       e.source !== e.target &&
       BigInt(e.amount) > 0n &&
@@ -255,14 +320,14 @@ function reconciled(
   );
   if (movements.length !== expected.length || movements.some((e) => !expected.includes(e)))
     return false;
-  const net = movements.reduce(
-    (n, e) =>
-      n +
-      (e.target === account ? BigInt(e.amount) : 0n) -
-      (e.source === account ? BigInt(e.amount) : 0n),
-    0n,
-  );
-  return BigInt(balance.post) - BigInt(balance.pre) === net;
+  let running = BigInt(balance.pre);
+  for (const e of movements.sort((a, b) => a.ordinal - b.ordinal)) {
+    if (e.warning) return false;
+    if (e.kind !== 'wrap' && e.source === account) running -= BigInt(e.amount);
+    if (e.kind !== 'unwrap' && e.target === account) running += BigInt(e.amount);
+    if (running < 0n) return false;
+  }
+  return BigInt(balance.post) === running;
 }
 
 // A zero-sized parallel branch can point to an unused destination. Only
@@ -286,11 +351,33 @@ function splitReceipt(tx: NormalizedTransaction, route: MarketRoute, boundary: E
     inputs[0] !== input ||
     input.sourceOwner !== owner ||
     output.targetOwner !== owner ||
-    output.asset.mint !== a.destinationMint ||
     output.target === a.destinationTokenAccount ||
     jupiterComparison(tx, legs[0]) !== 'exact'
   )
     return;
+  // A split plan may explicitly send different mints to different outputs.
+  // Only use the non-declared mint when a fully decoded parallel plan
+  // assigns the entire input to that execution and zero to the other.
+  if (output.asset.mint !== a.destinationMint) {
+    const plan = router.args.route_plan as
+      | { bps: string; input_index: string; output_index: string; swap: { variant: string } }[]
+      | undefined;
+    const live = plan?.find((p) => p.bps === '10000'),
+      empty = plan?.find((p) => p.bps === '0');
+    if (
+      !router.args.jupiterSchema ||
+      plan?.length !== 2 ||
+      !live ||
+      !empty ||
+      empty.swap.variant !== 'Manifest' ||
+      live.swap.variant !== legs[0].action.poolSwap.jupiterEvent?.variant ||
+      live.input_index !== empty.input_index ||
+      live.output_index === empty.output_index ||
+      input.asset.mint !== a.sourceMint
+    )
+      return;
+  }
+  let declaredAsset: string | undefined;
   for (const zero of router.zeroExecutions) {
     const debit = tx.events.find((e) => e.id === zero.input),
       credit = tx.events.find((e) => e.id === zero.output);
@@ -302,15 +389,18 @@ function splitReceipt(tx: NormalizedTransaction, route: MarketRoute, boundary: E
       debit.source !== input.source ||
       debit.asset.id !== input.asset.id ||
       credit.target !== a.destinationTokenAccount ||
-      credit.asset.id !== output.asset.id ||
-      credit.targetOwner !== owner
+      credit.asset.mint !== a.destinationMint ||
+      credit.targetOwner !== owner ||
+      (declaredAsset && credit.asset.id !== declaredAsset)
     )
       return;
+    declaredAsset = credit.asset.id;
   }
   if (
     !reconciled(tx, input.source, input.asset.id, owner, [input]) ||
     !reconciled(tx, output.target, output.asset.id, owner, [output]) ||
-    !reconciled(tx, a.destinationTokenAccount, output.asset.id, owner, [])
+    !declaredAsset ||
+    !reconciled(tx, a.destinationTokenAccount, declaredAsset, owner, [])
   )
     return;
   boundary.push(output);
@@ -365,8 +455,34 @@ function closedTrade(tx: NormalizedTransaction, route: MarketRoute, boundary: Ev
           (e.source === l.input.target || e.source === l.output.source),
       ),
   );
-  if (!reconciled(tx, account, first.asset.id, a.userTransferAuthority, [first, last, ...rebates]))
+  // Reconcile the entire account journal, but keep separate instructions
+  // outside the swap. A later payment is neither a trading loss nor a rebate.
+  const outside = tx.events.filter(
+    (e) =>
+      !contains(router, e.path) &&
+      e.asset.id === first.asset.id &&
+      (e.source === account || e.target === account) &&
+      e.source !== e.target &&
+      BigInt(e.amount) > 0n,
+  );
+  if (
+    outside.some(
+      (e) =>
+        e.kind !== 'transfer' ||
+        (e.source === account ? e.sourceOwner : e.targetOwner) !== a.userTransferAuthority,
+    )
+  )
     return;
+  if (
+    !reconciled(tx, account, first.asset.id, a.userTransferAuthority, [
+      first,
+      last,
+      ...rebates,
+      ...outside,
+    ])
+  )
+    return;
+  if (outside.length) route.outsideSettlement = outside;
   if (rebates.length) route.rebates = rebates;
   route.inputs = [first];
   boundary.splice(0, boundary.length, last);
@@ -444,7 +560,7 @@ export function marketRoutes(tx: NormalizedTransaction): MarketRoute[] {
     route.inputs = routeInputs(route, events);
     const { router } = route;
     const expected = Number(router?.args.marketPlanSteps);
-    const decoded = new Set(route.legs.map((l) => l.action.path)).size;
+    const decoded = positiveStepPaths(route.legs).size;
     const zeroPaths = new Set(router?.zeroExecutions?.map((z) => z.path));
     if (expected > decoded + zeroPaths.size)
       route.warnings.push(
@@ -453,6 +569,10 @@ export function marketRoutes(tx: NormalizedTransaction): MarketRoute[] {
           ' of ' +
           expected +
           ' planned route steps. Other venues could not be verified.',
+      );
+    if (expected > 0 && expected < decoded + zeroPaths.size)
+      route.warnings.push(
+        'More executions than planned steps. No verified grouping explains the extra calls.',
       );
     if (router) {
       const calls = router.args.marketCalls as Record<string, string> | undefined;
@@ -487,6 +607,20 @@ export function marketRoutes(tx: NormalizedTransaction): MarketRoute[] {
     // route. Keep that transfer in the fee breakdown, outside swap proceeds.
     const fees = new Set(route.legs.map((l) => l.action.poolSwap.hostRebate));
     const boundary = router ? destinations(router, events).filter((e) => !fees.has(e.id)) : [];
+    // A direct protocol conversion can mint to the declared destination.
+    // Only the verified execution output qualifies, never an unrelated mint.
+    if (router?.program === JUPITER)
+      for (const leg of route.legs) {
+        const e = leg.output;
+        if (
+          e.kind === 'mint' &&
+          leg.action.poolSwap.settlement?.kind === 'hylo-exchange' &&
+          e.target === router.accounts.destinationTokenAccount &&
+          e.asset.mint === router.accounts.destinationMint &&
+          e.targetOwner !== router.accounts.programAuthority
+        )
+          boundary.push(e);
+      }
     closedTrade(tx, route, boundary);
     splitReceipt(tx, route, boundary);
     const explicit =

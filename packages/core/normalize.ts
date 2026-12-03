@@ -1,3 +1,4 @@
+import { balanceWarnings } from './balance-check.js';
 import { verifyLotFills } from './lot-fills.js';
 import { verifyJupiter } from './jupiter-evidence.js';
 import { settleNative } from './native-settlement.js';
@@ -725,35 +726,16 @@ function sortEvents(tx: NormalizedTransaction) {
   tx.events.forEach((e, i) => (e.ordinal = i));
 }
 function reconcile(tx: NormalizedTransaction) {
-  // Reconciliation never invents a counterparty for a residual delta.
-  for (const b of tx.balances) {
-    let net = 0n;
-    for (const e of tx.events)
-      if (e.asset.id === b.asset.id && e.kind !== 'unwrap') {
-        if (e.kind === 'wrap') {
-          if (e.target === b.account) net += BigInt(e.amount);
-          continue;
-        }
-        if (e.source === b.account) net -= BigInt(e.amount);
-        if (e.target === b.account) net += BigInt(e.amount);
-      }
-    if (b.asset.mint === WSOL)
-      for (const e of tx.events)
-        if (e.kind === 'unwrap' && e.source === b.account) net -= BigInt(e.amount);
-    if (b.asset.mint === 'SOL')
-      for (const e of tx.events)
-        if (e.asset.mint === WSOL && e.kind !== 'wrap') {
-          if (e.source === b.account) net -= BigInt(e.amount);
-          if (e.target === b.account) net += BigInt(e.amount);
-        }
-    const residual = BigInt(b.post) - BigInt(b.pre) - net;
-    if (residual !== 0n)
-      tx.warnings.push(`Unexplained ${b.asset.symbol} delta ${residual} on ${b.account}`);
-  }
+  tx.warnings.push(...balanceWarnings(tx));
 }
 function recheck(tx: NormalizedTransaction) {
   sortEvents(tx);
-  tx.warnings = tx.warnings.filter((w) => !/^Unexplained .+ delta -?\d+ on /.test(w));
+  tx.warnings = tx.warnings.filter(
+    (w) =>
+      !/^(Unexplained .+ delta -?\d+ on |Missing balance snapshot on |Duplicate balance snapshot on )/.test(
+        w,
+      ),
+  );
   reconcile(tx);
 }
 export function applyTransferFees(

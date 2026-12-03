@@ -2,16 +2,24 @@ import bs58 from 'bs58';
 import { SOL, SYSTEM, TOKEN, WSOL, type NormalizedTransaction } from './types.js';
 import { VAULT_LIQUID, vaultBuy } from './vault-liquid.js';
 
-export const perps = 'PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu';
+import {
+  forwardedRefund,
+  lifetimeEnded,
+  perps,
+  refundSchema,
+  stateClosure,
+  type Row,
+} from './closure-evidence.js';
+export const checksRefunds = (program: string) =>
+  program === VAULT_LIQUID || !!refundSchema(program);
 export function references(value: unknown, account: string): boolean {
   if (typeof value === 'object' && value !== null)
     return Object.values(value).some((v) => references(v, account));
   return value === account;
 }
 const ata = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
-type Row = { ix: any; path: string; depth: number };
 type Refund = {
-  kind: 'close' | 'fee';
+  kind: 'close' | 'fee' | 'adjustment';
   path: string;
   program: string;
   source: string;
@@ -72,7 +80,15 @@ function positionRequest(data: Uint8Array, a: string[], children: Row[]) {
     );
   });
   if (close.length !== 1) return;
-  return { source, target, path: close[0].path, event: events[0].path };
+  return {
+    source,
+    target,
+    path: close[0].path,
+    reason:
+      'Jupiter Perps confirmed the request closure and owner at ' +
+      events[0].path +
+      '. The emptied request balance matches the remaining owner credit after the separate token account closure.',
+  };
 }
 
 // Direct program writes have no transfer instruction. First establish who can
@@ -82,6 +98,7 @@ export function accountRefunds(
   tx: NormalizedTransaction,
   rows: Row[],
   writable: Set<string>,
+  signers: Set<string>,
   lamports: (account: string, before?: number) => bigint,
 ): Refund[] {
   const balances = new Map(
@@ -91,42 +108,33 @@ export function accountRefunds(
   for (const [i, row] of rows.entries()) {
     const { ix, depth } = row,
       program = ix.programId;
-    if ((program !== perps && program !== VAULT_LIQUID) || !depth || !ix.data || !ix.accounts)
-      continue;
+    if (!checksRefunds(program) || !depth || !ix.data || !ix.accounts) continue;
     const children: Row[] = [];
-    for (let j = i + 1; j < rows.length && rows[j].depth > depth; j++)
-      if (rows[j].depth === depth + 1) children.push(rows[j]);
+    let end = i + 1;
+    while (end < rows.length && rows[end].depth > depth) {
+      if (rows[end].depth === depth + 1) children.push(rows[end]);
+      end++;
+    }
     const data = bs58.decode(ix.data);
-    if (program === perps) {
-      const request = positionRequest(data, ix.accounts, children);
-      if (!request || !balances.has(request.source)) continue;
-      // A later System creation proves the old account was emptied even
-      // when the address is funded again by the end of the transaction.
-      const reopened = rows
-        .slice(i + 1)
-        .some(
-          ({ ix }) =>
-            ix.programId === SYSTEM &&
-            ix.parsed?.type === 'createAccount' &&
-            ix.parsed.info?.newAccount === request.source &&
-            ix.parsed.info.owner === perps,
-        );
-      if (!reopened && balances.get(request.source)!.post !== '0') continue;
+    if (program !== VAULT_LIQUID) {
+      const forwarded = forwardedRefund(row, children, rows.slice(i + 1, end), tx.events, signers);
+      if (forwarded) {
+        pending.push({ ...forwarded, program, kind: 'adjustment' });
+        continue;
+      }
+      const request =
+        program === perps
+          ? positionRequest(data, ix.accounts, children)
+          : stateClosure(program, data, ix.accounts, children);
+      if (!request || request.source === request.target || !balances.has(request.source)) continue;
+      if (!lifetimeEnded(rows, end, program, request.source, balances.get(request.source)?.post))
+        continue;
       const previous = pending
         .filter((r) => r.source === request.source)
         .reduce((sum, r) => sum + r.amount, 0n);
       const amount = lamports(request.source, i) - previous;
       if (amount <= 0n) continue;
-      pending.push({
-        ...request,
-        kind: 'close',
-        program,
-        amount,
-        reason:
-          'Jupiter Perps confirmed the request closure and owner at ' +
-          request.event +
-          '. The emptied request balance matches the remaining owner credit after the separate token account closure.',
-      });
+      pending.push({ ...request, kind: 'close', program, amount });
       continue;
     }
     const buy = vaultBuy(program, data, ix.accounts);

@@ -42,7 +42,7 @@ import {
   ensurePoolSwaps as upgradeMarkets,
 } from './store.js';
 import { firstOwnerHistorySlot, Provider, registry } from './provider.js';
-import { marketRoutes } from '../../packages/core/market-route.js';
+import { linkedReceipts, marketRoutes } from '../../packages/core/market-route.js';
 import { historyAddress, marketFocus } from '../../packages/core/market-focus.js';
 import { boss, startQueue } from './queue.js';
 import { calculate, coordination } from '../../packages/core/trace.js';
@@ -1406,7 +1406,7 @@ app.post(
     const tx = s.transactions.find((t) => t.events.some((e) => e.id === outputId));
     if (!tx || tx.failed) throw fail('Swap transaction missing.', 404);
     await ensurePoolSwaps([tx]);
-    const receipts = marketRoutes(tx).flatMap((route) => route.receipts);
+    const receipts = marketRoutes(tx).flatMap(linkedReceipts);
     const output = receipts.find((e) => e.id === outputId);
     if (!output)
       throw fail(
@@ -1782,11 +1782,9 @@ async function marketTransaction(req: FastifyRequest, includeFailed = false) {
 }
 for (const path of ['/api/traces/:id', '/api/public/:token']) {
   app.get(path + '/market-swaps', marketBudget, async (req) => {
-    const { actions, events, warnings, transferFeeSchedules, nonce } = await marketTransaction(
-      req,
-      true,
-    );
-    return { actions, events, warnings, transferFeeSchedules, nonce };
+    const { actions, events, balances, poolDecoderVersion, warnings, transferFeeSchedules, nonce } =
+      await marketTransaction(req, true);
+    return { actions, events, balances, poolDecoderVersion, warnings, transferFeeSchedules, nonce };
   });
   app.get(path + '/market-replay', marketBudget, async (req) => {
     const { actionId } = z.object({ actionId: z.string().min(1).max(300) }).parse(req.query);

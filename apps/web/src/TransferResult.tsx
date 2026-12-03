@@ -148,8 +148,15 @@ export function TransferResult({
                       </small>
                     </dt>
                     <dd>
-                      {formatAmount(allocation!.amount, event.asset.decimals, event.asset.decimals)}{' '}
-                      {event.asset.symbol}
+                      {allocation!.unavailable
+                        ? 'Unknown'
+                        : formatAmount(
+                            allocation!.amount,
+                            event.asset.decimals,
+                            event.asset.decimals,
+                          ) +
+                          ' ' +
+                          event.asset.symbol}
                       {allocation!.status === 'uncertain' &&
                       values.some((v) => v.allocation?.status === 'calculated')
                         ? ' *'

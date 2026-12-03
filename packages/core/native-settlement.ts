@@ -324,9 +324,39 @@ export function settleNative(tx: NormalizedTransaction, rows: Instruction[]) {
 // origin. Carry forward only an unambiguous full selection. Never guess which
 // portion of a partial selection belonged to the reserve.
 export function alignNativeOrigin(
-  s: Pick<Snapshot, 'rootEventId' | 'rootAmount'>,
+  s: Pick<Snapshot, 'rootEventId' | 'rootAmount'> & Partial<Pick<Snapshot, 'comments' | 'view'>>,
   transactions: NormalizedTransaction[],
 ) {
+  for (const tx of transactions) {
+    for (const [retired, actual] of Object.entries(tx.replacedFees ?? {})) {
+      // The payer changed. Preserve notes, but require a deliberate new
+      // selection before using that different payer as the trace origin.
+      const attached = s.comments?.filter((c) => c.eventId === retired) ?? [];
+      for (const note of attached) note.eventId = actual;
+      if (s.view)
+        for (const key of [
+          'focusEvents',
+          'marketEvents',
+          'contextEventIds',
+          'comparisonInputs',
+          'connectionPath',
+        ] as const) {
+          const ids = s.view[key];
+          if (!ids?.includes(retired)) continue;
+          if (key === 'connectionPath') delete s.view[key];
+          else s.view[key] = [...new Set(ids.map((id) => (id === retired ? actual : id)))];
+        }
+      const selected = s.rootEventId === retired;
+      if (selected) {
+        s.rootEventId = null;
+        s.rootAmount = '0';
+      }
+      if (selected || attached.length)
+        tx.warnings.push(
+          'The saved duplicate fee was removed. Notes follow the recorded payment. Check its payer before tracing.',
+        );
+    }
+  }
   if (!s.rootEventId) return;
   for (const tx of transactions) {
     const root = tx.events.find((e) => e.id === s.rootEventId);

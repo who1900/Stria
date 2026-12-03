@@ -10,16 +10,19 @@ import {
   type NormalizedTransaction,
   type Snapshot,
 } from '../../../packages/core/types';
+import { reviewRoute } from '../../../packages/core/market-review';
+import { refundSchema } from '../../../packages/core/closure-evidence';
 import { needsPoolSwaps } from '../../../packages/core/pool-swaps';
 import { isOrderBook } from '../../../packages/core/other-markets';
 import {
   marketRoutes,
   jupiterComparison,
+  executionAmounts,
   nonPoolReasons,
   type MarketLeg,
   type MarketRoute,
 } from '../../../packages/core/market-route';
-import { venueName } from './market-map';
+import { venueName, missingMarketInstructions } from './market-map';
 import { historyAddress, marketFocus } from '../../../packages/core/market-focus';
 import { follows, recipient } from '../../../packages/core/flow-analysis';
 import { receiptOutflows, saleModels } from '../../../packages/core/sale-alerts';
@@ -336,7 +339,7 @@ function Execution({
           caption={
             rfq
               ? 'Paid to maker'
-              : redeem
+              : redeem || input.kind === 'burn'
                 ? 'Burned'
                 : exchange
                   ? 'Exchanged'
@@ -350,7 +353,9 @@ function Execution({
         <Token
           caption={
             settlement
-              ? 'Received'
+              ? output.kind === 'mint'
+                ? 'Minted to recipient'
+                : 'Received'
               : fees.some((e) => e.path === output.path && e.target.startsWith('withheld:'))
                 ? 'Received after withholding'
                 : 'Out of pool'
@@ -409,7 +414,9 @@ function Execution({
                 {redeem
                   ? 'Per token burned'
                   : exchange
-                    ? 'Exchange rate'
+                    ? input.kind === 'burn'
+                      ? 'Per token burned, excluding fees'
+                      : 'Exchange rate'
                     : rfq
                       ? 'Maker rate'
                       : 'Staking rate'}
@@ -457,10 +464,12 @@ function ExecutionEvidence({
 }) {
   const { action, input, output } = leg,
     swap = action.poolSwap,
-    e = swap.jupiterEvent ?? swap.executionOnly,
-    variant = swap.jupiterEvent?.variant;
+    e = swap.jupiterEvent ?? swap.executionOnly ?? swap.aggregateEvent,
+    variant = swap.jupiterEvent?.variant ?? swap.aggregateEvent?.variant;
   const result = jupiterComparison(tx, leg);
   const text = {
+    aggregate:
+      'Jupiter combined several executions in one event. The amounts above belong to this execution.',
     'event-only': 'The event amounts match both token transfers. The adapter cannot be confirmed.',
     exact: 'Both amounts match the token transfers.',
     native: 'Amounts match with SOL represented as WSOL by Jupiter.',
@@ -526,6 +535,7 @@ function ExecutionEvidence({
         <details
           open={
             conflict ||
+            result === 'aggregate' ||
             result === 'input-limit' ||
             result === 'lot-budget' ||
             result === 'book-budget' ||
@@ -537,6 +547,7 @@ function ExecutionEvidence({
               {
                 'event-only': 'Amounts match the event only',
                 exact: 'Jupiter amounts match',
+                aggregate: 'Combined executions match one Jupiter event',
                 native: 'Jupiter amounts match · SOL / WSOL',
                 fees: swap.cashback
                   ? 'Jupiter total includes cashback and fees'
@@ -552,12 +563,24 @@ function ExecutionEvidence({
             }
           </summary>
           <small>
-            {text}{' '}
-            {inferred &&
-              'The event names the program. The pool or settlement account remains inferred.'}
+            {text} {inferred && 'The pool or settlement account remains inferred.'}
+            {swap.aggregateEvent && (
+              <>
+                {' '}
+                The combined event identifies the last program in this group.{' '}
+                <a
+                  {...external}
+                  href={'https://solscan.io/account/' + swap.aggregateEvent.reportedProgram}
+                >
+                  Program ↗
+                </a>
+              </>
+            )}
           </small>
           <small>
-            Jupiter reported{' '}
+            {swap.aggregateEvent
+              ? 'Total across instructions ' + swap.aggregateEvent.paths.join(', ')
+              : 'Jupiter reported'}{' '}
             {result === 'different-mints'
               ? e.inputAmount +
                 ' raw ' +
@@ -570,14 +593,15 @@ function ExecutionEvidence({
           </small>
           {result === 'input-limit' && (
             <small>
-              Spent {amount(input, input.amount)} · Below limit by{' '}
-              {amount(input, String(BigInt(e.inputAmount) - BigInt(input.amount)))}
+              Spent including fees {amount(input, String(executionAmounts(tx, leg).debit))} · Below
+              limit by{' '}
+              {amount(input, String(BigInt(e.inputAmount) - executionAmounts(tx, leg).debit))}
             </small>
           )}
           {result === 'book-budget' && swap.bookBudget && (
             <>
               <small>
-                Spent {amount(input, swap.bookBudget.spent)} · Unspent{' '}
+                Spent {amount(input, swap.bookBudget.spent)} · Unspent on this step{' '}
                 {amount(input, swap.bookBudget.remainder)}
               </small>
               <small>
@@ -591,7 +615,7 @@ function ExecutionEvidence({
           {result === 'lot-budget' && swap.lotFill && (
             <>
               <small>
-                Spent {amount(input, swap.lotFill.spent)} · Unspent{' '}
+                Spent {amount(input, swap.lotFill.spent)} · Unspent on this step{' '}
                 {amount(input, swap.lotFill.remainder)}
               </small>
               <small>
@@ -790,7 +814,14 @@ function NativeSettlement({ tx }: { tx: NormalizedTransaction }) {
                 : 'Inferred account refund'}{' '}
             · {amount(e)}
           </summary>
-          <small>{e.warning}</small>
+          <small>
+            {e.warning}{' '}
+            {refundSchema(e.program) && (
+              <a {...external} href={refundSchema(e.program)}>
+                Instruction schema ↗
+              </a>
+            )}
+          </small>
           <small>
             <a {...external} href={'https://solscan.io/account/' + e.source}>
               {short(e.source)}
@@ -856,7 +887,7 @@ function NativeSettlement({ tx }: { tx: NormalizedTransaction }) {
     </>
   );
 }
-function RouteSummary({ route }: { route: MarketRoute }) {
+function RouteSummary({ route, complete }: { route: MarketRoute; complete: boolean }) {
   const from = total(route.inputs),
     to = total(route.receipts);
   if (
@@ -870,10 +901,19 @@ function RouteSummary({ route }: { route: MarketRoute }) {
   return (
     <div className="mr-total">
       <small>
-        Whole route · {route.inputs.length} in / {route.receipts.length} out
+        {complete ? 'Whole route' : 'Observed endpoints · link incomplete'} · {route.inputs.length}{' '}
+        in / {route.receipts.length} out
       </small>
       <strong>
-        {from} → {to}
+        {complete ? (
+          <>
+            {from} → {to}
+          </>
+        ) : (
+          <>
+            Debit {from} · Credit {to}
+          </>
+        )}
       </strong>
       {route.router?.zeroExecutions?.map((z) => (
         <small key={z.path}>
@@ -900,10 +940,16 @@ function RouteSummary({ route }: { route: MarketRoute }) {
       {route.rebates?.length && (
         <small>Separate host rebate · {total(route.rebates)} excluded from swap proceeds.</small>
       )}
+      {route.outsideSettlement?.map((e) => (
+        <small key={e.id}>
+          Separate {e.source === route.inputs[0].source ? 'debit' : 'credit'} · {amount(e)} ·
+          instruction {instructionKey(e)} · excluded from the swap
+        </small>
+      ))}
       {route.circularSettlement && (
         <small>
           Round trip · Both transfers settled on the same trader account. One declared Jupiter
-          account was unused. The ending balance confirms the difference.
+          account was unused within the route. The full account journal reconciles.
         </small>
       )}
     </div>
@@ -1019,7 +1065,13 @@ export function MarketReplay({
   const { data, problem } = useRecord<
     Pick<
       NormalizedTransaction,
-      'actions' | 'events' | 'warnings' | 'transferFeeSchedules' | 'nonce'
+      | 'actions'
+      | 'events'
+      | 'balances'
+      | 'poolDecoderVersion'
+      | 'warnings'
+      | 'transferFeeSchedules'
+      | 'nonce'
     >
   >(legacy ? prefix + '/market-swaps' + query : undefined);
   const verified = useMemo(() => (data ? { ...tx, ...data } : tx), [tx, data]);
@@ -1074,8 +1126,29 @@ export function MarketReplay({
       <NoncePanel key={tx.signature} tx={verified} selectedPath={selected?.path} />
     ) : null;
   if (tx.failed) return savedNonce;
+  const omitted = missingMarketInstructions(
+    verified,
+    stages.map((s) => s.route.router?.id),
+  );
   if (!stage) {
     if (legacy && !data) return problem || <small>Checking pool instructions…</small>;
+    const notices = [
+      ...omitted,
+      ...verified.warnings.filter(
+        (w) => w.startsWith('Manifest self-match at ') || w.startsWith('Unexplained '),
+      ),
+    ];
+    if (notices.length)
+      return (
+        <>
+          {savedNonce}
+          {notices.map((w) => (
+            <p key={w} className="mr-warning">
+              {w}
+            </p>
+          ))}
+        </>
+      );
     const reasons = nonPoolReasons(verified.actions, selected?.path ?? action?.path);
     if (reasons.length)
       return (
@@ -1100,7 +1173,8 @@ export function MarketReplay({
     highlight(next.leg.output, next.leg.action);
     top.current?.scrollIntoView({ block: 'start' });
   };
-  const receipts = leg.receipts.length ? leg.receipts : route.receipts;
+  const receipts = leg.receipts;
+  const review = reviewRoute(verified, route);
   const canAdd =
     mapRoute &&
     (s.view.walletAddress || s.rootEventId || s.transactions.length > 1) &&
@@ -1118,14 +1192,51 @@ export function MarketReplay({
           Follow funds ↓
         </button>
       </header>
+      {omitted.map((message) => (
+        <small className="mr-warning" key={message}>
+          {message}
+        </small>
+      ))}
       {route.router && (
         <small>
           Via {route.router.protocol} · Instruction {route.router.path}
         </small>
       )}
-      <RouteSummary route={route} />
+      <details
+        className={
+          'mr-review' +
+          (!review.pathComplete || review.unmatched.length || review.balances.length
+            ? ' mr-warning'
+            : '')
+        }
+        open={!review.pathComplete || undefined}
+      >
+        <summary>
+          {review.title}
+          {review.qualified ? ' · Inferred details' : ''}
+        </summary>
+        <small>
+          {review.steps} executed steps · {route.legs.length} fills
+          {review.zero ? ' · ' + review.zero + ' verified zero fills' : ''}
+        </small>
+        {review.details.map((line, i) => (
+          <small key={i}>{line}</small>
+        ))}
+        {review.matched && (
+          <small>
+            Transfers agree with Jupiter after the adjustments shown for each stage. The transaction
+            balances reconcile. Ownership and attribution after mixing require separate evidence.
+          </small>
+        )}
+      </details>
+      <RouteSummary route={route} complete={review.pathComplete} />
       {verified.warnings
-        .filter((w) => w.startsWith('Trace origin now') || w.startsWith('The saved partial origin'))
+        .filter(
+          (w) =>
+            w.startsWith('Trace origin now') ||
+            w.startsWith('The saved partial origin') ||
+            w.startsWith('The saved duplicate fee'),
+        )
         .map((w) => (
           <small className="mr-warning" key={w}>
             {w}
@@ -1189,34 +1300,15 @@ export function MarketReplay({
           })}
         </nav>
       )}
-      {route.warnings.map((w) => (
-        <p key={w} className="mr-warning">
-          {w}
-        </p>
-      ))}
       {verified.warnings
         .filter((w) =>
-          /^(WSOL reserve on |Unverified WSOL replay|WSOL close backing|Trace origin adjusted|Token-2022 fee schedules|Jupiter [\d.]+ · Cannot verify)/.test(
-            w,
-          ),
+          /^(Manifest self-match at |Trace origin adjusted|Jupiter [\d.]+ · Cannot verify)/.test(w),
         )
         .map((w) => (
           <p key={w} className="mr-warning">
             {w}
           </p>
         ))}
-      {verified.warnings.some((w) => w.startsWith('Unexplained ')) && (
-        <details className="mr-warning">
-          <summary>Some balance changes in this transaction remain unexplained</summary>
-          {verified.warnings
-            .filter((w) => w.startsWith('Unexplained '))
-            .map((w, i) => (
-              <p key={i} style={{ overflowWrap: 'anywhere' }}>
-                {w} (raw units)
-              </p>
-            ))}
-        </details>
-      )}
       <Execution
         route={route}
         key={leg.action.id}
@@ -1225,10 +1317,10 @@ export function MarketReplay({
         url={prefix + '/market-replay' + query + '&actionId=' + encodeURIComponent(leg.action.id)}
       />
       <Flow stage={stage} stages={stages} pick={pick} open={open} />
-      {!leg.receipts.length && receipts.length > 0 && (
+      {!leg.receipts.length && route.receipts.length > 0 && (
         <p>
-          The route settled separately. The contribution of this stage to that receipt is
-          unverified.
+          A destination credit is visible, but no path connects it to this stage. Select the credit
+          directly to inspect it.
         </p>
       )}
       {receipts.map((output) => (

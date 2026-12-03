@@ -2,7 +2,8 @@ import { officialClmm, officialClmmSources } from './official-clmm.js';
 import { bindAccounts, type Leg, type Layout } from './pool-layout.js';
 import { whaleLayout, whaleProgram } from './whale.js';
 import { flintLayout, flintProgram } from './flint.js';
-import { extraLayout, extraVenues } from './extra-venues.js';
+import { extraLayout, extraVenues, orcaV2 } from './extra-venues.js';
+import { invocationRecords, orderedCalls, type Call } from './invocation-records.js';
 import {
   isProtocolSettlement,
   isHyloRouter,
@@ -31,7 +32,6 @@ const cpmm = 'CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C';
 const clmm = 'CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK';
 const launch = 'LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj';
 const orca = 'whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc';
-const legacyOrca = '9W959DqEETiGZocYWCQPaJ6sBmUzgfxXfqGeTEdp3aQP';
 const dlmm = 'LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo';
 const damm = 'Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB';
 const dynamicVault = '24Uqj9JCLxUeoC3hGfh5W3s9FM9uCHDS2SG3LYwBpyTi';
@@ -77,10 +77,6 @@ const venues = new Map<string, [string, string]>([
     ],
   ],
   [orca, ['Orca', 'orca-so/whirlpools/tree/main/programs/whirlpool/src/instructions']],
-  [
-    legacyOrca,
-    ['Orca Token Swap', 'orca-so/typescript-sdk/blob/main/src/public/utils/constants.ts'],
-  ],
   [dlmm, ['Meteora', 'MeteoraAg/dlmm-sdk/blob/main/idls/dlmm.json']],
   [damm, ['Meteora DAMM v1', 'MeteoraAg/damm-v1-sdk/blob/main/ts-client/src/amm/idl.json']],
   [damm2, ['Meteora DAMM v2', 'MeteoraAg/damm-v2-sdk/blob/main/src/idl/cp_amm.json']],
@@ -98,7 +94,7 @@ const venues = new Map<string, [string, string]>([
     ['Saber StableSwap', 'saber-hq/stable-swap/blob/master/stable-swap-client/src/instruction.rs'],
   ],
 ]);
-export const poolDecoderVersion = 10;
+export const poolDecoderVersion = 13;
 const lateLayout = (program: string) =>
   officialClmmSources.has(program) ||
   propVenues.has(program) ||
@@ -228,18 +224,13 @@ function layout(program: string, data: string, a: string[]): Layout | undefined 
     const v = v2 ? 3 : n - 13;
     return { instruction, user: a[n - 1], legs: [either(1, n - 3, v, v + 1, n - 2)] };
   }
-  if (program === saber || program === legacyOrca) {
-    if (
-      bytes.length !== 17 ||
-      bytes[0] !== 1 ||
-      (program === saber ? n !== 9 || a[8] !== TOKEN : ![10, 11].includes(n) || a[9] !== TOKEN)
-    )
-      return;
+  if (program === saber) {
+    if (bytes.length !== 17 || bytes[0] !== 1 || n !== 9 || a[8] !== TOKEN) return;
     return {
       instruction: 'swap',
       user: a[2],
       legs: [[leg(0, 3, 4, 5, 6)]],
-      feeTargets: program === saber ? [a[7]] : [],
+      feeTargets: [a[7]],
     };
   }
   const tag = Array.from(bytes.slice(0, 8), (v) => v.toString(16).padStart(2, '0')).join('');
@@ -395,7 +386,10 @@ export function fixedPoolAction(
   data: string,
   accounts: string[],
 ) {
-  if (!isPoolProgram(program) || empirical.has(program) || lateLayout(program)) return;
+  // Orca V2 already owned its settlement events before sharing the SPL cap
+  // decoder. Keep that accounting action identical on new and saved maps.
+  if (!isPoolProgram(program) || empirical.has(program) || (program !== orcaV2 && lateLayout(program)))
+    return;
   const l = layout(program, data, accounts);
   if (!l || !l.user || !l.legs[0][0].pool) return;
   return makeAction(signature, path, program, l);
@@ -412,7 +406,13 @@ function matchLeg(
     return;
   const inputs = events.filter((e) => e.source === leg.source && e.target === leg.into);
   const outputs = events.filter(
-    (e) => e !== hostFee && e.source === leg.out && e.target === leg.target,
+    // A named referral account may equal the recipient. A zero fee in
+    // that account is still retained as evidence, but cannot be the payout.
+    (e) =>
+      e !== hostFee &&
+      e.source === leg.out &&
+      e.target === leg.target &&
+      !(e.amount === '0' && feeTargets.includes(e.target)),
   );
   if (inputs.length !== 1 || outputs.length !== 1) return;
   const [input] = inputs,
@@ -505,6 +505,34 @@ function dlmmHostFee(data: string, accounts: string[], events: Event[]) {
   return matches.length === 1 ? matches[0] : undefined;
 }
 
+// Meteora DLMM Pro EvtSwap. The referral can be the trader's input
+// account. Only an exact event and a unique reserve payout identify it.
+// https://github.com/MeteoraAg/dlmm-pro-sdk/blob/main/commons/idls/dlmm_pro.json
+function proRebate(data: string, a: string[], events: Event[]) {
+  const bytes = bs58.decode(data);
+  if (
+    bytes.length !== 171 ||
+    a[16] !== dlmmPro ||
+    Array.from(bytes.slice(0, 16), (b) => b.toString(16).padStart(2, '0')).join('') !==
+      'e445a52e51cb9a1d1b3c15d58aaabb93' ||
+    bs58.encode(bytes.slice(16, 48)) !== a[0] ||
+    [88, 169, 170].some((i) => bytes[i] > 1)
+  )
+    return;
+  const view = new DataView(bytes.buffer, bytes.byteOffset);
+  const fee = view.getBigUint64(153, true);
+  const x = !!bytes[170];
+  if (!fee || !!bytes[169] !== (x === !!bytes[88])) return;
+  const matches = events.filter(
+    (e) =>
+      e.source === a[x ? 3 : 4] &&
+      e.asset.mint === a[x ? 8 : 9] &&
+      e.target === a[7] &&
+      BigInt(e.amount) === fee,
+  );
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
   if (!needsPoolSwaps(tx)) return;
   // Revalidate old fills against this decoder instead of retaining stale matches.
@@ -521,6 +549,7 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
   const key = (k: number | string): string => (typeof k === 'number' ? keys[k] : k);
   const program = (ix: any): string => ix.programId ?? keys[ix.programIdIndex];
   const byPath = new Map<string, Event[]>();
+  let ordered: Call[] | undefined;
   for (const e of tx.events) {
     const group = byPath.get(e.path) ?? [];
     group.push(e);
@@ -634,21 +663,24 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
         )
       )
         l.feeTargets!.push(accounts.at(-1)!);
-      const hostFee =
-        p === dlmm && accounts[9] !== dlmm
-          ? instructions
-              .slice(j + 1, end)
-              .filter(
-                (child: any) =>
-                  child.stackHeight === depth + 1 &&
-                  program(child) === dlmm &&
-                  child.accounts?.length === 1 &&
-                  key(child.accounts[0]) === accounts[accounts.indexOf(dlmm, 13) - 1] &&
-                  child.data,
-              )
-              .map((child: any) => dlmmHostFee(child.data, accounts, events))
-              .find(Boolean)
-          : undefined;
+      let hostFee: Event | undefined;
+      if ((p === dlmm && accounts[9] !== dlmm) || (p === dlmmPro && accounts[7] !== dlmmPro)) {
+        const authority = p === dlmmPro ? accounts[15] : accounts[accounts.indexOf(dlmm, 13) - 1];
+        const reports = instructions
+          .slice(j + 1, end)
+          .filter(
+            (child: any) =>
+              child.stackHeight === depth + 1 &&
+              program(child) === p &&
+              child.accounts?.length === 1 &&
+              key(child.accounts[0]) === authority &&
+              child.data,
+          );
+        const matches = reports
+          .map((r: any) => (p === dlmmPro ? proRebate : dlmmHostFee)(r.data, accounts, events))
+          .filter(Boolean);
+        if (matches.length === 1) hostFee = matches[0];
+      }
       const fills = l.legs.map((directions) =>
         directions
           .map((leg) => matchLeg(leg, events, p, l.feeTargets ?? [], hostFee))
@@ -664,7 +696,22 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
           const info = e.batchIndex == null ? parent : parent?.instructions?.[e.batchIndex]?.info;
           return info?.authority ?? info?.multisigAuthority;
         };
-        if (!l.validate?.(input, output, events, authority(output), authority(input))) continue;
+        if (
+          !l.validate?.(input, output, events, authority(output), authority(input), {
+            slot: tx.slot,
+            records: () =>
+              invocationRecords(raw.meta.logMessages ?? [], (ordered ??= orderedCalls(raw)), {
+                program: p,
+                path,
+              }),
+            children: () =>
+              instructions
+                .slice(j + 1, end)
+                .filter((x: any) => x.stackHeight === depth + 1 && program(x) === p && x.data)
+                .map((x: any) => ({ accounts: (x.accounts ?? []).map(key), data: x.data })),
+          })
+        )
+          continue;
         if (l.inferred) fill.inferred = true;
       }
       if (empirical.has(p)) {
@@ -748,7 +795,9 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
     const swap = a.poolSwap;
     if (!swap) continue;
     const paths = new Set(
-      tx.events.filter((e) => e.id === swap.input || e.id === swap.output).map(instructionKey),
+      tx.events
+        .filter((e) => e.id === swap.input || e.id === swap.output || swap.fees?.includes(e.id))
+        .map(instructionKey),
     );
     const fees = tx.events.filter(
       (e) =>

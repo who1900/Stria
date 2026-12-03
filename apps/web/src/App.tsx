@@ -488,10 +488,11 @@ function Inspector({
                   <div>
                     <span>Tracked amount</span>
                     <b>
-                      {result.allocations[e.id]
-                        ? formatAmount(result.allocations[e.id].amount, e.asset.decimals)
-                        : 'Not in this step'}{' '}
-                      {result.allocations[e.id] ? e.asset.symbol : ''}
+                      {result.allocations[e.id]?.unavailable
+                        ? 'Unknown'
+                        : result.allocations[e.id]
+                          ? formatAmount(result.allocations[e.id].amount, e.asset.decimals) + ' ' + e.asset.symbol
+                          : 'Not in this step'}
                     </b>
                   </div>
                   <div>

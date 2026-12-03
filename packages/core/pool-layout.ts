@@ -1,4 +1,5 @@
 import type { Event } from './types.js';
+import type { invocationRecords } from './invocation-records.js';
 export type Leg = {
   pool: string;
   source: string;
@@ -22,7 +23,12 @@ export type Layout = {
     output: Event,
     events: Event[],
     authority: string | undefined,
-    inputAuthority?: string,
+    inputAuthority: string | undefined,
+    evidence: {
+      slot: number;
+      records: () => ReturnType<typeof invocationRecords>;
+      children: () => { accounts: string[]; data: string }[];
+    },
   ) => boolean;
 };
 export function bindAccounts(a: string[]) {

@@ -137,18 +137,19 @@ export function otherLayout(program: string, b: Uint8Array, a: string[]): Layout
     };
   }
 
-  const settlement = (directions: Leg[], amount?: bigint): Layout => ({
-    instruction: 'swap',
-    user: a[0],
-    legs: [directions],
-    validate: (input, output, events, authority) =>
-      events.length === 2 &&
-      events[0] === input &&
-      input.targetOwner === a[1] &&
-      output.sourceOwner === a[1] &&
-      authority === a[1] &&
-      (amount === undefined || BigInt(input.amount) === amount),
-  });
+  const settlement = (directions: Leg[], amount?: bigint) =>
+    ({
+      instruction: 'swap',
+      user: a[0],
+      legs: [directions],
+      validate: (input, output, events, authority) =>
+        events.length === 2 &&
+        events[0] === input &&
+        input.targetOwner === a[1] &&
+        output.sourceOwner === a[1] &&
+        authority === a[1] &&
+        (amount === undefined || BigInt(input.amount) === amount),
+    }) satisfies Layout;
   if (
     program === archer &&
     b[0] === 15 &&
@@ -189,7 +190,7 @@ export function otherLayout(program: string, b: Uint8Array, a: string[]): Layout
         builder_fee_ppm: ppm,
       },
       validate: (input, output, events, authority) =>
-        trade.validate!(input, output, events, authority) &&
+        trade.validate(input, output, events, authority) &&
         input.program === a[ask ? 9 : 10] &&
         output.program === a[ask ? 10 : 9] &&
         BigInt(input.amount) <= (exactOut ? threshold : amount) &&
@@ -228,7 +229,7 @@ export function otherLayout(program: string, b: Uint8Array, a: string[]): Layout
         allowPartialFill: partial,
       },
       validate: (input, output, events, authority) =>
-        trade.validate!(input, output, events, authority) &&
+        trade.validate(input, output, events, authority) &&
         input.program === a[inputA ? 8 : 9] &&
         output.program === a[inputA ? 9 : 8] &&
         (partial ? BigInt(input.amount) <= amount : BigInt(input.amount) === amount) &&

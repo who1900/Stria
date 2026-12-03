@@ -114,6 +114,14 @@ export interface Action {
     bookBudget?: import('./lot-fills.js').BookBudget;
     /** Strict evidence requires the entire plan and execution record. */
     jupiterEvent?: JupiterAmounts & { variant: string };
+    /** One execution report for several adjacent fills. Totals apply to the whole group. */
+    aggregateEvent?: JupiterAmounts & {
+      variant: string;
+      paths: string[];
+      reportedProgram: string;
+      routerPath: string;
+      stepIndex: number;
+    };
     /** An independently decoded event without a verified route plan. */
     executionOnly?: JupiterAmounts;
     inferred?: boolean;
@@ -140,6 +148,8 @@ export interface NormalizedTransaction {
   nonce?: import('./nonce.js').NonceOperation[];
   transferFeeSchedules?: Record<string, TransferFeeSchedule>;
   poolDecoderVersion?: number;
+  /** Retired synthetic fee ID to the separately recorded on-chain payment. */
+  replacedFees?: Record<string, string>;
   movementDecoderVersion?: number;
   initializedMints?: string[];
   instructionPrograms?: string[];
@@ -253,7 +263,7 @@ export interface ViewSettings {
   positions: Record<string, { x: number; y: number }>;
   theme: 'light' | 'dark';
 }
-export const calculationVersion = 'stria-allocation/2';
+export const calculationVersion = 'stria-allocation/3';
 export interface OriginChange {
   eventId: string;
   amount: string;
@@ -305,6 +315,9 @@ export interface Snapshot {
   }[];
 }
 export interface Allocation {
+  swapInput?: boolean;
+  /** The internal zero prevents onward propagation. No numerical estimate is available. */
+  unavailable?: boolean;
   eventId: string;
   amount: string;
   status: 'calculated' | 'uncertain';

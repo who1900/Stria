@@ -29,6 +29,18 @@
   letter-spacing: -0.025em;
   margin-bottom: 8px;
 }
+.mr-review {
+  margin: 8px 0 12px;
+}
+.mr-review summary {
+  cursor: pointer;
+  font-weight: 550;
+}
+.mr-review small {
+  display: block;
+  margin-top: 5px;
+  color: var(--muted);
+}
 .mr-jump {
   font-size: 13px;
   min-height: 32px;

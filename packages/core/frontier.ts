@@ -44,7 +44,12 @@ export function discoverFrontier(
         boundaries.set(target, 'Bridge exit on Solana');
         continue;
       }
-      if (action?.swap?.input.includes(e.id)) {
+      if (result.allocations[e.id].swapInput && result.allocations[e.id].status === 'uncertain') {
+        boundaries.set(target, 'Uncertain swap. Inspect the receipt in Market Replay.');
+        stops.add('Some branches stopped at uncertain attribution');
+        continue;
+      }
+      if (result.allocations[e.id].swapInput || action?.swap?.input.includes(e.id)) {
         boundaries.set(target, 'Swap input; proceeds follow the output asset');
         continue;
       }

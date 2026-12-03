@@ -1,4 +1,6 @@
 import { marketRoutes } from './market-route.js';
+import { JUPITER } from './pool-routers.js';
+import { reviewRoute } from './market-review.js';
 import { WSOL, type Event, type NormalizedTransaction } from './types.js';
 
 export function historyAddress(output: Event) {
@@ -9,7 +11,15 @@ export function historyAddress(output: Event) {
 // Fees stay in the inspector. Clear focus restores every recorded movement.
 export function marketFocus(tx: NormalizedTransaction) {
   const routes = marketRoutes(tx);
-  if (!routes.length || routes.some((r) => r.warnings.length || !r.receipts.length)) return;
+  if (!routes.length || routes.some((r) => !r.receipts.length || !reviewRoute(tx, r).pathComplete))
+    return;
+  const visible = new Set(routes.map((r) => r.router?.id));
+  if (
+    tx.actions.some(
+      (a) => a.program === JUPITER && a.args.marketPlanSteps !== undefined && !visible.has(a.id),
+    )
+  )
+    return;
   const legs = routes.flatMap((r) => r.legs);
   const fees = new Set(legs.flatMap((l) => l.action.poolSwap.fees ?? []));
   const ids = new Set<string>();

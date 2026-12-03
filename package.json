@@ -15,6 +15,7 @@
     "db": "tsx scripts/database.ts",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
+    "audit:routes": "tsx scripts/check-jupiter-coverage.ts",
     "test:e2e": "tsx scripts/smoke.ts",
     "registry:reputation": "python scripts/sync-reputation.py",
     "registry:addresses": "python scripts/sync-address-catalog.py",
