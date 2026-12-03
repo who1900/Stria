@@ -42,6 +42,7 @@ export async function getTrace(
   id: string,
   revision?: number,
   refresh = revision === undefined,
+  symbols: 'refresh' | 'saved' = 'refresh',
 ): Promise<Snapshot> {
   const r = await db.query(
     `SELECT r.snapshot FROM revisions r JOIN traces t ON t.id=r.trace_id WHERE t.id=$1 AND r.revision=COALESCE($2,t.latest)`,
@@ -73,7 +74,7 @@ export async function getTrace(
       }
     }
   }
-  await resolveTokenSymbols(r.rows[0].snapshot.transactions);
+  await resolveTokenSymbols(snapshot.transactions, symbols);
   return refresh ? withCatalog(snapshot) : snapshot;
 }
 

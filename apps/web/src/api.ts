@@ -9,7 +9,10 @@ export async function api<T = any>(path: string, options: RequestInit = {}): Pro
   if (!r.ok) {
     const data = await r.json().catch(() => null);
     const reason = typeof data?.error === 'string' ? data.error.trim() : '';
-    throw new Error(['HTTP ' + r.status, reason || r.statusText].filter(Boolean).join(' · '));
+    throw Object.assign(
+      new Error(['HTTP ' + r.status, reason || r.statusText].filter(Boolean).join(' · ')),
+      { status: r.status },
+    );
   }
   return r.json();
 }

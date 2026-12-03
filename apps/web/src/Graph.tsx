@@ -30,7 +30,7 @@ import {
   labelRole,
   bridgeDestination,
 } from '../../../packages/core/entities';
-import { incidentAddress, incidentAllocations } from '../../../packages/core/incidents';
+import { incidentAddress, incidentAllocations, modelResult } from '../../../packages/core/incidents';
 import {
   useLayoutEffect,
   type MouseEvent as ReactMouseEvent,
@@ -559,13 +559,8 @@ export function allGraphEvents(s: Snapshot) {
     );
 }
 const replayEvents = new WeakMap<Snapshot, Event[]>();
-const fullResults = new WeakMap<Snapshot, ReturnType<typeof calculate>>();
 export function fullResult(s: Snapshot) {
-  const cached = fullResults.get(s);
-  if (cached) return cached;
-  const result = calculate(s);
-  fullResults.set(s, result);
-  return result;
+  return modelResult(s, s.model);
 }
 export function walletTransfers(s: Snapshot, includeNetworkFees = false) {
   const address = s.view.walletAddress;

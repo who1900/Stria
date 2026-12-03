@@ -18,7 +18,8 @@ import rateLimit from '@fastify/rate-limit';
 import staticFiles from '@fastify/static';
 import { randomBytes, timingSafeEqual, createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
-import { createGzip } from 'node:zlib';
+import { constants as zlib, createBrotliCompress, createGzip } from 'node:zlib';
+import { journalCodec, packJournalPage } from '../../packages/core/journal.js';
 import { readFile, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -338,35 +339,63 @@ async function sendJournal(
   id: string,
   sharedRevision?: number,
 ) {
-  const { revision, offset } = z
+  const { revision, offset, codec } = z
     .object({
       revision: z.coerce.number().int().positive(),
       offset: z.coerce.number().int().nonnegative().default(0),
+      codec: z.literal(journalCodec).optional(),
     })
     .parse(req.query);
   if (sharedRevision !== undefined && revision !== sharedRevision)
     throw fail('This link opens only its saved revision.', 404);
-  const { transactions, ...metadata } = await getTrace(id, revision, sharedRevision === undefined);
+  const started = performance.now();
+  const { transactions, ...metadata } = await getTrace(
+    id,
+    revision,
+    sharedRevision === undefined,
+    'saved',
+  );
   if (offset > transactions.length) throw fail('Journal offset exceeds the saved revision', 416);
   function* records() {
     yield JSON.stringify({ metadata, total: transactions.length, offset }) + '\n';
     for (let i = offset; i < transactions.length; i += 64) {
-      yield JSON.stringify({ offset: i, transactions: transactions.slice(i, i + 64) }) + '\n';
+      const page = transactions.slice(i, i + 64);
+      yield (
+        JSON.stringify(codec ? packJournalPage(page, i) : { offset: i, transactions: page }) + '\n'
+      );
     }
     yield JSON.stringify({ complete: true, total: transactions.length }) + '\n';
   }
   reply
+    .header('Server-Timing', 'snapshot;dur=' + Math.round(performance.now() - started))
     .header('Cache-Control', 'private, no-store')
     .header('X-Accel-Buffering', 'no')
     .header('Vary', 'Accept-Encoding')
     .type('application/x-ndjson');
   const data = Readable.from(records());
-  if (
-    req.headers['accept-encoding']?.split(',').some((v) => {
-      const [coding, quality] = v.trim().split(';');
-      return coding === 'gzip' && (!quality || Number(quality.trim().replace(/^q=/, '')) > 0);
-    })
-  ) {
+  const qualities = new Map(
+    (req.headers['accept-encoding'] ?? '')
+      .toLowerCase()
+      .split(',')
+      .map((entry) => {
+        const [coding, weight] = entry.split(';').map((field) => field.trim());
+        return [
+          coding,
+          weight === undefined ? 1 : Number(weight.replace(/^q\s*=\s*/, '')),
+        ] as const;
+      }),
+  );
+  const quality = (coding: string) => qualities.get(coding) ?? qualities.get('*') ?? 0;
+  const br = quality('br'),
+    gzip = quality('gzip'),
+    identity = qualities.get('identity') ?? 0;
+  if (br > 0 && br >= gzip && br >= identity) {
+    reply.header('Content-Encoding', 'br');
+    return reply.send(
+      data.compose(createBrotliCompress({ params: { [zlib.BROTLI_PARAM_QUALITY]: 4 } })),
+    );
+  }
+  if (gzip > 0 && gzip >= identity) {
     reply.header('Content-Encoding', 'gzip');
     return reply.send(data.compose(createGzip()));
   }

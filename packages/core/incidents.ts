@@ -27,20 +27,24 @@ const cache = new WeakMap<Snapshot, Map<Model, ReturnType<typeof calculate>>>();
 export function incidentAllocations(s: Snapshot, e: Event) {
   if (directIncident(e)) return modelAllocations(s, e);
 }
-export function modelAllocations(s: Snapshot, e: Event) {
-  if (!s.rootEventId) return;
+export function modelResult(s: Snapshot, model: Model) {
   let results = cache.get(s);
   if (!results) {
     results = new Map();
     cache.set(s, results);
   }
-  const values = (['LIFO', 'FIFO', 'HAIRCUT'] as const).map((model) => {
-    let r = results.get(model);
-    if (!r) {
-      r = calculate({ ...s, model });
-      results.set(model, r);
-    }
-    return { model, allocation: r.allocations[e.id] };
-  });
+  let result = results.get(model);
+  if (!result) {
+    result = calculate(model === s.model ? s : { ...s, model });
+    results.set(model, result);
+  }
+  return result;
+}
+export function modelAllocations(s: Snapshot, e: Event) {
+  if (!s.rootEventId) return;
+  const values = (['LIFO', 'FIFO', 'HAIRCUT'] as const).map((model) => ({
+    model,
+    allocation: modelResult(s, model).allocations[e.id],
+  }));
   return values.every((v) => v.allocation) ? values : undefined;
 }

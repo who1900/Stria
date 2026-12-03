@@ -26,7 +26,7 @@ import { TransferResult, type HistoryControls } from './TransferResult';
 import { CurrentPathLine } from './PathAmounts';
 import { resolveConnectionPath } from '../../../packages/core/path-attribution';
 import { initialEvidenceStep } from './path-view';
-import { incidentAddress } from '../../../packages/core/incidents';
+import { incidentAddress, modelResult } from '../../../packages/core/incidents';
 import { Outcome } from './Outcome';
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
@@ -309,7 +309,7 @@ function Inspector({
   const incident = incidentAddress(selection);
   const tabs = ['Overview', 'Timeline', 'Sources & raw'];
   return (
-    <aside className="inspector">
+    <aside className="inspector" data-inspected-event={e?.id}>
       <div className="inspector-head">
         <div>
           <span className="eyebrow">INSPECTOR</span>
@@ -919,7 +919,7 @@ export function App() {
     return id ? { id, loaded: 0 } : null;
   });
   const openingRequest = useRef<AbortController | null>(null);
-  const openingChoice = useRef<string | null>(null);
+  const openingChoice = useRef<{ id: string; inspect: boolean } | null>(null);
   const unfinished = useRef<{
     preview: CaseOpening;
     transactions: Snapshot['transactions'];
@@ -962,14 +962,25 @@ export function App() {
           show,
           shareToken,
         );
+        if (snapshot.rootEventId && staged.preview.scope === 'Saved path') {
+          // The route and its inspector use these ledgers. Keep the opening map interactive
+          // between models and reuse the results when the complete investigation mounts.
+          for (const model of ['LIFO', 'FIFO', 'HAIRCUT'] as const) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            signal.throwIfAborted();
+            modelResult(snapshot, model);
+          }
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        }
         signal.throwIfAborted();
         setS(snapshot);
-        const chosenId = openingChoice.current;
+        const choice = openingChoice.current;
+        const chosenId = choice?.id;
         const chosenIndex = chosenId ? eventList(snapshot).findIndex((e) => e.id === chosenId) : -1;
         setStep(chosenIndex >= 0 ? chosenIndex : initialEvidenceStep(snapshot));
         setRevealMovement(chosenId && chosenIndex >= 0 ? { id: chosenId } : undefined);
         setProgress(1);
-        setSelection('');
+        setSelection(chosenId && chosenIndex >= 0 && choice.inspect ? chosenId : '');
         setDirty(false);
         if (!shareToken) history.replaceState({}, '', '/?trace=' + id);
         unfinished.current = null;
@@ -1715,7 +1726,10 @@ export function App() {
           key={opening.id}
           state={opening}
           onChoose={(id) => {
-            openingChoice.current = id;
+            openingChoice.current = { id, inspect: true };
+          }}
+          onDismissChoice={() => {
+            if (openingChoice.current) openingChoice.current.inspect = false;
           }}
           back={
             s

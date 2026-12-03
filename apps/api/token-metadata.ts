@@ -90,12 +90,21 @@ async function load(ids: string[]) {
   }
   while (cache.size > 50000) cache.delete(cache.keys().next().value!);
 }
-export async function resolveTokenSymbols(txs: NormalizedTransaction[]) {
+export async function resolveTokenSymbols(
+  txs: NormalizedTransaction[],
+  mode: 'refresh' | 'saved' = 'refresh',
+) {
   const assets = txs.flatMap((t) => [
     ...t.events.map((e) => e.asset),
     ...t.balances.map((b) => b.asset),
   ]);
-  const ids = [...new Set(assets.map((a) => a.mint))].filter(
+  // The journal retains source-backed metadata for each observation. Reopening an
+  // existing revision requires external lookups only for unresolved mints.
+  const candidates =
+    mode === 'saved'
+      ? assets.filter((a) => !a.symbolSource || !a.symbol || a.symbol === missingSymbol(a.mint))
+      : assets;
+  const ids = [...new Set(candidates.map((a) => a.mint))].filter(
     (id) => !canonicalSymbol(id) && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(id),
   );
   const batchSize = config.solscan ? 50 : 500;

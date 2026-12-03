@@ -125,17 +125,52 @@ export function upstreamTransfers(t: NormalizedTransaction, assetId: string) {
 export function saleAlerts(s: Snapshot) {
   const txs = ordered(s.transactions).filter((t) => !t.failed);
 
+  const creators = txs.filter((t) =>
+    t.actions.some(
+      (a) => a.program === pump && (a.instruction === 'create' || a.instruction === 'create_v2'),
+    ),
+  );
+  const issuanceByAsset = new Map<string, { tx: NormalizedTransaction; mint: Event }[]>();
+  for (const tx of txs) {
+    for (const mint of tx.events) {
+      if (
+        mint.kind !== 'mint' ||
+        BigInt(mint.amount) <= 0n ||
+        tx.initializedMints?.includes(mint.asset.mint)
+      )
+        continue;
+      const rows = issuanceByAsset.get(mint.asset.id);
+      if (rows) rows.push({ tx, mint });
+      else issuanceByAsset.set(mint.asset.id, [{ tx, mint }]);
+    }
+  }
   const alerts = [];
   for (const sale of decodedSales(txs)) {
-    const { sold, tx } = sale,
-      prior = txs.filter((t) => earlier(t, tx)),
-      balance = inventory(sale);
+    const { sold, tx } = sale;
+    const mints =
+      issuanceByAsset
+        .get(sold.asset.id)
+        ?.filter((row) => (row.tx === tx || earlier(row.tx, tx)) && follows(row.mint, sold)) ?? [];
+    if (!creators.length && !mints.length) continue;
+    const balance = inventory(sale);
     const creator =
       balance !== undefined && balance > 0n && BigInt(sold.amount) * 5n >= balance
-        ? [...prior, tx]
+        ? creators
+            .filter((t) => t === tx || earlier(t, tx))
             .map((t) => declaredCreator(t, sold.asset.mint))
             .find((c) => c?.owner === sale.owner)
         : undefined;
+    if (!mints.length) {
+      if (creator)
+        alerts.push({
+          ...sale,
+          creator: creator.action,
+          balance: balance?.toString(),
+          issuance: [],
+        });
+      continue;
+    }
+    const prior = txs.filter((t) => earlier(t, tx));
     const transfers = [...prior, tx]
       .flatMap((t) => upstreamTransfers(t, sold.asset.id))
       .filter((e) => follows(e, sold));
@@ -149,73 +184,64 @@ export function saleAlerts(s: Snapshot) {
       amounts: string[];
       uncertain: boolean;
     }[] = [];
-    for (const t of [...prior, tx]) {
-      if (t.initializedMints?.includes(sold.asset.mint)) continue;
-      for (const mint of t.events.filter(
-        (e) =>
-          e.kind === 'mint' &&
-          e.asset.id === sold.asset.id &&
-          BigInt(e.amount) > 0n &&
-          follows(e, sold),
-      )) {
-        const previous =
-          txs.find(
-            (p) =>
-              (p.signature === t.signature || earlier(p, t)) &&
-              p.balances.some((b) => b.asset.id === mint.asset.id && BigInt(b.pre) > 0n),
-          ) ??
-          prior.find(
-            (p) =>
-              earlier(p, t) &&
-              p.events.some((e) => e.asset.id === mint.asset.id && BigInt(e.amount) > 0n),
-          );
-        if (!previous) continue;
-        const possible = ancestors.filter((e) => follows(mint, e));
-        const forward = reachable(possible, mint, false);
-        const hops = possible.filter((e) => forward.has(e.id));
-        if (mint.target !== sold.source && !hops.some((e) => e.target === sold.source)) continue;
-        forward.add(sold.id);
-        // Preserve real pre/post balances and all same-asset debits. Excluded paths cannot
-        // reintroduce attributed units via a pool withdrawal, a different mint or a service swap.
-        const ledger = [...prior, tx]
-          .filter((p) => p.slot >= mint.slot)
-          .map((p) => ({
-            ...p,
-            actions: [],
-            balances: p.balances.filter((b) => b.asset.id === mint.asset.id),
-            events: p.events.filter((e) => e.asset.id === mint.asset.id),
-          }));
-        const results = saleModels.map((model) =>
-          calculate(
-            { ...s, transactions: ledger, model, rootEventId: mint.id, rootAmount: mint.amount },
-            sold.id,
-            forward,
-          ),
+    for (const { tx: t, mint } of mints) {
+      const previous =
+        txs.find(
+          (p) =>
+            (p.signature === t.signature || earlier(p, t)) &&
+            p.balances.some((b) => b.asset.id === mint.asset.id && BigInt(b.pre) > 0n),
+        ) ??
+        prior.find(
+          (p) =>
+            earlier(p, t) &&
+            p.events.some((e) => e.asset.id === mint.asset.id && BigInt(e.amount) > 0n),
         );
-        const allocations = results.map((r) => r.allocations[sold.id]);
-        if (!allocations.some((a) => BigInt(a?.amount ?? 0) > 0n)) continue;
-        const paths = results.map((r, i) => {
-          if (BigInt(allocations[i]?.amount ?? 0) === 0n) return new Set<string>();
-          const positive = hops.filter((e) => BigInt(r.allocations[e.id]?.amount ?? 0) > 0n);
-          const connected = reachable(positive, mint, false);
-          return reachable(positive.filter((e) => connected.has(e.id)).reverse(), sold, true);
-        });
-        issuance.push({
-          event: mint,
-          hops: hops
-            .map((event) => ({
-              event,
-              amounts: results.map((r) => r.allocations[event.id]?.amount ?? '0'),
-            }))
-            .filter((h) => paths.some((p) => p.has(h.event.id))),
-          proceeds: allocations.map((a) =>
-            String((BigInt(sale.received.amount) * BigInt(a?.amount ?? 0)) / BigInt(sold.amount)),
-          ),
-          priorSignature: previous.signature,
-          amounts: allocations.map((a) => a?.amount ?? '0'),
-          uncertain: allocations.some((a) => a?.status === 'uncertain'),
-        });
-      }
+      if (!previous) continue;
+      const possible = ancestors.filter((e) => follows(mint, e));
+      const forward = reachable(possible, mint, false);
+      const hops = possible.filter((e) => forward.has(e.id));
+      if (mint.target !== sold.source && !hops.some((e) => e.target === sold.source)) continue;
+      forward.add(sold.id);
+      // Preserve real pre/post balances and all same-asset debits. Excluded paths cannot
+      // reintroduce attributed units via a pool withdrawal, a different mint or a service swap.
+      const ledger = [...prior, tx]
+        .filter((p) => p.slot >= mint.slot)
+        .map((p) => ({
+          ...p,
+          actions: [],
+          balances: p.balances.filter((b) => b.asset.id === mint.asset.id),
+          events: p.events.filter((e) => e.asset.id === mint.asset.id),
+        }));
+      const results = saleModels.map((model) =>
+        calculate(
+          { ...s, transactions: ledger, model, rootEventId: mint.id, rootAmount: mint.amount },
+          sold.id,
+          forward,
+        ),
+      );
+      const allocations = results.map((r) => r.allocations[sold.id]);
+      if (!allocations.some((a) => BigInt(a?.amount ?? 0) > 0n)) continue;
+      const paths = results.map((r, i) => {
+        if (BigInt(allocations[i]?.amount ?? 0) === 0n) return new Set<string>();
+        const positive = hops.filter((e) => BigInt(r.allocations[e.id]?.amount ?? 0) > 0n);
+        const connected = reachable(positive, mint, false);
+        return reachable(positive.filter((e) => connected.has(e.id)).reverse(), sold, true);
+      });
+      issuance.push({
+        event: mint,
+        hops: hops
+          .map((event) => ({
+            event,
+            amounts: results.map((r) => r.allocations[event.id]?.amount ?? '0'),
+          }))
+          .filter((h) => paths.some((p) => p.has(h.event.id))),
+        proceeds: allocations.map((a) =>
+          String((BigInt(sale.received.amount) * BigInt(a?.amount ?? 0)) / BigInt(sold.amount)),
+        ),
+        priorSignature: previous.signature,
+        amounts: allocations.map((a) => a?.amount ?? '0'),
+        uncertain: allocations.some((a) => a?.status === 'uncertain'),
+      });
     }
     if (creator || issuance.length)
       alerts.push({ ...sale, creator: creator?.action, balance: balance?.toString(), issuance });
