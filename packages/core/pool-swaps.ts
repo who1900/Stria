@@ -1,0 +1,569 @@
+import bs58 from 'bs58';
+import {
+  SYSTEM,
+  TOKEN,
+  TOKEN22,
+  WSOL,
+  type Action,
+  type Event,
+  type NormalizedTransaction,
+} from './types.js';
+import { decodePoolRouters, isRouterProgram } from './pool-routers.js';
+
+const amm = '675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8';
+const cpmm = 'CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C';
+const clmm = 'CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK';
+const launch = 'LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj';
+const orca = 'whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc';
+const legacyOrca = '9W959DqEETiGZocYWCQPaJ6sBmUzgfxXfqGeTEdp3aQP';
+const dlmm = 'LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo';
+const damm = 'Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB';
+const dynamicVault = '24Uqj9JCLxUeoC3hGfh5W3s9FM9uCHDS2SG3LYwBpyTi';
+const damm2 = 'cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG';
+const dbc = 'dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN';
+const pump = 'pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA';
+const curve = '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P';
+const bison = 'BiSoNHVpsVZW2F7rx2eQ59yQwKxzU5NvBcmKshCSUypi';
+const pancake = 'HpNfyc2Saw7RKkQd8nEL4khUcuPhQ7WwY1B2qjx8jxFq';
+const byreal = 'REALQqNEomY6cQGZJUGwywTBD2UmDT32rZcNnfxQ5N2';
+const goon = 'goonuddtQRrWqqn5nFyczVKaie28f3kDkHWkHtURSLE';
+const quantum = 'QuaNtZsgYRe5Z9Bk4LZ4cTD9tbkVoyCNf1R2BN9bBDv';
+const solfi = 'SV2EYYJyRz2YhfXwXnhNAevDEui5Q6yrfyo13WtupPF';
+const fusion = 'fUSioN9YKKSa3CUC2YUc4tPkHJ5Y6XW1yz8y6F7qWz9';
+const dlmmPro = 'dPro1D5wiqnGMH8vMDG23jh35btTHoWdyqXjqkqxe8n';
+// Observed instruction layouts, without a pinned protocol IDL. In sampled
+// program-owned market accounts the two 32-byte vault addresses start at
+// offsets 137 (PancakeSwap and Byreal), 144 (GoonFi), 64 (Quantum), 120
+// (SolFi), and 75 (Fusion). BisonFi was corroborated by its vault authorities.
+// These sample checks cannot prove historical account state. Require both
+// authorities, the output signer and the encoded amount in each transaction.
+const empirical = new Set([bison, pancake, byreal, goon, quantum, solfi, fusion]);
+const saber = 'SSwpkEEcbUqx4vtoEByFjSkhKdCT862DNVb52nZg1UZ';
+const gh = 'https://github.com/';
+const venues = new Map<string, [string, string]>([
+  [bison, ['BisonFi', '']],
+  [pancake, ['PancakeSwap CLMM', '']],
+  [byreal, ['Byreal', '']],
+  [goon, ['GoonFi V2', '']],
+  [quantum, ['Quantum', '']],
+  [solfi, ['SolFi V2', '']],
+  [fusion, ['DefiTuna Fusion', '']],
+  [dlmmPro, ['Meteora DLMM Pro', 'MeteoraAg/dlmm-pro-sdk/blob/main/commons/idls/dlmm_pro.json']],
+  [amm, ['Raydium AMM v4', 'raydium-io/raydium-amm/blob/master/program/src/instruction.rs']],
+  [cpmm, ['Raydium CPMM', 'raydium-io/raydium-idl/tree/master/raydium_cpmm']],
+  [clmm, ['Raydium CLMM', 'raydium-io/raydium-idl/tree/master/raydium_clmm']],
+  [
+    launch,
+    [
+      'Raydium LaunchLab',
+      'raydium-io/raydium-idl/blob/master/raydium_launchpad/raydium_launchpad.json',
+    ],
+  ],
+  [orca, ['Orca', 'orca-so/whirlpools/tree/main/programs/whirlpool/src/instructions']],
+  [
+    legacyOrca,
+    ['Orca Token Swap', 'orca-so/typescript-sdk/blob/main/src/public/utils/constants.ts'],
+  ],
+  [dlmm, ['Meteora', 'MeteoraAg/dlmm-sdk/blob/main/idls/dlmm.json']],
+  [damm, ['Meteora DAMM v1', 'MeteoraAg/damm-v1-sdk/blob/main/ts-client/src/amm/idl.json']],
+  [damm2, ['Meteora DAMM v2', 'MeteoraAg/damm-v2-sdk/blob/main/src/idl/cp_amm.json']],
+  [
+    dbc,
+    [
+      'Meteora DBC',
+      'MeteoraAg/dynamic-bonding-curve-sdk/blob/main/packages/dynamic-bonding-curve/src/idl/dynamic-bonding-curve/idl.json',
+    ],
+  ],
+  [pump, ['Pump AMM', 'pump-fun/pump-public-docs/blob/main/idl/pump_amm.json']],
+  [curve, ['Pump.fun', 'pump-fun/pump-public-docs/blob/main/idl/pump.json']],
+  [
+    saber,
+    ['Saber StableSwap', 'saber-hq/stable-swap/blob/master/stable-swap-client/src/instruction.rs'],
+  ],
+]);
+const version = 4;
+export const isPoolProgram = (program: string) => venues.has(program);
+export function needsPoolSwaps(tx: NormalizedTransaction) {
+  if (tx.failed || (tx.poolDecoderVersion ?? 0) >= version) return false;
+  const relevant = (id: string) => isPoolProgram(id) || isRouterProgram(id);
+  return (
+    tx.instructionPrograms?.some(relevant) ??
+    (tx.actions.some((a) => relevant(a.program)) || tx.balances.some((b) => relevant(b.account)))
+  );
+}
+
+// Anchor global discriminators. Only the instruction variants explicitly matched
+// below have these account positions. Historical snapshots may lack the IDL action.
+const tags: Record<string, string> = {
+  f8c69e91e17587c8: 'swap',
+  '414b3f4ceb5b5b88': 'swap2',
+  '2b04ed0b1ac91e62': 'swap_v2',
+  fa49652126cf4bb8: 'swap_exact_out',
+  '2bd7f784893cf351': 'swap_exact_out2',
+  '38ade6d0ade49ccd': 'swap_with_price_impact',
+  '4a62c0d6b1334b33': 'swap_with_price_impact2',
+  b75d992818e6c297: 'swap2_with_transfer_hook',
+  '8fbe5adac41e33de': 'swap_base_input',
+  '37d96256a34ab4ad': 'swap_base_output',
+  c360ed6c44a2dbe6: 'two_hop_swap',
+  ba8fd11dfe02c275: 'two_hop_swap_v2',
+  '66063d1201daebea': 'buy',
+  b817ee6167c5d33d: 'buy_v2',
+  c62e1552b4d9e870: 'buy_exact_quote_in',
+  c2ab1c46684d5b2f: 'buy_exact_quote_in_v2',
+  '33e685a4017f83ad': 'sell',
+  '5df6823ce7e940b2': 'sell_v2',
+  '38fc74089edfcd5f': 'buy_exact_sol_in',
+  '07051dc4f5176550': 'buy_v3',
+  e1f7501ed5b38488: 'buy_exact_quote_in_v3',
+  '1c92de7726c469d5': 'sell_v3',
+  faea0d7bd59c13ec: 'buy_exact_in',
+  '18d3742869039938': 'buy_exact_out',
+  '9527de9bd37c981a': 'sell_exact_in',
+  '5fc8472208090ba6': 'sell_exact_out',
+};
+type Leg = {
+  pool: string;
+  source: string;
+  into: string;
+  out: string;
+  target: string;
+  inputMint?: string;
+  outputMint?: string;
+};
+type Layout = { instruction: string; user: string; legs: Leg[][]; feeTargets?: string[] };
+const ammNames: Record<number, string> = {
+  9: 'swap_base_in',
+  11: 'swap_base_out',
+  16: 'swap_base_in_v2',
+  17: 'swap_base_out_v2',
+};
+
+// Each leg lists the allowed directions, binding both vaults and both user
+// accounts. A reserve pair in one parameter order can trade in either direction.
+function layout(program: string, data: string, a: string[]): Layout | undefined {
+  const bytes = bs58.decode(data),
+    n = a.length;
+  const leg = (
+    pool: number,
+    source: number,
+    into: number,
+    out: number,
+    target: number,
+    im?: number,
+    om?: number,
+  ): Leg => ({
+    pool: a[pool],
+    source: a[source],
+    into: a[into],
+    out: a[out],
+    target: a[target],
+    inputMint: im === undefined ? undefined : (a[im] ?? ''),
+    outputMint: om === undefined ? undefined : (a[om] ?? ''),
+  });
+  const either = (
+    pool: number,
+    source: number,
+    v1: number,
+    v2: number,
+    target: number,
+    m1?: number,
+    m2?: number,
+  ) => [leg(pool, source, v1, v2, target, m1, m2), leg(pool, source, v2, v1, target, m2, m1)];
+  // Observed BisonFi settlement layouts. Require the same authority on both vault balances below.
+  if (
+    program === bison &&
+    n >= 10 &&
+    ((bytes[0] === 2 && [18, 19].includes(bytes.length)) ||
+      (bytes[0] === 7 && bytes.length === 19)) &&
+    bytes[17] <= 1
+  )
+    return {
+      instruction: 'swap',
+      user: a[0],
+      legs: [[bytes[17] ? leg(1, 5, 3, 2, 4) : leg(1, 4, 2, 3, 5)]],
+    };
+  if (program === goon && bytes[0] === 1 && bytes.length === 19 && bytes[1] <= 1)
+    return {
+      instruction: 'swap',
+      user: a[0],
+      legs: [[bytes[1] ? leg(1, 3, 5, 4, 2) : leg(1, 2, 4, 5, 3)]],
+    };
+  if (program === quantum && bytes[0] === 7 && [18, 19].includes(bytes.length) && bytes[17] <= 1)
+    return {
+      instruction: 'swap',
+      user: a[0],
+      legs: [[bytes[17] ? leg(3, 2, 5, 4, 1) : leg(3, 1, 4, 5, 2)]],
+    };
+  if (program === solfi && bytes[0] === 7 && bytes.length === 25)
+    return { instruction: 'swap', user: a[0], legs: [[leg(1, 6, 4, 5, 7), leg(1, 7, 5, 4, 6)]] };
+  if (program === amm) {
+    const instruction = ammNames[bytes[0]],
+      v2 = bytes[0] >= 16;
+    if (
+      !instruction ||
+      bytes.length !== 17 ||
+      a[0] !== TOKEN ||
+      (v2 ? n !== 8 : n !== 17 && n !== 18)
+    )
+      return;
+    const v = v2 ? 3 : n - 13;
+    return { instruction, user: a[n - 1], legs: [either(1, n - 3, v, v + 1, n - 2)] };
+  }
+  if (program === saber || program === legacyOrca) {
+    if (
+      bytes.length !== 17 ||
+      bytes[0] !== 1 ||
+      (program === saber ? n !== 9 || a[8] !== TOKEN : ![10, 11].includes(n) || a[9] !== TOKEN)
+    )
+      return;
+    return {
+      instruction: 'swap',
+      user: a[2],
+      legs: [[leg(0, 3, 4, 5, 6)]],
+      feeTargets: program === saber ? [a[7]] : [],
+    };
+  }
+  const tag = Array.from(bytes.slice(0, 8), (v) => v.toString(16).padStart(2, '0')).join('');
+  const instruction = program === byreal && tag === 'e52ed584692828e4' ? 'swap_v2' : tags[tag];
+  if (!instruction) return;
+  if (program === dlmmPro && instruction === 'swap')
+    return { instruction, user: a[11], legs: [either(0, 5, 3, 4, 6, 8, 9)], feeTargets: [a[7]] };
+  if (program === fusion && instruction === 'swap' && bytes.length === 49 && bytes[40] === 1)
+    return {
+      instruction,
+      user: a[3],
+      legs: [[leg(4, 7, 9, 10, 8, 5, 6), leg(4, 8, 10, 9, 7, 6, 5)]],
+    };
+  if (
+    (program === pancake || program === byreal) &&
+    bytes.length === 41 &&
+    bytes[40] <= 1 &&
+    (instruction === 'swap_v2' || (program === pancake && instruction === 'swap'))
+  )
+    return {
+      instruction,
+      user: a[0],
+      legs: [[instruction === 'swap' ? leg(2, 3, 5, 6, 4) : leg(2, 3, 5, 6, 4, 11, 12)]],
+    };
+  if (program === cpmm && ['swap_base_input', 'swap_base_output'].includes(instruction))
+    return { instruction, user: a[0], legs: [[leg(3, 4, 6, 7, 5, 10, 11)]] };
+  if (program === clmm && ['swap', 'swap_v2'].includes(instruction))
+    return {
+      instruction,
+      user: a[0],
+      legs: [[instruction === 'swap' ? leg(2, 3, 5, 6, 4) : leg(2, 3, 5, 6, 4, 11, 12)]],
+    };
+  if (
+    program === launch &&
+    ['buy_exact_in', 'buy_exact_out', 'sell_exact_in', 'sell_exact_out'].includes(instruction)
+  )
+    return {
+      instruction,
+      user: a[0],
+      legs: [
+        [instruction.startsWith('buy') ? leg(4, 6, 8, 7, 5, 10, 9) : leg(4, 5, 7, 8, 6, 9, 10)],
+      ],
+    };
+  if (
+    program === dlmm &&
+    [
+      'swap',
+      'swap2',
+      'swap_exact_out',
+      'swap_exact_out2',
+      'swap_with_price_impact',
+      'swap_with_price_impact2',
+    ].includes(instruction)
+  )
+    return { instruction, user: a[10], legs: [either(0, 4, 2, 3, 5, 6, 7)], feeTargets: [a[9]] };
+  if (program === damm && instruction === 'swap' && a[13] === dynamicVault)
+    return { instruction, user: a[12], legs: [either(0, 1, 5, 6, 2)], feeTargets: [a[11]] };
+  if (program === damm2 && ['swap', 'swap2'].includes(instruction))
+    return { instruction, user: a[8], legs: [either(1, 2, 4, 5, 3, 6, 7)], feeTargets: [a[11]] };
+  if (program === dbc && ['swap', 'swap2', 'swap2_with_transfer_hook'].includes(instruction))
+    return { instruction, user: a[9], legs: [either(2, 3, 5, 6, 4, 7, 8)], feeTargets: [a[12]] };
+  if (
+    program === curve &&
+    /^(buy|buy_exact_sol_in|sell|(buy|buy_exact_quote_in|sell)_v[23])$/.test(instruction)
+  ) {
+    const v2 = instruction.endsWith('_v2'),
+      v3 = instruction.endsWith('_v3');
+    const pool = v3 ? 5 : v2 ? 10 : 3,
+      user = v3 ? 8 : v2 ? 13 : 6,
+      baseUser = v3 ? 9 : v2 ? 14 : 5;
+    const base = a[v2 || v3 ? 1 : 2],
+      quote = v2 || v3 ? a[2] : WSOL;
+    const native = quote === WSOL || quote === SYSTEM;
+    const qUser = native ? user : baseUser + 1,
+      qVault = native ? pool : pool + 2;
+    const buy = instruction.startsWith('buy');
+    const fill = buy
+      ? leg(pool, qUser, qVault, pool + 1, baseUser)
+      : leg(pool, baseUser, pool + 1, qVault, qUser);
+    fill.inputMint = buy ? (native ? 'SOL' : quote) : base;
+    fill.outputMint = buy ? base : native ? 'SOL' : quote;
+    return {
+      instruction,
+      user: a[user],
+      legs: [[fill]],
+      feeTargets: v3
+        ? [a[13]]
+        : v2
+          ? [a[6], a[7], a[8], a[9], a[16], a[17]]
+          : [a[1], a[buy ? 9 : 8]],
+    };
+  }
+  if (
+    program === pump &&
+    ['buy', 'buy_exact_quote_in', 'sell', 'buy_v2', 'buy_exact_quote_in_v2', 'sell_v2'].includes(
+      instruction,
+    )
+  )
+    return {
+      instruction,
+      user: a[1],
+      legs: [[instruction.startsWith('buy') ? leg(0, 6, 8, 7, 5, 4, 3) : leg(0, 5, 7, 8, 6, 3, 4)]],
+      feeTargets: instruction.endsWith('_v2') ? [a[14]] : [a[10], a[17]],
+    };
+  if (program === orca) {
+    if (instruction === 'swap')
+      return { instruction, user: a[1], legs: [[leg(2, 3, 4, 6, 5), leg(2, 5, 6, 4, 3)]] };
+    if (instruction === 'swap_v2')
+      return {
+        instruction,
+        user: a[3],
+        legs: [[leg(4, 7, 8, 10, 9, 5, 6), leg(4, 9, 10, 8, 7, 6, 5)]],
+      };
+    if (instruction === 'two_hop_swap')
+      return {
+        instruction,
+        user: a[1],
+        legs: [
+          [leg(2, 4, 5, 7, 6), leg(2, 6, 7, 5, 4)],
+          [leg(3, 8, 9, 11, 10), leg(3, 10, 11, 9, 8)],
+        ],
+      };
+    // V2 transfers the intermediate mint directly between the two pool vaults.
+    if (instruction === 'two_hop_swap_v2')
+      return {
+        instruction,
+        user: a[14],
+        legs: [[leg(0, 8, 9, 10, 11, 2, 3)], [leg(1, 10, 11, 12, 13, 3, 4)]],
+      };
+  }
+}
+
+function makeAction(signature: string, path: string, program: string, l: Layout): Action {
+  const [protocol, source] = venues.get(program)!;
+  const leg = l.legs[0][0];
+  return {
+    id: signature + ':action:' + path,
+    signature,
+    path,
+    program,
+    protocol,
+    kind: 'swap',
+    instruction: l.instruction,
+    accounts: {
+      pool_state: leg.pool,
+      user: l.user,
+      user_source: leg.source,
+      user_destination: leg.target,
+      vault_a: leg.into,
+      vault_b: leg.out,
+    },
+    args: {},
+    eventIds: [],
+    source: source ? gh + source : 'https://solscan.io/tx/' + signature,
+  };
+}
+
+// Only programs without a full local IDL need a fixed-account action during normalization.
+// Legacy reads below recover presentation metadata without changing prior event ownership.
+export function fixedPoolAction(
+  signature: string,
+  path: string,
+  program: string,
+  data: string,
+  accounts: string[],
+) {
+  if (!isPoolProgram(program) || empirical.has(program)) return;
+  const l = layout(program, data, accounts);
+  if (!l || !l.user || !l.legs[0][0].pool) return;
+  return makeAction(signature, path, program, l);
+}
+
+function matchLeg(
+  leg: Leg,
+  events: Event[],
+  program: string,
+  feeTargets: string[],
+): Action['poolSwap'] {
+  if (!leg.pool || !leg.source || !leg.target || !leg.into || !leg.out || leg.into === leg.out)
+    return;
+  const inputs = events.filter((e) => e.source === leg.source && e.target === leg.into);
+  const outputs = events.filter((e) => e.source === leg.out && e.target === leg.target);
+  if (inputs.length !== 1 || outputs.length !== 1) return;
+  const [input] = inputs,
+    [output] = outputs;
+  if (
+    input.asset.mint === output.asset.mint ||
+    BigInt(input.amount) <= 0n ||
+    BigInt(output.amount) <= 0n ||
+    (leg.inputMint !== undefined && leg.inputMint !== input.asset.mint) ||
+    (leg.outputMint !== undefined && leg.outputMint !== output.asset.mint)
+  )
+    return;
+  if (empirical.has(program) && (input.targetOwner !== leg.pool || output.sourceOwner !== leg.pool))
+    return;
+  const fees = events
+    .filter(
+      (e) =>
+        e !== input &&
+        e !== output &&
+        feeTargets.includes(e.target) &&
+        (((e.source === input.source || e.source === input.target) &&
+          e.asset.id === input.asset.id) ||
+          ((e.source === output.source || e.source === output.target) &&
+            e.asset.id === output.asset.id)),
+    )
+    .map((e) => e.id);
+  return { pool: leg.pool, input: input.id, output: output.id, ...(fees.length ? { fees } : {}) };
+}
+
+export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
+  if (!needsPoolSwaps(tx)) return;
+  // Revalidate old fills against this decoder instead of retaining stale matches.
+  tx.actions = tx.actions.filter((a) => !a.id.endsWith(':pool:1') && !a.id.endsWith(':pool:2'));
+  for (const action of tx.actions) delete action.poolSwap;
+  decodePoolRouters(tx, raw);
+  const msg = raw.transaction.message;
+  const keys = msg.accountKeys.map((k: any) => k.pubkey ?? k);
+  if (typeof msg.accountKeys[0] === 'string')
+    keys.push(
+      ...(raw.meta.loadedAddresses?.writable ?? []),
+      ...(raw.meta.loadedAddresses?.readonly ?? []),
+    );
+  const key = (k: number | string): string => (typeof k === 'number' ? keys[k] : k);
+  const program = (ix: any): string => ix.programId ?? keys[ix.programIdIndex];
+  const transfers = new Map(
+    tx.events
+      .filter((e) => e.kind === 'transfer' && [TOKEN, TOKEN22, SYSTEM, curve].includes(e.program))
+      .map((e) => [e.path, e]),
+  );
+  const actions = new Map(tx.actions.map((a) => [a.id, a]));
+  for (const { index, instructions } of raw.meta.innerInstructions ?? []) {
+    for (let j = -1; j < instructions.length; j++) {
+      const ix = j < 0 ? msg.instructions[index] : instructions[j];
+      if (!ix) continue;
+      const p = program(ix),
+        path = j < 0 ? String(index) : index + '.' + j;
+      const id = tx.signature + ':action:' + path;
+      let action = actions.get(id);
+      if (!isPoolProgram(p) && action?.kind !== 'swap') continue;
+      const depth = j < 0 ? 1 : ix.stackHeight;
+      if (depth == null) continue;
+      let end = j + 1;
+      while (end < instructions.length && instructions[end].stackHeight > depth) end++;
+      if (end < instructions.length && instructions[end].stackHeight == null) continue;
+      if (action && j >= 0) action.innerEnd = end;
+      if (!isPoolProgram(p) || !ix.data) continue;
+      const accounts = (ix.accounts ?? []).map(key);
+      const l = layout(p, ix.data, accounts);
+      if (!l || !l.user) continue;
+      const events: Event[] = [];
+      let inVault = false;
+      let buybackFee: unknown;
+      for (let k = j + 1; k < end; k++) {
+        const nested = instructions[k],
+          height = nested.stackHeight;
+        // PumpSwap v1 puts an optional buyback recipient and its token account
+        // after the fixed accounts. Require the actual fee from this trade event.
+        if (
+          p === pump &&
+          !l.instruction.endsWith('_v2') &&
+          height === depth + 1 &&
+          program(nested) === pump
+        ) {
+          const event = actions.get(tx.signature + ':action:' + index + '.' + k);
+          if (event && ['BuyEvent', 'SellEvent'].includes(event.instruction))
+            buybackFee = event.args.buyback_fee;
+        }
+        // DAMM v1 deposits/withdraws via its named dynamic vault program. No
+        // arbitrary grandchildren (e.g. Token-2022 hooks) qualify as pool transfers.
+        if (height === depth + 1)
+          inVault =
+            p === damm &&
+            program(nested) === dynamicVault &&
+            [accounts[3], accounts[4]].includes(key(nested.accounts?.[0]));
+        if (height !== depth + 1 && !(inVault && height === depth + 2)) continue;
+        const e = transfers.get(index + '.' + k);
+        if (
+          e &&
+          e.program === program(nested) &&
+          (p === curve || e.program === TOKEN || e.program === TOKEN22)
+        )
+          events.push(e);
+      }
+      if (
+        buybackFee !== undefined &&
+        accounts.length > 23 &&
+        events.some(
+          (e) =>
+            e.target === accounts.at(-1) &&
+            e.targetOwner === accounts.at(-2) &&
+            e.asset.mint === accounts[4] &&
+            e.amount === String(buybackFee),
+        )
+      )
+        l.feeTargets!.push(accounts.at(-1)!);
+      const fills = l.legs.map((directions) =>
+        directions.map((leg) => matchLeg(leg, events, p, l.feeTargets ?? [])).filter(Boolean),
+      );
+      if (fills.some((matches) => matches.length !== 1)) continue;
+      if (empirical.has(p)) {
+        const bytes = bs58.decode(ix.data);
+        const fill = fills[0][0]!;
+        const exactOut = (p === pancake || p === byreal) && bytes[40] === 0;
+        const offset = p === goon ? 2 : [pancake, byreal, fusion].includes(p) ? 8 : 1;
+        const amount = new DataView(bytes.buffer, bytes.byteOffset).getBigUint64(offset, true);
+        if (
+          events.length !== 2 ||
+          events[0].id !== fill.input ||
+          events[1].id !== fill.output ||
+          BigInt(events[exactOut ? 1 : 0].amount) !== amount ||
+          instructions[Number(events[1].path.split('.')[1])]?.parsed?.info?.authority !== fill.pool
+        )
+          continue;
+        fill.inferred = true;
+      }
+      if (!action) {
+        action = makeAction(tx.signature, path, p, l);
+        tx.actions.push(action);
+      }
+      if (action.kind !== 'swap' || action.program !== p) continue;
+      if (j >= 0) action.innerEnd = end;
+      if (fills.length === 1) {
+        action.poolSwap = fills[0][0];
+        if (p === amm && !action.accounts.pool_state)
+          action.accounts = makeAction(tx.signature, path, p, l).accounts;
+      } else {
+        // One Orca instruction can execute two pools. Preserve the original
+        // accounting action; these children only describe the actual fills.
+        for (let i = 0; i < fills.length; i++) {
+          const childId = id + ':pool:' + (i + 1);
+          if (!actions.has(childId))
+            tx.actions.push({
+              ...action,
+              id: childId,
+              swap: undefined,
+              eventIds: [],
+              poolSwap: fills[i][0],
+            });
+        }
+      }
+    }
+  }
+  tx.poolDecoderVersion = version;
+}

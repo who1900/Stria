@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { MarketReplay } from '../../packages/core/market-replay.js';
+import { marketMint, type MarketReplay } from '../../packages/core/market-replay.js';
 import type { NormalizedTransaction } from '../../packages/core/types.js';
 import { config } from './config.js';
 
@@ -132,13 +132,14 @@ export async function marketReplay(tx: NormalizedTransaction, actionId: string) 
   if (tx.time === null || !Number.isSafeInteger(tx.time))
     throw problem('Swap time unavailable.', 422);
   const start = Math.floor(tx.time / minute) * minute;
-  const key = [swap.pool, ...[input, output].sort(), start].join('/');
+  const mints = [marketMint(input), marketMint(output)] as const;
+  const key = [swap.pool, ...[...mints].sort(), start].join('/');
   const cached = cache.get(key);
   if (cached && cached.expires > Date.now()) return cached.result;
   const existing = pending.get(key);
   if (existing) return existing;
   if (pending.size >= 8) throw problem('Market history is busy. Retry shortly.', 503);
-  const request = load(swap.pool, input, output, start);
+  const request = load(swap.pool, ...mints, start);
   pending.set(key, request);
   try {
     const result = await request;

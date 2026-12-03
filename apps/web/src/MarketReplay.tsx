@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, ExternalLink } from 'lucide-react';
-import type { MarketReplay as Series } from '../../../packages/core/market-replay';
+import { marketMint, type MarketReplay as Series } from '../../../packages/core/market-replay';
 import {
   formatAmount,
   short,
@@ -9,7 +9,14 @@ import {
   type NormalizedTransaction,
   type Snapshot,
 } from '../../../packages/core/types';
-import { hasRaydium, raydiumPrograms } from '../../../packages/core/raydium';
+import { needsPoolSwaps } from '../../../packages/core/pool-swaps';
+import {
+  marketRoutes,
+  type MarketLeg,
+  type MarketRoute,
+} from '../../../packages/core/market-route';
+import { venueName } from './market-map';
+import { historyAddress, marketFocus } from '../../../packages/core/market-focus';
 import { follows, recipient } from '../../../packages/core/flow-analysis';
 import { receiptOutflows, saleModels } from '../../../packages/core/sale-alerts';
 import { api } from './api';
@@ -20,22 +27,42 @@ const amount = (e: Event, n = e.amount) =>
   formatAmount(n, e.asset.decimals, e.asset.decimals) + ' ' + e.asset.symbol;
 const external = { target: '_blank', rel: 'noreferrer' } as const;
 
-function useRecord<T>(url?: string) {
+// Journal revisions change when following payments. The original fill does not.
+const recent = new Map<string, { expires: number; data?: unknown; error?: string }>();
+function useRecord<T>(url?: string, cacheKey?: string) {
   const [result, setResult] = useState<{ url: string; data?: T; error?: string }>();
   const [attempt, retry] = useState(0);
   useEffect(() => {
     if (!url) return;
+    const saved = cacheKey ? recent.get(cacheKey) : undefined;
+    if (saved && saved.expires > Date.now()) {
+      setResult({ url, data: saved.data as T, error: saved.error });
+      return;
+    }
+    function remember(value: { data?: T; error?: string }) {
+      if (!cacheKey) return;
+      recent.set(cacheKey, { ...value, expires: Date.now() + 60_000 });
+      if (recent.size > 64) recent.delete(recent.keys().next().value!);
+    }
     const controller = new AbortController();
     api<T>(url, { signal: controller.signal }).then(
       (data) => {
-        if (!controller.signal.aborted) setResult({ url, data });
+        if (!controller.signal.aborted) {
+          remember({ data });
+          setResult({ url, data });
+        }
       },
       (error) => {
-        if (!controller.signal.aborted) setResult({ url, error: error.message });
+        if (!controller.signal.aborted) {
+          const message =
+            error.status === 404 ? error.message.replace(/^HTTP 404 · /, '') : error.message;
+          if (error.status === 404) remember({ error: message });
+          setResult({ url, error: message });
+        }
       },
     );
     return () => controller.abort();
-  }, [url, attempt]);
+  }, [url, attempt, cacheKey]);
   const current = result?.url === url ? result : undefined;
   return {
     data: current?.data,
@@ -45,6 +72,7 @@ function useRecord<T>(url?: string) {
         <button
           className="link"
           onClick={() => {
+            if (cacheKey) recent.delete(cacheKey);
             setResult(undefined);
             retry((n) => n + 1);
           }}
@@ -62,6 +90,8 @@ type Navigation = {
   disabled?: boolean;
 };
 type Props = Navigation & {
+  mapRoute?: (tx: NormalizedTransaction, ids: string[], event: Event) => void;
+  highlight: (event: Event, stage: Action) => void;
   s: Snapshot;
   tx: NormalizedTransaction;
   selected?: Event;
@@ -128,22 +158,28 @@ function Proceeds({
     const names = new Map<string, string>();
     for (const tx of s.transactions)
       for (const action of tx.actions) {
-        for (const id of action.swap?.input ?? []) names.set(id, action.protocol);
-        if (action.poolSwap) names.set(action.poolSwap.input, action.protocol);
+        for (const id of action.swap?.input ?? []) names.set(id, venueName(action));
+        if (action.poolSwap) names.set(action.poolSwap.input, venueName(action));
       }
     return names;
   }, [s.transactions]);
   const receiver = recipient(output);
-  const checked = s.coverage.find((c) => c.afterOutput === output.id);
-  const complete = s.coverage.find((c) => c.afterOutput === output.id && c.status === 'complete');
+  const history = s.coverage.filter(
+    (c) => c.afterOutput && c.address === historyAddress(output) && c.fromSlot === output.slot,
+  );
+  const checked = history[0];
+  const complete = history.find((c) => c.status === 'complete');
   return (
     <section className="mr-proceeds" aria-label="Where the pool output went">
       <header>
-        <strong>Where it went</strong>
+        <strong>Later payments</strong>
         <a href={'https://solscan.io/account/' + receiver} title={receiver} {...external}>
           From {short(receiver)} ↗
         </a>
       </header>
+      <small>
+        Tracking the full receipt of {amount(output)} at instruction {output.path}.
+      </small>
       {payments.length ? (
         <>
           {(all ? payments : payments.slice(0, 3)).map(({ event, amounts, reasons }) => (
@@ -158,8 +194,8 @@ function Proceeds({
                 <ArrowRight size={13} />
                 <span>{short(recipient(event))}</span>
               </button>
-              <small>Estimated share from this swap</small>
-              <dl className="mr-models" aria-label="Estimated share from this swap">
+              <small>Estimated share of the receipt in this payment</small>
+              <dl className="mr-models" aria-label="Estimated share from this receipt">
                 {saleModels.map((model, i) => (
                   <div key={model}>
                     <dt>{model === 'HAIRCUT' ? 'Haircut' : model}</dt>
@@ -216,32 +252,31 @@ function Token({ event, caption }: { event: Event; caption: string }) {
     <div>
       <small>{caption}</small>
       <strong>{amount(event)}</strong>
-      <a
-        {...external}
-        title={event.asset.mint}
-        href={'https://solscan.io/token/' + event.asset.mint}
-      >
-        {short(event.asset.mint, 6)} ↗
-      </a>
+      {event.asset.mint === 'SOL' ? (
+        <small>Native SOL</small>
+      ) : (
+        <a
+          {...external}
+          title={event.asset.mint}
+          href={'https://solscan.io/token/' + event.asset.mint}
+        >
+          {short(event.asset.mint, 6)} ↗
+        </a>
+      )}
     </div>
   );
 }
-function Execution({
-  url,
-  tx,
-  poolAction,
-  s,
-  open,
-  follow,
-  disabled,
-}: { url: string; tx: NormalizedTransaction; poolAction: Action; s: Snapshot } & Navigation) {
-  const swap = poolAction.poolSwap!;
-  const input = tx.events.find((e) => e.id === swap.input),
-    output = tx.events.find((e) => e.id === swap.output);
-  const { data, problem } = useRecord<Series>(tx.time != null ? url : undefined);
+function Execution({ url, tx, leg }: { url: string; tx: NormalizedTransaction; leg: MarketLeg }) {
+  const { action: poolAction, input, output } = leg;
+  const swap = poolAction.poolSwap;
+  const fees = tx.events.filter((e) => swap.fees?.includes(e.id));
+  const { data, problem } = useRecord<Series>(
+    tx.time != null ? url : undefined,
+    tx.hash + '/' + poolAction.id + '/' + swap.pool,
+  );
   if (!input || !output || BigInt(input.amount) <= 0n || BigInt(output.amount) <= 0n)
     return <p>Exact swap amounts unavailable.</p>;
-  const base = data?.baseMint === output.asset.mint ? output : input,
+  const base = data?.baseMint === marketMint(output.asset.mint) ? output : input,
     quote = base === input ? output : input;
   const fill =
     Number(BigInt(quote.amount) * 10n ** BigInt(base.asset.decimals)) /
@@ -249,8 +284,8 @@ function Execution({
   const matches =
     data &&
     data.pool === swap.pool &&
-    data.baseMint === base.asset.mint &&
-    data.quoteMint === quote.asset.mint;
+    data.baseMint === marketMint(base.asset.mint) &&
+    data.quoteMint === marketMint(quote.asset.mint);
   return (
     <>
       <div className="mr-pair">
@@ -259,7 +294,9 @@ function Execution({
         <Token caption="Out of pool" event={output} />
       </div>
       <div className="mr-venue">
-        <strong>{poolAction.protocol} · Pool</strong>
+        <strong>
+          {venueName(poolAction)} · {poolAction.protocol === 'Pump.fun' ? 'Bonding curve' : 'Pool'}
+        </strong>
         <a {...external} href={'https://solscan.io/tx/' + tx.signature} title={tx.signature}>
           Instruction {poolAction.path} ↗
         </a>
@@ -273,6 +310,7 @@ function Execution({
         <span>{swap.pool}</span>
         <ExternalLink size={13} />
       </a>
+      {fees.length > 0 && <FeeBreakdown fees={fees} input={input} output={output} />}
       {matches && tx.time != null ? (
         <MarketChart
           market={data}
@@ -300,23 +338,161 @@ function Execution({
           )}
         </>
       )}
-      <Proceeds s={s} output={output} open={open} follow={follow} disabled={disabled} />
     </>
   );
 }
-function nested(parent: Action, child: Action) {
-  const [top, inner] = parent.path.split('.'),
-    [outer, index] = child.path.split('.');
+
+function FeeBreakdown({ fees, input, output }: { fees: Event[]; input: Event; output: Event }) {
+  const extra = fees
+    .filter((e) => e.source === input.source && e.asset.id === input.asset.id)
+    .reduce((n, e) => n + BigInt(e.amount), 0n);
+  const deducted = fees
+    .filter((e) => e.source === output.target && e.asset.id === output.asset.id)
+    .reduce((n, e) => n + BigInt(e.amount), 0n);
+  const paid = BigInt(input.amount) + extra,
+    received = BigInt(output.amount) - deducted;
   return (
-    top === outer &&
-    index !== undefined &&
-    (inner === undefined ||
-      (parent.innerEnd !== undefined &&
-        Number(index) > Number(inner) &&
-        Number(index) < parent.innerEnd))
+    <details className="mr-fees">
+      <summary>
+        {extra > 0n
+          ? 'Paid with separate fees · ' + amount(input, String(paid))
+          : deducted > 0n && received > 0n
+            ? 'After separate fees · ' + amount(output, String(received))
+            : 'Separate pool fee transfers'}
+      </summary>
+      {fees.map((e) => (
+        <div key={e.id}>
+          {amount(e)} →{' '}
+          <a {...external} href={'https://solscan.io/account/' + e.target} title={e.target}>
+            {short(e.target)} ↗
+          </a>
+        </div>
+      ))}
+      {(extra > 0n || deducted > 0n) && received > 0n && (
+        <div>
+          Including these debits ·{' '}
+          {price(
+            Number(received * 10n ** BigInt(input.asset.decimals)) /
+              Number(paid * 10n ** BigInt(output.asset.decimals)),
+          )}{' '}
+          {output.asset.symbol} per {input.asset.symbol}
+        </div>
+      )}
+      <small>
+        The chart marks the ratio of the two pool transfers. Separate fees and network costs are
+        excluded.
+      </small>
+    </details>
   );
 }
+
+type Stage = { route: MarketRoute; leg: MarketLeg };
+function total(events: Event[]) {
+  const first = events[0];
+  if (!first || events.some((e) => e.asset.id !== first.asset.id)) return;
+  return amount(first, String(events.reduce((n, e) => n + BigInt(e.amount), 0n)));
+}
+function RouteSummary({ route }: { route: MarketRoute }) {
+  const from = total(route.inputs),
+    to = total(route.receipts);
+  if (!from || !to || route.legs.length < 2) return null;
+  return (
+    <div className="mr-total">
+      <small>
+        Whole route · {route.inputs.length} in / {route.receipts.length} out
+      </small>
+      <strong>
+        {from} → {to}
+      </strong>
+    </div>
+  );
+}
+function Flow({
+  stage,
+  stages,
+  pick,
+  open,
+}: {
+  stage: Stage;
+  stages: Stage[];
+  pick: (s: Stage) => void;
+  open: (e: Event) => void;
+}) {
+  const { leg, route } = stage;
+  const target = (e: Event) => (
+    <a href={'https://solscan.io/account/' + e.target} title={e.target} {...external}>
+      {short(e.target)} ↗
+    </a>
+  );
+  return (
+    <section className="mr-flow" aria-label="Movement within transaction">
+      <strong>After this pool</strong>
+      <div>
+        {amount(leg.output)} → {target(leg.output)}
+      </div>
+      {leg.output.asset.mint !== 'SOL' && (
+        <small>
+          Credited token account · Owner{' '}
+          {leg.output.targetOwner ? (
+            <a href={'https://solscan.io/account/' + leg.output.targetOwner} {...external}>
+              {short(leg.output.targetOwner)} ↗
+            </a>
+          ) : (
+            'unknown'
+          )}
+        </small>
+      )}
+      {leg.onward.map((hop, i) => {
+        const e = hop.event;
+        const next = stages.find((s) => s.leg.action.id === hop.nextActionId);
+        return (
+          <div className="mr-hop" key={e.id + '-' + i}>
+            <small>
+              Instruction {e.path} ·{' '}
+              {e.kind === 'unwrap'
+                ? 'Unwrapped to SOL'
+                : next
+                  ? next.route === route
+                    ? 'Next pool'
+                    : 'Another swap'
+                  : route.receipts.some((r) => r.id === e.id)
+                    ? 'Route receipt'
+                    : stages.some((s) => s.leg.action.poolSwap.fees?.includes(e.id))
+                      ? 'Pool fee'
+                      : 'Transfer'}
+            </small>
+            <div>
+              <button className="link" title="Inspect this transfer" onClick={() => open(e)}>
+                {amount(e)}
+              </button>{' '}
+              → {target(e)}
+            </div>
+            {next && (
+              <button className="link mr-next" onClick={() => pick(next)}>
+                Stage {stages.indexOf(next) + 1} · {venueName(next.leg.action)} →
+              </button>
+            )}
+            {hop.mixed && (
+              <small className="mr-warning">
+                Funds mixed. From this stage:{' '}
+                {hop.minAmount === hop.maxAmount
+                  ? amount(e, hop.minAmount)
+                  : amount(e, hop.minAmount) + ' – ' + amount(e, hop.maxAmount)}
+                . Ranges across payments overlap.
+              </small>
+            )}
+          </div>
+        );
+      })}
+      {!leg.receipts.length && !leg.onward.length && (
+        <small>No verified onward transfer from this account in this transaction.</small>
+      )}
+    </section>
+  );
+}
+
 export function MarketReplay({
+  mapRoute,
   s,
   tx,
   selected,
@@ -325,69 +501,171 @@ export function MarketReplay({
   open,
   follow,
   disabled,
+  highlight,
 }: Props) {
   const prefix = shareToken
     ? '/public/' + encodeURIComponent(shareToken)
     : '/traces/' + encodeURIComponent(s.id);
   const query =
     '?' + new URLSearchParams({ revision: String(s.revision), signature: tx.signature });
-  const legacy = !tx.poolDecoderVersion && hasRaydium(tx);
+  const legacy = needsPoolSwaps(tx);
   const { data, problem } = useRecord<{ actions: Action[] }>(
     legacy ? prefix + '/market-swaps' + query : undefined,
   );
+  const stages = useMemo(
+    () =>
+      marketRoutes(data ? { ...tx, actions: data.actions } : tx).flatMap((route) =>
+        route.legs.map((leg) => ({ route, leg })),
+      ),
+    [tx, data],
+  );
   const [chosen, setChosen] = useState('');
-  const pools = (data?.actions ?? tx.actions).filter((a) => a.poolSwap);
-  const direct = selected
-    ? pools.filter((a) => a.poolSwap!.input === selected.id || a.poolSwap!.output === selected.id)
-    : [];
-  const options = direct.length
-    ? direct
-    : pools.filter(
-        (a) => action && (a.id === action.id || (action.kind === 'swap' && nested(action, a))),
-      );
-  const poolAction = options.find((a) => a.id === chosen) ?? options[0];
+  const top = useRef<HTMLElement>(null);
   if (tx.failed) return null;
-  if (!poolAction) {
-    if (!action || action.kind !== 'swap') return null;
+  const matched =
+    stages.find(({ leg }) => leg.action.id === action?.id && !selected) ??
+    stages.find(
+      ({ leg }) =>
+        leg.input.id === selected?.id ||
+        leg.output.id === selected?.id ||
+        leg.action.poolSwap.fees?.includes(selected?.id ?? ''),
+    ) ??
+    stages.find(
+      ({ leg }) =>
+        leg.receipts.some((e) => e.id === selected?.id) ||
+        leg.onward.some((h) => h.event.id === selected?.id),
+    ) ??
+    stages.find(({ route }) => route.inputs.some((e) => e.id === selected?.id)) ??
+    stages.find(({ route }) => route.router?.id !== undefined && route.router.id === action?.id) ??
+    stages.find(({ leg }) => leg.action.path === action?.path && action?.kind === 'swap');
+  if (!matched) {
     if (legacy && !data) return problem || <small>Checking pool instructions…</small>;
+    if (action?.kind !== 'swap') return null;
     return (
       <p className="fine-print">
-        Market Replay · No exact supported pool and matching transfers for this instruction.
+        Market Replay · No verified pool and transfer pair for this instruction.
       </p>
     );
   }
-  const router = tx.actions.find(
-    (a) => a.kind === 'swap' && !raydiumPrograms.has(a.program) && nested(a, poolAction),
-  );
+  const stage = stages.find((s) => s.leg.action.id === chosen) ?? matched;
+  const { route, leg } = stage;
+  const pick = (next: Stage) => {
+    setChosen(next.leg.action.id);
+    highlight(next.leg.output, next.leg.action);
+    top.current?.scrollIntoView({ block: 'start' });
+  };
+  const receipts = leg.receipts.length ? leg.receipts : route.receipts;
+  const canAdd =
+    mapRoute &&
+    (s.view.walletAddress || s.rootEventId || s.transactions.length > 1) &&
+    !s.view.marketEvents?.includes(leg.output.id) &&
+    !s.view.focusEvents?.includes(leg.output.id);
   return (
-    <section className="market-replay" aria-label="Market Replay">
+    <section className="market-replay" aria-label="Market Replay" ref={top}>
       <header>
         <strong>Market Replay</strong>
-        {router && <small>Via {router.protocol}</small>}
-      </header>
-      {options.length > 1 && (
-        <select
-          aria-label="Pool execution"
-          value={poolAction.id}
-          onChange={(e) => setChosen(e.target.value)}
+        <button
+          className="link mr-jump"
+          onClick={() => top.current?.querySelector('.mr-flow')?.scrollIntoView({ block: 'start' })}
         >
-          {options.map((a) => (
-            <option key={a.id} value={a.id}>
-              {a.path} · {a.protocol} · {short(a.poolSwap!.pool)}
-            </option>
-          ))}
-        </select>
+          Follow funds ↓
+        </button>
+      </header>
+      {route.router && (
+        <small>
+          Via {route.router.protocol} · Instruction {route.router.path}
+        </small>
       )}
+      <RouteSummary route={route} />
+      {canAdd && (
+        <button
+          className="secondary full"
+          disabled={disabled}
+          onClick={() => {
+            const verified = data ? { ...tx, actions: data.actions } : tx;
+            mapRoute(
+              verified,
+              marketFocus(verified)?.ids ?? tx.events.map((e) => e.id),
+              leg.output,
+            );
+          }}
+        >
+          Show route on this map
+        </button>
+      )}
+      {stages.length > 1 && (
+        <nav className="mr-stages" aria-label="Pool executions in instruction order">
+          {stages.map((item, i) => {
+            const { action: a, input, output } = item.leg;
+            const next = [
+              ...new Set(
+                item.leg.onward
+                  .map((h) => stages.findIndex((x) => x.leg.action.id === h.nextActionId) + 1)
+                  .filter(Boolean),
+              ),
+            ];
+            return (
+              <button
+                key={a.id}
+                aria-pressed={item === stage}
+                data-pool-stage={a.poolSwap.pool}
+                title={a.poolSwap.pool}
+                onClick={() => pick(item)}
+              >
+                <span>{i + 1}</span>
+                <span>
+                  <strong>{venueName(a)}</strong>
+                  <small>
+                    {input.asset.symbol} → {output.asset.symbol}
+                  </small>
+                </span>
+                <span>
+                  {short(a.poolSwap.pool, 4)}
+                  {next.length > 0 && (
+                    <small>
+                      To {next.length === 1 ? 'stage' : 'stages'} {next.join(', ')}
+                    </small>
+                  )}
+                </span>
+              </button>
+            );
+          })}
+        </nav>
+      )}
+      {leg.action.poolSwap.inferred && (
+        <p className="mr-warning">
+          Market identified using an account layout inferred from on-chain trades. Check the linked
+          instruction and vault transfers.
+        </p>
+      )}
+      {route.warnings.map((w) => (
+        <p key={w} className="mr-warning">
+          {w}
+        </p>
+      ))}
       <Execution
-        key={poolAction.id}
-        s={s}
+        key={leg.action.id}
         tx={tx}
-        poolAction={poolAction}
-        url={prefix + '/market-replay' + query + '&actionId=' + encodeURIComponent(poolAction.id)}
-        open={open}
-        follow={follow}
-        disabled={disabled}
+        leg={leg}
+        url={prefix + '/market-replay' + query + '&actionId=' + encodeURIComponent(leg.action.id)}
       />
+      <Flow stage={stage} stages={stages} pick={pick} open={open} />
+      {!leg.receipts.length && receipts.length > 0 && (
+        <p>
+          The route settled separately. The contribution of this stage to that receipt is
+          unverified.
+        </p>
+      )}
+      {receipts.map((output) => (
+        <Proceeds
+          key={output.id}
+          s={s}
+          output={output}
+          open={open}
+          follow={follow}
+          disabled={disabled}
+        />
+      ))}
     </section>
   );
 }

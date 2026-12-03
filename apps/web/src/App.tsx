@@ -24,6 +24,7 @@ import { BridgeReceipt } from './BridgeReceipt';
 import { accountLabel, labelRole, bridgeDestination } from '../../../packages/core/entities';
 import { TransferResult, type HistoryControls } from './TransferResult';
 import { MarketReplay } from './MarketReplay';
+import { savedExecution, venueName } from './market-map';
 import { CurrentPathLine } from './PathAmounts';
 import { resolveConnectionPath } from '../../../packages/core/path-attribution';
 import { initialEvidenceStep } from './path-view';
@@ -227,6 +228,7 @@ function Inspector({
   s,
   shareToken,
   onPayment,
+  onMapRoute,
   onLoadPayments,
   selection,
   step,
@@ -244,6 +246,7 @@ function Inspector({
   s: Snapshot;
   shareToken: string | null;
   onPayment: (event: Event) => void;
+  onMapRoute: (tx: Snapshot['transactions'][number], ids: string[], event: Event) => void;
   onLoadPayments?: (event: Event) => void;
   selection: string;
   step: number;
@@ -317,7 +320,7 @@ function Inspector({
   const networkFee = tx?.events.find((event) => event.kind === 'fee' && event.path === 'fee');
   const incident = incidentAddress(selection);
   const [expanded, setExpanded] = useState(false);
-  useEffect(() => setExpanded(false), [selection]);
+  useEffect(() => setExpanded(false), [tx?.signature]);
   const tabs = ['Overview', 'Timeline', 'Sources & raw'];
   return (
     <aside className="inspector" data-expanded={expanded} data-inspected-event={e?.id}>
@@ -332,7 +335,7 @@ function Inspector({
                   ? 'Jito tip'
                   : (signals?.[0]?.label ?? 'Transfer')
                 : action
-                  ? action.protocol
+                  ? venueName(action)
                   : tx
                     ? 'Transaction'
                     : (label?.label ?? 'Account')}
@@ -390,6 +393,12 @@ function Inspector({
                 action={leg?.action ?? action}
                 shareToken={shareToken}
                 open={onPayment}
+                mapRoute={readonly ? undefined : onMapRoute}
+                highlight={(event, stage) => {
+                  const index = events.findIndex((e) => e.id === event.id);
+                  if (index >= 0) onSeek(index);
+                  if (tx.actions.some((a) => a.id === stage.id)) onSelect(stage.id);
+                }}
                 follow={onLoadPayments}
                 disabled={historyControls.disabled}
               />
@@ -1010,24 +1019,12 @@ export function App() {
         const chosenId = choice?.id;
         const chosenIndex = chosenId ? eventList(snapshot).findIndex((e) => e.id === chosenId) : -1;
         setProgress(1);
-        const output = snapshot.coverage.find((c) => c.afterOutput)?.afterOutput;
-        const reopenSwap =
-          !choice &&
-          !snapshot.rootEventId &&
-          !snapshot.view.walletAddress &&
-          (snapshot.transactions.length === 1 ||
-            (output && snapshot.view.focusEvents?.includes(output)))
-            ? snapshot.transactions
-                .flatMap((t) => t.actions)
-                .find(
-                  (a) =>
-                    a.poolSwap &&
-                    (!output || a.poolSwap.output === output) &&
-                    !snapshot.view.hiddenTransactions?.includes(a.signature),
-                )
-            : undefined;
-        const swapOutput =
-          snapshot.transactions.length === 1 ? reopenSwap?.poolSwap?.output : undefined;
+        const reopenSwap = !choice ? savedExecution(snapshot) : undefined;
+        if (reopenSwap) {
+          setSaleView({ id: snapshot.id, open: false });
+          setPoolView({ id: snapshot.id, open: false });
+        }
+        const swapOutput = reopenSwap?.poolSwap?.output;
         const start = swapOutput
           ? eventList(snapshot).findIndex((e) => e.id === swapOutput)
           : chosenIndex;
@@ -1471,7 +1468,7 @@ export function App() {
     setSelection('');
     setDirty(false);
     const transfers = allGraphEvents(next).filter((e) => e.kind === 'transfer');
-    const execution = next.transactions[0]?.actions.find((a) => a.poolSwap);
+    const execution = savedExecution(next);
     if (execution?.poolSwap) {
       setModal('');
       setSelection(execution.id);
@@ -2216,7 +2213,19 @@ export function App() {
                       </IconButton>
                       {!!s.view.focusEvents?.length && (
                         <button className="secondary" onClick={() => setView({ focusEvents: [] })}>
-                          Clear focus
+                          {!s.view.walletAddress &&
+                          !s.rootEventId &&
+                          s.transactions.some((t) => t.actions.some((a) => a.poolSwap))
+                            ? 'Show all transfers'
+                            : 'Clear focus'}
+                        </button>
+                      )}
+                      {!!s.view.marketEvents?.length && !readonly && (
+                        <button
+                          className="secondary"
+                          onClick={() => boardChange({ marketEvents: [] })}
+                        >
+                          Hide added routes
                         </button>
                       )}
                       <IconButton label="Search graph" onClick={() => setModal('find')}>
@@ -2333,7 +2342,10 @@ export function App() {
                       {!walletOverview && (
                         <>
                           <span>{events.length} replay steps</span>
-                          <span>{s.transactions.length} transactions</span>
+                          <span>
+                            {s.transactions.length}{' '}
+                            {s.transactions.length === 1 ? 'transaction' : 'transactions'}
+                          </span>
                           <span
                             className={
                               s.coverage.some((c) => c.status === 'partial') ? 'warning-text' : ''
@@ -2612,6 +2624,27 @@ export function App() {
                   <Inspector
                     s={s}
                     shareToken={shareToken}
+                    onMapRoute={(tx, ids, event) => {
+                      const marketEvents = [...new Set([...(s.view.marketEvents ?? []), ...ids])];
+                      const transactions = s.transactions.map((t) =>
+                        t.signature === tx.signature ? tx : t,
+                      );
+                      boardChange({ marketEvents });
+                      setS((current) =>
+                        current?.id === s.id ? { ...current, transactions } : current,
+                      );
+                      const index = eventList({
+                        ...s,
+                        transactions,
+                        view: { ...s.view, marketEvents },
+                      }).findIndex((e) => e.id === event.id);
+                      setPlaying(false);
+                      if (index >= 0) {
+                        setStep(index);
+                        setProgress(1);
+                        setRevealMovement({ id: event.id });
+                      }
+                    }}
                     onPayment={(event) => {
                       const index = events.findIndex((item) => item.id === event.id);
                       setPlaying(false);
@@ -2643,7 +2676,10 @@ export function App() {
                                 ? { ...next, title: local.s.title, view: local.s.view }
                                 : next;
                               setS(merged);
-                              setStep(Math.max(0, eventList(merged).length - 1));
+                              const visible = eventList(merged);
+                              const index = visible.findIndex((e) => e.id === output.id);
+                              setStep(index >= 0 ? index : Math.max(0, visible.length - 1));
+                              if (index >= 0) setRevealMovement({ id: output.id });
                               setProgress(1);
                             })
                     }
@@ -2652,6 +2688,7 @@ export function App() {
                     onSelect={select}
                     onSeek={(i) => {
                       setStep(i);
+                      if (events[i]) setRevealMovement({ id: events[i].id });
                       setProgress(1);
                       setPlaying(false);
                     }}

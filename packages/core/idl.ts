@@ -75,13 +75,14 @@ class Reader {
     throw new Error('Unsupported IDL layout');
   }
 }
+const eventTag = [228, 69, 165, 46, 81, 203, 154, 29];
+export const isAnchorEvent = (bytes: Uint8Array) => eventTag.every((v, i) => bytes[i] === v);
 export function decodeInstruction(spec: ProgramSpec, data: string, accounts: string[]) {
   const bytes = bs58.decode(data);
   const ix = spec.instructions.find((x) => x.discriminator.every((v, i) => bytes[i] === v));
   if (!ix) {
     // Anchor emit_cpi! carries its event discriminator after the 8-byte dispatch tag.
-    const tag = [228, 69, 165, 46, 81, 203, 154, 29];
-    if (tag.every((v, i) => bytes[i] === v))
+    if (isAnchorEvent(bytes))
       for (const type of spec.types.filter((t) => t.name.endsWith('Event'))) {
         const discriminator = createHash('sha256')
           .update('event:' + type.name)

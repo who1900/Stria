@@ -27,11 +27,99 @@
 .market-replay > header {
   font-size: 16px;
   letter-spacing: -0.025em;
-  margin-bottom: 13px;
+  margin-bottom: 8px;
 }
-.market-replay select {
-  width: 100%;
-  margin: 0 0 10px;
+.mr-jump {
+  font-size: 13px;
+  min-height: 32px;
+}
+.market-replay > small + .mr-total,
+.market-replay > small + .mr-pair {
+  margin-top: 6px;
+}
+.mr-total {
+  margin-bottom: 12px;
+}
+.mr-total strong {
+  display: block;
+  margin-top: 3px;
+  font-size: 14px;
+}
+.mr-stages {
+  display: grid;
+  margin-bottom: 17px;
+  border-block: 1px solid var(--border);
+}
+.mr-stages button {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  min-height: 50px;
+  background: none;
+  color: var(--text);
+  border: none;
+  border-radius: 0;
+  padding: 6px 7px;
+  text-align: left;
+  font-size: 13px;
+}
+.mr-stages button:hover,
+.mr-stages button[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+.mr-stages button[aria-pressed='true'] {
+  box-shadow: inset 2px 0 var(--accent);
+  color: var(--accent);
+}
+.mr-stages small,
+.mr-flow small {
+  display: block;
+}
+.mr-stages button span:last-child {
+  font: 11px monospace;
+  text-align: right;
+}
+.mr-stages button span:last-child small {
+  font:
+    11px Inter,
+    sans-serif;
+  margin-top: 4px;
+}
+.mr-flow {
+  margin-top: 16px;
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+}
+.mr-flow > strong {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 14px;
+}
+.mr-hop {
+  border-left: 1px solid var(--border);
+  padding-left: 12px;
+  margin-top: 12px;
+}
+.mr-hop .link {
+  font-size: 13px;
+  padding: 4px 0;
+  text-align: left;
+}
+.mr-hop .mr-next {
+  min-height: 36px;
+}
+.mr-fees {
+  margin-top: 10px;
+  font-size: 12px;
+}
+.mr-fees summary {
+  cursor: pointer;
+  color: var(--accent);
+  margin-bottom: 5px;
+}
+.market-replay .mr-warning {
+  color: var(--amber);
 }
 .market-replay small,
 .market-replay p,

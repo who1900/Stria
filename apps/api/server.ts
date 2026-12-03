@@ -33,6 +33,8 @@ import bs58 from 'bs58';
 import { config } from './config.js';
 import { db, migrate, getTrace, getCaseOpening, saveTrace, uid, ensurePoolSwaps } from './store.js';
 import { firstOwnerHistorySlot, Provider, registry } from './provider.js';
+import { marketRoutes } from '../../packages/core/market-route.js';
+import { historyAddress, marketFocus } from '../../packages/core/market-focus.js';
 import { boss, startQueue } from './queue.js';
 import { calculate, coordination } from '../../packages/core/trace.js';
 import { normalize } from '../../packages/core/normalize.js';
@@ -41,7 +43,6 @@ import { parseSearch } from '../../packages/core/search.js';
 import { modelAllocations } from '../../packages/core/incidents.js';
 import {
   walletWindowFor,
-  WSOL,
   calculationVersion,
   defaultTraceDepth,
   maxTraceDepth,
@@ -134,6 +135,7 @@ const viewSchema = z.object({
   contextEventIds: z.array(z.string().max(256)).max(100000).optional(),
   connectionPath: z.array(z.string().max(256)).max(20000).optional(),
   focusEvents: z.array(z.string().max(256)).max(20000).optional(),
+  marketEvents: z.array(z.string().max(256)).max(20000).optional(),
   comparisonInputs: z.array(z.string().max(256)).max(12).optional(),
   showContext: z.boolean().optional(),
   showFocusContext: z.boolean().optional(),
@@ -362,6 +364,16 @@ async function sendJournal(
     'saved',
   );
   if (offset > transactions.length) throw fail('Journal offset exceeds the saved revision', 416);
+  // Upgrade the visible swap map from hash-checked evidence. Large wallet journals
+  // still decode historical instructions only when the inspector opens them.
+  if (transactions.length === 1) await ensurePoolSwaps(transactions);
+  else if (metadata.view.marketEvents?.length || metadata.coverage.some((c) => c.afterOutput)) {
+    const focused = new Set([
+      ...(metadata.view.focusEvents ?? []),
+      ...(metadata.view.marketEvents ?? []),
+    ]);
+    await ensurePoolSwaps(transactions.filter((t) => t.events.some((e) => focused.has(e.id))));
+  }
   function* records() {
     yield JSON.stringify({ metadata, total: transactions.length, offset }) + '\n';
     for (let i = offset; i < transactions.length; i += 64) {
@@ -539,6 +551,10 @@ async function newTrace(
     })),
   );
   Object.assign(s, imported);
+  if (!imported && !walletAddress && transactions.length === 1) {
+    const focus = marketFocus(transactions[0]);
+    if (focus?.multiple) s.view = { ...s.view, groupOwners: false, focusEvents: focus.ids };
+  }
   if (s.rootEventId && !transactions.some((t) => t.events.some((e) => e.id === s.rootEventId)))
     throw fail('Imported origin does not match the normalized evidence');
   s.calculationVersion = calculationVersion;
@@ -1315,16 +1331,22 @@ app.post(
     const tx = s.transactions.find((t) => t.events.some((e) => e.id === outputId));
     if (!tx || tx.failed) throw fail('Swap transaction missing.', 404);
     await ensurePoolSwaps([tx]);
-    if (!tx.actions.some((a) => a.poolSwap?.output === outputId))
-      throw fail('Unknown pool output.', 404);
-    const output = tx.events.find((e) => e.id === outputId)!;
+    const receipts = marketRoutes(tx).flatMap((route) => route.receipts);
+    const output = receipts.find((e) => e.id === outputId);
+    if (!output)
+      throw fail(
+        'Select a verified receipt. Intermediate pool transfers stay inside the route.',
+        422,
+      );
     // Query the credited token account so unrelated activity at a busy owner cannot
     // crowd out its payments. WSOL can be unwrapped into the owner's native balance.
-    const address =
-      output.asset.mint === WSOL ? (output.targetOwner ?? output.target) : output.target;
+    const address = historyAddress(output);
+    const related = receipts.filter((e) => historyAddress(e) === address);
+    const ids = new Set(related.map((e) => e.id));
     const provider = config.helius ? 'helius' : 'rpc';
     const previous = s.coverage.find(
-      (c) => c.afterOutput === outputId && c.provider === provider && c.address === address,
+      (c) =>
+        c.afterOutput && ids.has(c.afterOutput) && c.provider === provider && c.address === address,
     );
     const firstLookup =
       s.transactions.length === 1 &&
@@ -1357,7 +1379,7 @@ app.post(
     }
     s.transactions = [...known.values()];
     s.cutoffSlot = Math.max(s.cutoffSlot, cutoff);
-    s.coverage = s.coverage.filter((c) => c.afterOutput !== outputId);
+    s.coverage = s.coverage.filter((c) => !c.afterOutput || !ids.has(c.afterOutput));
     s.coverage.push({
       ...page.coverage,
       afterOutput: outputId,
@@ -1392,19 +1414,30 @@ app.post(
         ).length,
       });
     }
-    if (firstLookup || s.view.focusEvents?.includes(output.id)) {
-      const keep = s.view.focusEvents?.length
-        ? s.view.focusEvents
-        : tx.events
-            .filter((e) => ['transfer', 'wrap', 'unwrap', 'tip'].includes(e.kind))
-            .map((e) => e.id);
-      const payments = receiptOutflows(s, output).filter((p) =>
-        p.amounts.some((a) => BigInt(a) > 0n),
-      );
-      s.view = {
-        ...s.view,
-        focusEvents: [...new Set([...keep, ...payments.map((p) => p.event.id)])],
-      };
+    {
+      const field =
+        firstLookup || s.view.focusEvents?.includes(output.id) ? 'focusEvents' : 'marketEvents';
+      const payments = related
+        .flatMap((receipt) => receiptOutflows(s, receipt))
+        .filter((p) => p.amounts.some((a) => BigInt(a) > 0n));
+      const keep = new Set(s.view[field]);
+      const spent = new Set(payments.map((p) => p.event.signature));
+      for (const { event } of payments) keep.add(event.id);
+      const next = s.transactions.filter((t) => spent.has(t.signature));
+      await ensurePoolSwaps(next);
+      // A payment can itself buy another asset. Keep that swap and its settlement
+      // on this map so the next history request can extend the same investigation.
+      for (const t of [tx, ...next]) {
+        if (t !== tx && !t.actions.some((a) => a.poolSwap || a.swap)) continue;
+        const focus = marketFocus(t);
+        if (focus?.multiple) {
+          for (const id of focus.ids) keep.add(id);
+          continue;
+        }
+        for (const e of t.events)
+          if (['transfer', 'wrap', 'unwrap', 'tip'].includes(e.kind)) keep.add(e.id);
+      }
+      s.view = { ...s.view, [field]: [...keep] };
     }
     s.groups = coordination(s);
     return saveTrace(s);
@@ -1649,7 +1682,9 @@ async function shared(value: string) {
   return getTrace(row.trace_id, row.revision);
 }
 const marketQuery = z.object({ revision: z.coerce.number().int().positive(), signature });
-const marketBudget = { config: { rateLimit: { max: 24, timeWindow: '1 minute' } } };
+// A single split route may open many different charts. Upstream requests are
+// independently bounded and deduplicated by exact pool and execution minute.
+const marketBudget = { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } };
 async function marketTransaction(req: FastifyRequest) {
   const { revision, signature } = marketQuery.parse(req.query);
   const params = req.params as { id: string } | { token: string };

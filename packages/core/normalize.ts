@@ -1,10 +1,10 @@
 import { decodeOkxSwap } from './okx-swap.js';
-import { decodePoolSwaps, raydiumAmm, raydiumAmmAction } from './raydium.js';
+import { decodePoolSwaps, fixedPoolAction } from './pool-swaps.js';
 import { decodeMovementEvidence } from './movement-evidence.js';
 import { canonicalSymbol, missingSymbol } from './token-symbol.js';
 import { evidenceHash } from './evidence.js';
 import bs58 from 'bs58';
-import { decodeInstruction, type ProgramSpec } from './idl.js';
+import { decodeInstruction, isAnchorEvent, type ProgramSpec } from './idl.js';
 import {
   SOL,
   SYSTEM,
@@ -212,37 +212,7 @@ export function normalize(
     const accountList = (ix.accounts ?? []).map((a: any) => (typeof a === 'number' ? keys[a] : a));
     const spec = specs.find((s) => s.address === program);
     let action: Action | undefined;
-    // Fixed-layout SPL swap instructions predating Anchor. Bind both user token accounts.
-    if (program === raydiumAmm && ix.data)
-      action = raydiumAmmAction(signature, path, ix.data, accountList);
-    if (program === 'SSwpkEEcbUqx4vtoEByFjSkhKdCT862DNVb52nZg1UZ' && ix.data) {
-      const bytes = bs58.decode(ix.data);
-      if (
-        bytes.length === 17 &&
-        bytes[0] === 1 &&
-        accountList.length === 9 &&
-        accountList[8] === TOKEN
-      ) {
-        action = {
-          id: signature + ':action:' + path,
-          path,
-          signature,
-          program,
-          protocol: 'Saber StableSwap',
-          kind: 'swap',
-          instruction: 'swap',
-          accounts: {
-            user: accountList[2],
-            user_source: accountList[3],
-            user_destination: accountList[6],
-          },
-          args: {},
-          eventIds: [],
-          source:
-            'https://github.com/saber-hq/stable-swap/blob/master/stable-swap-client/src/instruction.rs',
-        };
-      }
-    }
+    if (!spec && ix.data) action = fixedPoolAction(signature, path, program, ix.data, accountList);
     if (action) {
       tx.actions.push(action);
       stack.push({ action, depth });
@@ -279,7 +249,8 @@ export function normalize(
             isSwap =
               spec.category === 'dex' &&
               !name.endsWith('event') &&
-              /swap|route|^buy|^sell/.test(name);
+              /swap|route|^buy|^sell/.test(name) &&
+              !isAnchorEvent(bs58.decode(ix.data));
           const isBridge =
             spec.category === 'bridge' &&
             /transfer.*(native|wrapped)|deposit.*burn|create.*order|init.*order|swap.*bridge|send.*order/.test(

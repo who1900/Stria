@@ -30,7 +30,22 @@ Chromium and FFmpeg run locally. `npm run setup` installs Chromium under `.stria
 
 ## Market Replay
 
-Open a supported Raydium swap in the inspector. Solana instructions identify the pool and its input and output transfers. **Market Replay** compares the execution rate with the last completed one-minute candle in the preceding 30 minutes. A gap means the reference can be older than one minute. The execution marker and chart use quote tokens per base token. Volume uses the quote token. Price differences alone cannot establish market impact.
+Market Replay is a separate December 2026 addition to Stria. Open a swap in the inspector to compare each execution with the last completed one-minute candle in the preceding 30 minutes. A gap means the reference can be older than one minute. The execution marker and chart use quote tokens per base token. Volume uses the quote token. Price differences alone cannot establish market impact.
+
+### Follow a real Jupiter route
+
+Run `npx tsx scripts/check-market-route.ts` against the local server on port 4310 with Chromium, Solana history and CoinGecko Pro configured. It creates a case and checks the nine stages below in a mobile viewport.
+
+[Open the split purchase](https://stria.baqbaq.world/?tx=rCcnjtvvY8QejTmLz92wqv7URK6vucgTfEi5TWfnUJztPBnt9f3HfwTsKqpeVy7A45EgUZj33ruQP5twsCBjNa9) and choose **Start investigation**.
+
+1. Select Orca or Meteora. The branches share a WSOL account and both feed stage 3. Stage numbers follow instruction order. The map initially focuses on the route. **Show all transfers** restores ancillary movements.
+2. Open PumpSwap. The two branches supplied 0.124444468 WSOL, including a separate 0.000571523 WSOL fee. The pool received 0.123872945 WSOL. The wallet received 420,367.874421 Jamu. The chart marks the pool exchange ratio. Open the fee disclosure for the rate including separate debits.
+3. Choose **Follow funds** and **Check later transfers**. Continue if the last slot is incomplete. Select the Jamu payment to open the sale 264 seconds later. The sale returned 6.977913 USDC in two credits. These figures exclude transfers outside the route.
+4. Check the USDC history and open the 6.698766 USDC payment. The next transaction exchanges USDC for WSOL, unwraps it and buys QMARKETS on the Pump.fun curve. Each click keeps the same investigation. On small screens, expand the inspector to see the chart.
+
+The inspector follows token accounts and executed instruction order, including shared accounts and nested routes. It shows possible contributions when funds mix. Bounds across payments cannot be summed independently. LIFO, FIFO and Haircut start from the specified full receipt. Separate credits to the same account share the history lookup but have their own estimates. A missing or unmatched pool leaves a gap. Missing CoinGecko candles leave the observed transfers and rate available.
+
+Supported instruction families include Raydium AMM v4, CPMM, CLMM and LaunchLab, Orca Whirlpool and Token Swap, Meteora DLMM, DLMM Pro, DAMM v1/v2 and DBC, PumpSwap, Pump.fun and Saber. Seven more layouts were inferred from on-chain activity and are flagged in the inspector — BisonFi, Byreal, PancakeSwap CLMM, GoonFi V2, SolFi V2, Quantum and DefiTuna Fusion. Support is instruction-specific. Jupiter can route through unrecognized programs. Raw decoded transfers must match the expected accounts. Native SOL uses the WSOL market identifier only for the chart lookup.
 
 The server requests [CoinGecko pool OHLCV](https://docs.coingecko.com/reference/pool-ohlcv-contract-address) by exact Solana pool address and checks both mints. It requests up to 30 minutes either side of the swap and preserves missing intervals. The chart is live provider data and availability depends on indexing, retention and rate limits.
 

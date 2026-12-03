@@ -17,6 +17,7 @@ import { printBoard } from './print-board';
 import { CanvasNoteNode, NoteForm } from './BoardNote';
 import type { CanvasNote, ViewSettings } from '../../../packages/core/types';
 import { swapAccounts, swapLegs } from './swap-legs';
+import { poolMap, venueName } from './market-map';
 import { usdValue } from '../../../packages/core/valuation';
 import { assetTotals, screenEvents } from '../../../packages/core/flow-analysis';
 import {
@@ -30,7 +31,11 @@ import {
   labelRole,
   bridgeDestination,
 } from '../../../packages/core/entities';
-import { incidentAddress, incidentAllocations, modelResult } from '../../../packages/core/incidents';
+import {
+  incidentAddress,
+  incidentAllocations,
+  modelResult,
+} from '../../../packages/core/incidents';
 import {
   useLayoutEffect,
   type MouseEvent as ReactMouseEvent,
@@ -664,6 +669,10 @@ export function eventList(s: Snapshot) {
     }
     filtered = all.filter((e) => ids.has(e.id));
   } else filtered = screenEvents(contextEvents(s), s.view).visible;
+  if (s.view.marketEvents?.length) {
+    const included = new Set([...s.view.marketEvents, ...filtered.map((e) => e.id)]);
+    filtered = allGraphEvents(s).filter((e) => included.has(e.id));
+  }
   const hidden = new Set(s.view.hiddenTransactions);
   const events = hidden.size ? filtered.filter((e) => !hidden.has(e.signature)) : filtered;
   replayEvents.set(s, events);
@@ -697,7 +706,10 @@ function largestTransfer(snapshot: Snapshot, transfers: Event[]) {
     rootEventId: root.id,
     rootAmount: root.amount,
   }).allocations;
-  return { root, allocations, value, sameAsset, unpriced };
+  const pool = snapshot.transactions
+    .find((t) => t.signature === root.signature)
+    ?.actions.find((a) => a.poolSwap?.input === root.id || a.poolSwap?.output === root.id);
+  return { root, allocations, value, sameAsset, unpriced, pool };
 }
 function Canvas({
   compactTools,
@@ -875,6 +887,9 @@ function Canvas({
     const eventById = new Map(events.map((e, i) => [e.id, { event: e, index: i }]));
     const origin = snapshot.rootEventId ? eventById.get(snapshot.rootEventId)?.event : undefined;
     const observed = swapAccounts(snapshot.transactions);
+    const poolLabels = new Map<string, string>();
+    const poolSteps = new Map<string, Set<string>>();
+    const tokenOwners = new Map<string, string>();
     const addressSignals = new Map<string, MapSignal>();
     for (const e of events) {
       for (const signal of signals.get(e.id) ?? []) {
@@ -898,7 +913,7 @@ function Canvas({
         (role && entityTones[role]) ??
         (action?.bridge
           ? 'bridge'
-          : action?.swap || (evidence && evidence.role !== 'Swap counterparty')
+          : action?.swap || action?.poolSwap || (evidence && evidence.role !== 'Swap counterparty')
             ? 'dex'
             : label?.category);
       const endpointSignal = addressSignals.get(address);
@@ -918,7 +933,7 @@ function Canvas({
                 : undefined;
       const signalKind = action?.bridge
         ? 'bridge'
-        : action?.swap
+        : action?.swap || action?.poolSwap
           ? 'swap'
           : endpointSignal?.kind && endpointSignal.kind !== 'service'
             ? endpointSignal.kind
@@ -932,7 +947,7 @@ function Canvas({
           label: manual
             ? manual.name
             : action
-              ? action.protocol
+              ? venueName(action)
               : (label?.label ??
                 (evidence && evidence.role !== 'Swap counterparty'
                   ? evidence.protocol
@@ -953,23 +968,31 @@ function Canvas({
               ? 'Investigated wallet'
               : action?.bridge
                 ? 'Solana → ' + bridgeDestination(action).name
-                : action?.swap
-                  ? 'Swap'
-                  : evidence
-                    ? (label || evidence.role === 'Swap counterparty'
-                        ? evidence.protocol + ' · '
-                        : '') +
-                      evidence.role +
-                      (!label && evidence.role !== 'Swap counterparty'
-                        ? ' · ' + short(address)
-                        : '')
-                    : (role ??
-                      (endpointSignal?.kind === 'multisig' ? 'Multisig' : endpointSignal?.label)),
+                : action?.poolSwap
+                  ? (poolLabels.get(action.id) ?? short(action.poolSwap.pool))
+                  : action?.swap
+                    ? 'Swap'
+                    : evidence
+                      ? (label || evidence.role === 'Swap counterparty'
+                          ? evidence.protocol + ' · '
+                          : '') +
+                        evidence.role +
+                        (!label && evidence.role !== 'Swap counterparty'
+                          ? ' · ' + short(address)
+                          : '')
+                      : (tokenOwners.get(address) ??
+                        role ??
+                        (endpointSignal?.kind === 'multisig' ? 'Multisig' : endpointSignal?.label)),
           warnings: addressWarnings(address, snapshot.addressWarnings),
           incident: incidentAddress(address),
           action: !!action,
           actionKind: action?.kind,
-          instruction: action?.bridge ? 'Destination receipt unverified' : action?.instruction,
+          instruction: action?.bridge
+            ? 'Destination receipt unverified'
+            : action?.poolSwap
+              ? undefined
+              : action?.instruction,
+          poolOutput: action?.poolSwap?.output,
           group: snapshot.view.showGroups
             ? snapshot.groups.find((g) => g.addresses.includes(address))
             : undefined,
@@ -990,7 +1013,8 @@ function Canvas({
       snapshot.transactions.map((tx) => [tx.signature, transactionServices(snapshot, tx)]),
     );
     const internalGroups = new Set<string>();
-    const pinned = new Set([...(snapshot.view.focusEvents ?? []), ...pathSteps.keys()]);
+    const market = new Set(snapshot.view.marketEvents);
+    const pinned = new Set([...(snapshot.view.focusEvents ?? []), ...market, ...pathSteps.keys()]);
     const addEdge = (e: Event, source: string, target: string, label?: string) => {
       if (openGroup) {
         if (!openGroup.members.includes(source) || !openGroup.members.includes(target)) return;
@@ -1058,20 +1082,62 @@ function Canvas({
       });
     };
     if (openGroup) for (const member of openGroup.members) addNode(member);
-    if (snapshot.view.collapseSwaps && !openGroup)
-      for (const a of snapshot.transactions.flatMap((t) => t.actions).filter((a) => a.swap)) {
-        const swap = a.swap!;
-        addNode(a.id, a);
-        for (const id of a.eventIds) collapsed.add(id);
-        for (const id of swap.input) {
-          const e = eventById.get(id)?.event;
-          if (e) addEdge(e, owner(e, 'source'), a.id);
+    if ((snapshot.view.collapseSwaps || market.size) && !openGroup) {
+      const inspected = snapshot.coverage.some((c) => c.afterOutput);
+      const visible = new Set(eventById.keys());
+      for (const tx of snapshot.transactions) {
+        const expanded = market.size > 0 && tx.events.some((e) => market.has(e.id));
+        if (!snapshot.view.collapseSwaps && !expanded) continue;
+        const detail =
+          expanded ||
+          snapshot.transactions.length === 1 ||
+          (inspected && tx.events.some((e) => pinned.has(e.id)));
+        const pools = detail && poolMap(tx, visible);
+        if (pools && (pools.legs.length > 1 || !pools.legs[0].action.swap)) {
+          const steps = new Set(
+            pools.legs.flatMap((l) => [
+              l.input.id,
+              l.output.id,
+              ...l.onward.map((m) => m.event.id),
+              ...l.receipts.map((e) => e.id),
+            ]),
+          );
+          poolSteps.set(tx.signature, steps);
+          for (const b of tx.balances)
+            if (b.owner && b.owner !== b.account)
+              tokenOwners.set(b.account, b.asset.symbol + ' · owner ' + short(b.owner));
+          for (const leg of pools.legs) {
+            poolLabels.set(leg.action.id, pools.labels.get(leg.action.id)!);
+            addNode(leg.action.id, leg.action);
+            legs.set(leg.input.id, { action: leg.action, side: 'input' });
+            legs.set(leg.output.id, { action: leg.action, side: 'output' });
+          }
+          for (const e of tx.events) {
+            if (!visible.has(e.id)) continue;
+            collapsed.add(e.id);
+            addEdge(
+              e,
+              pools.side(e, 'source', owner(e, 'source')),
+              pools.side(e, 'target', owner(e, 'target')),
+            );
+          }
+          continue;
         }
-        for (const id of swap.output) {
-          const e = eventById.get(id)?.event;
-          if (e) addEdge(e, a.id, owner(e, 'target'));
+        for (const a of tx.actions.filter((a) => a.swap)) {
+          const swap = a.swap!;
+          addNode(a.id, a);
+          for (const id of a.eventIds) collapsed.add(id);
+          for (const id of swap.input) {
+            const e = eventById.get(id)?.event;
+            if (e) addEdge(e, owner(e, 'source'), a.id);
+          }
+          for (const id of swap.output) {
+            const e = eventById.get(id)?.event;
+            if (e) addEdge(e, a.id, owner(e, 'target'));
+          }
         }
       }
+    }
     const visibleTransactions = new Set(events.map((e) => e.signature));
     const isolatedBridges = new Set<string>();
     for (const a of snapshot.transactions
@@ -1126,7 +1192,7 @@ function Canvas({
       }
       isolatedBridges.clear();
     }
-    return { map, edges, routes, endpoints, isolatedBridges, internalGroups };
+    return { map, edges, routes, endpoints, isolatedBridges, internalGroups, poolSteps };
   }, [
     focus,
     signals,
@@ -1159,6 +1225,8 @@ function Canvas({
     (pathSteps.size || topology.routes.size > 14),
   );
   const reading = hasReader && !overview;
+  const inPath = navigable.path.includes(step);
+  const marketSteps = !inPath && active ? topology.poolSteps.get(active.signature) : undefined;
   const pageSize = 160;
   const pageKeys = useMemo(() => {
     if (
@@ -1184,7 +1252,6 @@ function Canvas({
   const pageCount = pageKeys ? Math.ceil(pageKeys.length / pageSize) : 1;
   const page = Math.min(contextPage, pageCount - 1);
   const compact = compactDock !== undefined;
-  const inPath = navigable.path.includes(step);
   const sequence = inPath ? navigable.path : navigable.all;
   const cursor = Math.max(0, sequence.indexOf(step));
   const lastPath = useRef(snapshot.view.connectionPath?.join('|') ?? '');
@@ -1251,8 +1318,17 @@ function Canvas({
         if (ends.source !== ends.target) visible.add(ends.source + '>' + ends.target);
       };
       include(currentEnds);
+      if (marketSteps?.has(active.id)) {
+        for (const id of marketSteps) {
+          const ends = topology.endpoints.get(id);
+          if (ends) include(ends);
+        }
+      }
       const walletOverview = !inPath && snapshot.view.walletAddress && !snapshot.rootEventId;
-      if (walletOverview || !compact || currentEnds.source === currentEnds.target) {
+      if (
+        !marketSteps?.has(active.id) &&
+        (walletOverview || !compact || currentEnds.source === currentEnds.target)
+      ) {
         const radius = walletOverview && !compact ? 5 : 1;
         for (const index of sequence.slice(Math.max(0, cursor - radius), cursor + radius + 1)) {
           const other = events[index] && topology.endpoints.get(events[index].id);
@@ -1507,7 +1583,7 @@ function Canvas({
               : undefined,
           active: selectedRoute
             ? [selectedRoute.source, selectedRoute.target].includes(n.id)
-            : reading && ends
+            : (reading || marketSteps?.has(active?.id ?? '')) && ends
               ? n.id === ends.source || n.id === ends.target
               : focus
                 ? [focus.source, focus.target].includes(n.id)
@@ -1550,7 +1626,10 @@ function Canvas({
     [projection.nodes],
   );
   const routeSummaries = useMemo(() => {
-    const pins = new Set(snapshot.view.focusEvents);
+    const pins = new Set([
+      ...(snapshot.view.focusEvents ?? []),
+      ...(snapshot.view.marketEvents ?? []),
+    ]);
     return new Map(
       [...projection.routes].map(([key, group]) => {
         const members = group.map((e) => e.data!.event as Event);
@@ -1755,6 +1834,10 @@ function Canvas({
   const frameWidth = useViewportStore((store) => store.width);
   const frameHeight = useViewportStore((store) => store.height);
   const frameMovement = (ends: { source: string; target: string }) => {
+    if (!compact && reading && active && marketSteps?.has(active.id)) {
+      void rf.fitView({ padding: 0.1, maxZoom: 1, minZoom: 0.35, duration: 0 });
+      return;
+    }
     const from = layoutPositions.get(ends.source),
       to = layoutPositions.get(ends.target);
     if (!from && !to) return;
@@ -1965,6 +2048,11 @@ function Canvas({
         if (groups.some((g) => g.id === n.id)) {
           setNodeMenu(n.id);
           return;
+        }
+        const output = 'poolOutput' in n.data ? n.data.poolOutput : undefined;
+        if (output) {
+          const index = events.findIndex((e) => e.id === output);
+          if (index >= 0) onNavigate?.(index);
         }
         onSelect(n.id);
       }}
@@ -2511,7 +2599,9 @@ function Canvas({
             {' · '}
             {edges.some((e) => e.data.chain && !e.data.largest)
               ? snapshot.model + ' chain'
-              : 'No onward link shown'}
+              : largest.pool
+                ? venueName(largest.pool) + ' · Market Replay'
+                : 'No onward link shown'}
           </button>
         )}
       </CompactSlot>

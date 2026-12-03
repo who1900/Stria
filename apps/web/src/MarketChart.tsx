@@ -178,9 +178,15 @@ export function MarketChart({
             {delta > 0 ? '+' : ''}
             {delta.toLocaleString('en-US', { maximumSignificantDigits: 4 })}%
           </strong>{' '}
-          vs previous close
+          vs last recorded close
           <br />
           {price(reference.close)} {quote} · candle closed {utc(reference.time + interval)} UTC
+          {time - reference.time >= 2 * interval && (
+            <p className="mr-warning">
+              No more recent closed candle. This reference is{' '}
+              {Math.floor((time - reference.time - interval) / 60)} min old.
+            </p>
+          )}
         </div>
       ) : (
         <p>No earlier closed candle in this window.</p>

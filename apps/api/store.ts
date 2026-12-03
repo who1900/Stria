@@ -1,5 +1,5 @@
 import { decodeOkxSwap, OKX_ROUTER } from '../../packages/core/okx-swap.js';
-import { decodePoolSwaps, hasRaydium } from '../../packages/core/raydium.js';
+import { decodePoolSwaps, needsPoolSwaps } from '../../packages/core/pool-swaps.js';
 import {
   decodeMovementEvidence,
   needsMovementEvidence,
@@ -59,10 +59,7 @@ async function withVerifiedEvidence(
 // Backfill only the requested swap when inspecting older revisions. Opening a
 // large investigation should not fetch every transaction's raw evidence.
 export async function ensurePoolSwaps(transactions: Snapshot['transactions']) {
-  await withVerifiedEvidence(
-    transactions.filter((tx) => !tx.poolDecoderVersion && hasRaydium(tx)),
-    decodePoolSwaps,
-  );
+  await withVerifiedEvidence(transactions.filter(needsPoolSwaps), decodePoolSwaps);
 }
 
 export async function getTrace(
