@@ -120,7 +120,7 @@ test('Executed pool, vault transfers and explicit fee instructions match mainnet
     ],
     'venue-curve': [
       ['BisonFi', '8FnX3xo2yYw3EUE6w3nQA4GfXGS9wpK6oj3veJpbFzLo', '0.12', '0.13'],
-      ['Pump.fun', 'DTDYqQMFLrYfwg7EpqYEpa4CmDmTWr2pmqU3NQfLt5p1', '0.21', '0.20'],
+      ['Pump.fun', 'DTDYqQMFLrYfwg7EpqYEpa4CmDmTWr2pmqU3NQfLt5p1', '0.21', '0.20', '0.22'],
     ],
   };
   for (const [name, expected] of Object.entries(cases)) {

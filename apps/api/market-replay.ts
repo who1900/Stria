@@ -125,7 +125,8 @@ const cache = new Map<string, { expires: number; result: MarketReplay }>();
 const pending = new Map<string, Promise<MarketReplay>>();
 export async function marketReplay(tx: NormalizedTransaction, actionId: string) {
   const swap = tx.actions.find((a) => a.id === actionId)?.poolSwap;
-  if (tx.failed || !swap) throw problem('No verified pool for this instruction.', 404);
+  if (tx.failed || !swap?.pool)
+    throw problem('No verified trading pool for this instruction.', 404);
   const input = tx.events.find((e) => e.id === swap.input)?.asset.mint;
   const output = tx.events.find((e) => e.id === swap.output)?.asset.mint;
   if (!input || !output || input === output) throw problem('Both swap mints are required.', 422);

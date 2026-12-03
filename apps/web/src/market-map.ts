@@ -38,7 +38,14 @@ export function poolMap(tx: NormalizedTransaction, visible: ReadonlySet<string>)
     target.set(leg.input.id, leg.action);
     labels.set(
       leg.action.id,
-      (legs.length > 1 ? i + 1 + ' · ' : '') + short(leg.action.poolSwap.pool),
+      (legs.length > 1 ? i + 1 + ' · ' : '') +
+        (leg.action.poolSwap.settlement
+          ? { rfq: 'Maker', 'stake-deposit': 'Stake', 'stake-withdraw': 'Unstake' }[
+              leg.action.poolSwap.settlement.kind
+            ] +
+            ' · ' +
+            short(leg.action.poolSwap.settlement.address)
+          : short(leg.action.poolSwap.pool)),
     );
     if (!terminals.has(leg.output.id)) relays.add(leg.output.target);
     for (const hop of leg.onward) {

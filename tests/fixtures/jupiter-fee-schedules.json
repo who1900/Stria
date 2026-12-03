@@ -1,0 +1,249 @@
+{
+  "epoch": {
+    "firstNormalEpoch": 0,
+    "firstNormalSlot": 0,
+    "leaderScheduleSlotOffset": 432000,
+    "slotsPerEpoch": 432000,
+    "warmup": false
+  },
+  "accounts": {
+    "E5fjGoLSK8Bdy8A9sFGYafcFUrMKbbe8atpKKrMxFS5F": {
+      "slot": 477075784,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "older": {
+        "epoch": 1052,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 300
+      },
+      "newer": {
+        "epoch": 1052,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 300
+      }
+    },
+    "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH": {
+      "slot": 477075784,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "older": {
+        "epoch": 722,
+        "maximumFee": 0,
+        "transferFeeBasisPoints": 0
+      },
+      "newer": {
+        "epoch": 722,
+        "maximumFee": 0,
+        "transferFeeBasisPoints": 0
+      }
+    },
+    "476MWyHnzcUc2jAnBxdqVBFZpArT3VGGwPsUHjnjA3GC": {
+      "slot": 477075784,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "older": {
+        "epoch": 1029,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 300
+      },
+      "newer": {
+        "epoch": 1029,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 300
+      }
+    },
+    "D4tECuhQv2GVaNLVnwUNvUPphwtNHoHGJDHa1iCVi7aU": {
+      "slot": 477075784,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "older": {
+        "epoch": 1103,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 100
+      },
+      "newer": {
+        "epoch": 1103,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 100
+      }
+    },
+    "56ysyK7LmKxwtSEfmitpJEi6vv341UcUXRVGYHkfumPT": {
+      "slot": 477075784,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "older": {
+        "epoch": 1104,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 100
+      },
+      "newer": {
+        "epoch": 1104,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 100
+      }
+    },
+    "148fJTrVybPyQqzTxNzfLQq5sxVkMfmV2cLpAyVnNCX3": {
+      "slot": 477075784,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "older": {
+        "epoch": 1041,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 300
+      },
+      "newer": {
+        "epoch": 1041,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 300
+      }
+    },
+    "oPAiAikWTaFj9RYoRFD35ccfwhnMcB3ThgBZRHSkjTZ": {
+      "slot": 477075784,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "older": {
+        "epoch": 987,
+        "maximumFee": "18446744073709551615",
+        "transferFeeBasisPoints": 20
+      },
+      "newer": {
+        "epoch": 987,
+        "maximumFee": "18446744073709551615",
+        "transferFeeBasisPoints": 20
+      }
+    },
+    "HwJyyniKKDRLXxjRSzyLtpvxzqecqrhrbcSbKRm7STNK": {
+      "slot": 477075784,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "older": {
+        "epoch": 1052,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 100
+      },
+      "newer": {
+        "epoch": 1052,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 100
+      }
+    },
+    "6urf983ZvvzXC3pw5PySt2MhZgTWynPwvUZiSbAidjnD": {
+      "slot": 477075784,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "older": {
+        "epoch": 1104,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 100
+      },
+      "newer": {
+        "epoch": 1104,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 100
+      }
+    },
+    "Pre2ce4UVGe12icCHmg8Q1DLg2pYoQ6688ewYB1dnFZ": {
+      "slot": 477075784,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "older": {
+        "epoch": 1095,
+        "maximumFee": "18446744073709551615",
+        "transferFeeBasisPoints": 100
+      },
+      "newer": {
+        "epoch": 1095,
+        "maximumFee": "18446744073709551615",
+        "transferFeeBasisPoints": 100
+      }
+    },
+    "Bmg5a2f4qWkkftSavq9w4fdn1aNkEnKERguLm7bKdyRj": {
+      "slot": 477075784,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "older": {
+        "epoch": 1101,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 100
+      },
+      "newer": {
+        "epoch": 1101,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 100
+      }
+    },
+    "6aPXErchjfESVWejxNu4JWM4xdzCMSwooXtgZDrR4rtR": {
+      "slot": 477075784,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "older": {
+        "epoch": 1103,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 100
+      },
+      "newer": {
+        "epoch": 1103,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 100
+      }
+    },
+    "HcRLc9VDgjLeK154xDawfb1dmVJ98DoSqcwTHGqiDeJR": {
+      "slot": 477075784,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "older": {
+        "epoch": 1025,
+        "maximumFee": "1000000000000000000",
+        "transferFeeBasisPoints": 300
+      },
+      "newer": {
+        "epoch": 1025,
+        "maximumFee": "1000000000000000000",
+        "transferFeeBasisPoints": 300
+      }
+    },
+    "447AQ92GXPmKBConkGutu8W3AVaEvLYiQfMyxGvaMtVr": {
+      "slot": 477075784,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "older": {
+        "epoch": 1045,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 100
+      },
+      "newer": {
+        "epoch": 1045,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 100
+      }
+    },
+    "PreweJYECqtQwBtpxHL171nL2K6umo692gTm7Q3rpgF": {
+      "slot": 477075784,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "older": {
+        "epoch": 1048,
+        "maximumFee": "18446744073709551615",
+        "transferFeeBasisPoints": 500
+      },
+      "newer": {
+        "epoch": 1050,
+        "maximumFee": "18446744073709551615",
+        "transferFeeBasisPoints": 100
+      }
+    },
+    "8YVwnrqKTCgo6Fzy5YEVby6DEj3Dx2GhDeE8SfHDyTd9": {
+      "slot": 477075784,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "older": {
+        "epoch": 1103,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 100
+      },
+      "newer": {
+        "epoch": 1103,
+        "maximumFee": "1000000000000000",
+        "transferFeeBasisPoints": 100
+      }
+    },
+    "Pren1FvFX6J3E4kXhJuCiAD5aDmGEb7qJRncwA8Lkhw": {
+      "slot": 477075786,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "older": {
+        "epoch": 1048,
+        "maximumFee": "18446744073709551615",
+        "transferFeeBasisPoints": 500
+      },
+      "newer": {
+        "epoch": 1050,
+        "maximumFee": "18446744073709551615",
+        "transferFeeBasisPoints": 100
+      }
+    }
+  }
+}

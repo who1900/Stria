@@ -14,12 +14,17 @@ export function marketFocus(tx: NormalizedTransaction) {
   const fees = new Set(legs.flatMap((l) => l.action.poolSwap.fees ?? []));
   const ids = new Set<string>();
   for (const r of routes) {
-    for (const e of [...r.inputs, ...r.receipts]) ids.add(e.id);
+    for (const e of [...r.inputs, ...r.receipts])
+      if (!fees.has(e.id) && !e.target.startsWith('withheld:')) ids.add(e.id);
     for (const leg of r.legs) {
       ids.add(leg.input.id);
       ids.add(leg.output.id);
       for (const hop of leg.onward) if (!fees.has(hop.event.id)) ids.add(hop.event.id);
     }
   }
-  return { ids: [...ids], multiple: legs.length > 1 };
+  return {
+    ids: [...ids],
+    multiple: legs.length > 1,
+    settlement: legs.some((l) => l.action.poolSwap.settlement),
+  };
 }

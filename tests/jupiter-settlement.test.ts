@@ -91,14 +91,18 @@ test('Shared WSOL reserves pay the final wallet directly. A temporary WSOL sourc
   );
 });
 
-test('RFQ and stake operations explain the missing pool without fabricating one', () => {
-  for (const [i, reason] of [
-    [7, /RFQ/],
-    [8, /staking/],
+test('Verified RFQ and staking settlements have receipts and no invented trading pool', () => {
+  for (const [i, kind] of [
+    [7, 'rfq'],
+    [8, 'stake-deposit'],
   ] as const) {
-    const tx = decode(cases[i]);
-    assert.match(nonPoolReasons(tx.actions).join(' '), reason);
-    assert.equal(marketRoutes(tx).length, 0);
+    const tx = decode(cases[i]),
+      [route] = marketRoutes(tx);
+    assert.deepEqual(nonPoolReasons(tx.actions), []);
+    assert.deepEqual(route.warnings, []);
+    assert.ok(route.receipts.length);
+    assert.equal(route.legs[0].action.poolSwap.pool, null);
+    assert.equal(route.legs[0].action.poolSwap.settlement?.kind, kind);
   }
 });
 

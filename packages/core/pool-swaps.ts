@@ -1,5 +1,7 @@
 import { bindAccounts, type Leg, type Layout } from './pool-layout.js';
 import bs58 from 'bs58';
+import { decodeSanctum, isSanctum } from './sanctum.js';
+import { decodeRfq, isRfq } from './rfq.js';
 import { propLayout, propVenues } from './prop-markets.js';
 import { otherLayout, otherVenues } from './other-markets.js';
 import {
@@ -86,11 +88,13 @@ const venues = new Map<string, [string, string]>([
     ['Saber StableSwap', 'saber-hq/stable-swap/blob/master/stable-swap-client/src/instruction.rs'],
   ],
 ]);
-const version = 5;
+const version = 6;
 export const isPoolProgram = (program: string) => venues.has(program);
 export function needsPoolSwaps(tx: NormalizedTransaction) {
   if (tx.failed || (tx.poolDecoderVersion ?? 0) >= version) return false;
-  const relevant = (id: string) => isPoolProgram(id) || isRouterProgram(id);
+  if (tx.warnings.some((w) => w.startsWith('Unexplained SOL delta '))) return true;
+  const relevant = (id: string) =>
+    isPoolProgram(id) || isRouterProgram(id) || isSanctum(id) || isRfq(id);
   return (
     tx.instructionPrograms?.some(relevant) ??
     (tx.actions.some((a) => relevant(a.program)) || tx.balances.some((b) => relevant(b.account)))
@@ -610,6 +614,22 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
         }
       }
     }
+  }
+  decodeSanctum(tx, raw);
+  decodeRfq(tx, raw);
+  for (const a of tx.actions) {
+    const swap = a.poolSwap;
+    if (!swap) continue;
+    const paths = new Set(
+      tx.events.filter((e) => e.id === swap.input || e.id === swap.output).map((e) => e.path),
+    );
+    const fees = tx.events.filter(
+      (e) =>
+        e.kind === 'fee' &&
+        ((a.program === curve && e.actionId === a.id && e.source === swap.pool) ||
+          (e.program === TOKEN22 && e.target.startsWith('withheld:') && paths.has(e.path))),
+    );
+    if (fees.length) swap.fees = [...new Set([...(swap.fees ?? []), ...fees.map((e) => e.id)])];
   }
   tx.poolDecoderVersion = version;
 }

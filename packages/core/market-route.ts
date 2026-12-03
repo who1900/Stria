@@ -27,9 +27,9 @@ export interface MarketRoute {
 
 export function nonPoolReason(program: string) {
   if (program === 'fd3nMFYTQjX1yr5ER8u7tPdHJB7qt8RpDpNtLQX2Br5')
-    return 'Jupiter RFQ settles a quote directly with a market maker. There is no trading pool to chart.';
+    return 'Jupiter RFQ call found. The maker and settlement could not be verified.';
   if (program === 'stkitrT1Uoy18Dk1fTrgPw8W6MVzoCfYoAFT4MLsmhq')
-    return 'Sanctum routes staking operations. Stria cannot verify a trading pool for this step.';
+    return 'Sanctum call found. The staking operation could not be verified.';
 }
 
 export function nonPoolReasons(actions: Action[], path?: string) {
@@ -37,7 +37,12 @@ export function nonPoolReasons(actions: Action[], path?: string) {
     ...new Set(
       actions
         .filter((a) => a.program === JUPITER && (!path || contains(a, path)))
-        .flatMap((a) => Object.values((a.args.marketCalls as Record<string, string>) ?? {}))
+        .flatMap((a) => Object.entries((a.args.marketCalls as Record<string, string>) ?? {}))
+        .filter(
+          ([p, program]) =>
+            !actions.some((a) => a.path === p && a.program === program && a.poolSwap),
+        )
+        .map(([, program]) => program)
         .flatMap((program) => nonPoolReason(program) ?? []),
     ),
   ];
@@ -147,7 +152,13 @@ function routeInputs(route: MarketRoute, events: Event[]) {
   const account = a.sourceTokenAccount ?? a.user_source ?? a.userSourceTokenAccount;
   const debits = events.filter(
     (e) =>
-      (e.kind === 'transfer' || e.kind === 'fee' || e.kind === 'unwrap') &&
+      (e.kind === 'transfer' ||
+        e.kind === 'fee' ||
+        e.kind === 'unwrap' ||
+        (e.kind === 'burn' &&
+          legs.some(
+            (l) => l.input.id === e.id && l.action.poolSwap.settlement?.kind === 'stake-withdraw',
+          ))) &&
       e.source !== e.target &&
       BigInt(e.amount) > 0n &&
       contains(router, e.path) &&

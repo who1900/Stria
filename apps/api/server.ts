@@ -31,13 +31,21 @@ import { resolve } from 'node:path';
 import { z } from 'zod';
 import bs58 from 'bs58';
 import { config } from './config.js';
-import { db, migrate, getTrace, getCaseOpening, saveTrace, uid, ensurePoolSwaps } from './store.js';
+import {
+  db,
+  migrate,
+  getTrace as readTrace,
+  getCaseOpening,
+  saveTrace,
+  uid,
+  ensurePoolSwaps as upgradeMarkets,
+} from './store.js';
 import { firstOwnerHistorySlot, Provider, registry } from './provider.js';
 import { marketRoutes } from '../../packages/core/market-route.js';
 import { historyAddress, marketFocus } from '../../packages/core/market-focus.js';
 import { boss, startQueue } from './queue.js';
 import { calculate, coordination } from '../../packages/core/trace.js';
-import { normalize } from '../../packages/core/normalize.js';
+import { normalize, applyTransferFees } from '../../packages/core/normalize.js';
 import { evidenceHash } from '../../packages/core/evidence.js';
 import { parseSearch } from '../../packages/core/search.js';
 import { modelAllocations } from '../../packages/core/incidents.js';
@@ -50,6 +58,38 @@ import {
   type Model,
   type Snapshot,
 } from '../../packages/core/types.js';
+import { needsPoolSwaps } from '../../packages/core/pool-swaps.js';
+import { alignWithheldOrigin } from '../../packages/core/transfer-fees.js';
+async function ensurePoolSwaps(transactions: Snapshot['transactions']) {
+  await upgradeMarkets(transactions);
+  await new Provider(12).transferFees(transactions);
+}
+// Keep opening, tracing, saving and evidence export on the same decoded amounts.
+// Large maps only need the visible route and the selected origin upgraded here.
+// Other historical transactions are still decoded on demand in the inspector.
+async function getTrace(...args: Parameters<typeof readTrace>) {
+  const s = await readTrace(...args);
+  const ids = new Set([
+    s.rootEventId,
+    ...(s.view.focusEvents ?? []),
+    ...(s.view.marketEvents ?? []),
+  ]);
+  const visible =
+    s.transactions.length === 1
+      ? s.transactions
+      : s.transactions.filter((t) => t.events.some((e) => ids.has(e.id)));
+  const old = visible.filter(needsPoolSwaps);
+  if (old.length) {
+    await ensurePoolSwaps(old);
+    alignWithheldOrigin(s, old);
+  }
+  return s;
+}
+const feeRate = z.object({
+  epoch: z.number().int().nonnegative(),
+  maximumFee: z.string().regex(/^\d{1,20}$/),
+  transferFeeBasisPoints: z.number().int().min(0).max(10000),
+});
 const app = Fastify({
   trustProxy: process.env.STRIA_TRUSTED_PROXY || false,
   logger: {
@@ -364,16 +404,6 @@ async function sendJournal(
     'saved',
   );
   if (offset > transactions.length) throw fail('Journal offset exceeds the saved revision', 416);
-  // Upgrade the visible swap map from hash-checked evidence. Large wallet journals
-  // still decode historical instructions only when the inspector opens them.
-  if (transactions.length === 1) await ensurePoolSwaps(transactions);
-  else if (metadata.view.marketEvents?.length || metadata.coverage.some((c) => c.afterOutput)) {
-    const focused = new Set([
-      ...(metadata.view.focusEvents ?? []),
-      ...(metadata.view.marketEvents ?? []),
-    ]);
-    await ensurePoolSwaps(transactions.filter((t) => t.events.some((e) => focused.has(e.id))));
-  }
   function* records() {
     yield JSON.stringify({ metadata, total: transactions.length, offset }) + '\n';
     for (let i = offset; i < transactions.length; i += 64) {
@@ -553,13 +583,17 @@ async function newTrace(
   Object.assign(s, imported);
   if (!imported && !walletAddress && transactions.length === 1) {
     const focus = marketFocus(transactions[0]);
-    if (focus?.multiple) s.view = { ...s.view, groupOwners: false, focusEvents: focus.ids };
+    if (focus?.multiple || focus?.settlement)
+      s.view = { ...s.view, groupOwners: false, focusEvents: focus.ids };
   }
   if (s.rootEventId && !transactions.some((t) => t.events.some((e) => e.id === s.rootEventId)))
     throw fail('Imported origin does not match the normalized evidence');
   s.calculationVersion = calculationVersion;
   s.prices = imported?.prices ?? (await provider.priceEvidence(transactions));
-  if (imported) calculate(s);
+  if (imported) {
+    alignWithheldOrigin(s, transactions);
+    calculate(s);
+  }
   s.groups = coordination(s);
   return saveTrace(s, s.revision, workspace(req));
 }
@@ -922,7 +956,23 @@ app.post('/api/import', async (req) => {
       snapshot: z
         .object({
           transactions: z
-            .array(z.object({ signature, hash: z.string().regex(/^[a-f0-9]{64}$/) }))
+            .array(
+              z.object({
+                signature,
+                hash: z.string().regex(/^[a-f0-9]{64}$/),
+                transferFeeSchedules: z
+                  .record(
+                    pubkey,
+                    z.object({
+                      slot: z.number().int().nonnegative(),
+                      owner: pubkey,
+                      older: feeRate,
+                      newer: feeRate,
+                    }),
+                  )
+                  .optional(),
+              }),
+            )
             .max(5000)
             .optional(),
           id: z.string().max(150).optional(),
@@ -978,6 +1028,9 @@ app.post('/api/import', async (req) => {
     })
     .parse(req.body);
   const normalized = [];
+  const schedules = new Map(
+    p.snapshot?.transactions?.map((t) => [t.signature, t.transferFeeSchedules]),
+  );
   for (const raw of p.transactions) {
     const sig = (raw.result ?? raw).transaction?.signatures?.[0],
       n = normalize(
@@ -988,6 +1041,8 @@ app.post('/api/import', async (req) => {
         p.parsed.find((r) => r.signature === sig),
       );
     n.warnings.push('Imported response: finalized commitment has not been independently verified');
+    const rates = schedules.get(n.signature);
+    if (rates) applyTransferFees(n, rates);
     normalized.push(n);
     await db.query(
       'INSERT INTO imported_evidence(hash,signature,payload,parsed) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',
@@ -1004,6 +1059,7 @@ app.post('/api/import', async (req) => {
   }
   if (new Set(normalized.map((t) => t.signature)).size !== normalized.length)
     throw fail('Duplicate transaction in import');
+  await new Provider(12).transferFees(normalized);
   const original = p.snapshot;
   if (!original) return newTrace(req, normalized, p.title);
   const {
@@ -1430,7 +1486,7 @@ app.post(
       for (const t of [tx, ...next]) {
         if (t !== tx && !t.actions.some((a) => a.poolSwap || a.swap)) continue;
         const focus = marketFocus(t);
-        if (focus?.multiple) {
+        if (focus?.multiple || focus?.settlement) {
           for (const id of focus.ids) keep.add(id);
           continue;
         }
@@ -1439,6 +1495,7 @@ app.post(
       }
       s.view = { ...s.view, [field]: [...keep] };
     }
+    alignWithheldOrigin(s, s.transactions);
     s.groups = coordination(s);
     return saveTrace(s);
   },
@@ -1704,8 +1761,8 @@ async function marketTransaction(req: FastifyRequest) {
 }
 for (const path of ['/api/traces/:id', '/api/public/:token']) {
   app.get(path + '/market-swaps', marketBudget, async (req) => {
-    const { actions, events, warnings } = await marketTransaction(req);
-    return { actions, events, warnings };
+    const { actions, events, warnings, transferFeeSchedules } = await marketTransaction(req);
+    return { actions, events, warnings, transferFeeSchedules };
   });
   app.get(path + '/market-replay', marketBudget, async (req) => {
     const { actionId } = z.object({ actionId: z.string().min(1).max(300) }).parse(req.query);

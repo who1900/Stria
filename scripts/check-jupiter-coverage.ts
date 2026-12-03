@@ -1,19 +1,20 @@
-// Offline. From repository root run tsx scripts/check-jupiter-coverage.ts CAPTURE_DIR [PREVIOUS_JSON].
+// Offline. From repository root run tsx scripts/check-jupiter-coverage.ts CAPTURE_DIR [PREVIOUS_JSON] [FEE_SCHEDULES_JSON].
 // CAPTURE_DIR contains Jupiter1.json ... Jupiter4.json arrays of jsonParsed mainnet transactions.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import bs58 from 'bs58';
-import { normalize } from '../packages/core/normalize.js';
+import { normalize, applyTransferFees } from '../packages/core/normalize.js';
 import { marketRoutes, type MarketRoute } from '../packages/core/market-route.js';
 import { JUPITER } from '../packages/core/pool-routers.js';
 import { SOL, type Event } from '../packages/core/types.js';
 
-const [dir, previous] = process.argv.slice(2);
+const [dir, previous, feeFile] = process.argv.slice(2);
 assert(dir, 'Expected capture directory and optional previous JSON report');
 const read = (file: string) => JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
 const registry = read('data/registry.json');
+const schedules = feeFile ? read(feeFile).accounts : {};
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 const sample = new Map<string, any>();
 for (let i = 1; i <= 4; i++) {
@@ -117,6 +118,7 @@ const rows = signatures.map((sig) => {
   const raw = sample.get(sig),
     calls = instructions(raw);
   const tx = normalize(raw, registry.programs, registry.tips);
+  applyTransferFees(tx, schedules);
   assert.equal(tx.signature, sig);
   const routes = marketRoutes(tx),
     j = routes.filter((r) => r.router?.program === JUPITER);
@@ -175,6 +177,7 @@ const rows = signatures.map((sig) => {
       path: action.path,
       program: action.program,
       pool: action.poolSwap.pool,
+      settlement: action.poolSwap.settlement,
       inferred: !!action.poolSwap.inferred,
       receipts: receipts.length,
     })),
@@ -194,6 +197,18 @@ const rows = signatures.map((sig) => {
     unreachable,
     warnings,
     unexplained,
+    inferredRefunds: tx.warnings.filter((w) => w.startsWith('Inferred rent refund')),
+    adjustments: tx.events
+      .filter((e) => e.target.startsWith('withheld:') || e.id.includes(':native-'))
+      .map((e) => ({
+        path: e.path,
+        kind: e.kind,
+        amount: e.amount,
+        mint: e.asset.mint,
+        source: e.source,
+        target: e.target,
+        evidence: e.evidence,
+      })),
   };
 });
 
@@ -217,7 +232,17 @@ function compare(file: string) {
 }
 console.log(
   JSON.stringify(
-    { ...stats, signaturesSha256, captureSha256, ...(previous ? compare(previous) : {}), rows },
+    {
+      ...stats,
+      jupiterStages: rows.reduce((n, r) => n + r.venues.length, 0),
+      unexplainedTransactions: rows.filter((r) => r.unexplained.length).length,
+      inferredRefundTransactions: rows.filter((r) => r.inferredRefunds.length).length,
+      feeSchedulesSha256: feeFile ? hash(JSON.stringify(read(feeFile))) : undefined,
+      signaturesSha256,
+      captureSha256,
+      ...(previous ? compare(previous) : {}),
+      rows,
+    },
     null,
     2,
   ),

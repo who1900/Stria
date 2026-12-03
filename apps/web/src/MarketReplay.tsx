@@ -172,7 +172,7 @@ function Proceeds({
   const checked = history[0];
   const complete = history.find((c) => c.status === 'complete');
   return (
-    <section className="mr-proceeds" aria-label="Where the pool output went">
+    <section className="mr-proceeds" aria-label="Where the proceeds went">
       <header>
         <strong>Later payments</strong>
         <a href={'https://solscan.io/account/' + receiver} title={receiver} {...external}>
@@ -268,12 +268,44 @@ function Token({ event, caption }: { event: Event; caption: string }) {
     </div>
   );
 }
-function Execution({ url, tx, leg }: { url: string; tx: NormalizedTransaction; leg: MarketLeg }) {
+function Execution({
+  url,
+  tx,
+  leg,
+  route,
+}: {
+  url: string;
+  tx: NormalizedTransaction;
+  leg: MarketLeg;
+  route: MarketRoute;
+}) {
   const { action: poolAction, input, output } = leg;
   const swap = poolAction.poolSwap;
-  const fees = tx.events.filter((e) => swap.fees?.includes(e.id));
+  const settlement = swap.settlement;
+  const address = swap.pool ?? settlement!.address;
+  const rfq = settlement?.kind === 'rfq';
+  const redeem = settlement?.kind === 'stake-withdraw';
+  const description = rfq
+    ? 'Market maker'
+    : settlement
+      ? 'Stake pool'
+      : poolAction.protocol === 'Pump.fun'
+        ? 'Bonding curve'
+        : isOrderBook(poolAction.program)
+          ? 'Order book'
+          : 'Pool';
+  const fees = tx.events.filter(
+    (e) =>
+      swap.fees?.includes(e.id) ||
+      (rfq &&
+        route.legs.length === 1 &&
+        e.id !== input.id &&
+        route.inputs.includes(e) &&
+        e.source === input.source &&
+        e.asset.id === input.asset.id),
+  );
   const { data, problem } = useRecord<Series>(
-    tx.time != null ? url : undefined,
+    tx.time != null && swap.pool ? url : undefined,
     tx.hash + '/' + poolAction.id + '/' + swap.pool,
   );
   if (!input || !output || BigInt(input.amount) <= 0n || BigInt(output.amount) <= 0n)
@@ -291,18 +323,25 @@ function Execution({ url, tx, leg }: { url: string; tx: NormalizedTransaction; l
   return (
     <>
       <div className="mr-pair">
-        <Token caption="Into pool" event={input} />
+        <Token
+          caption={rfq ? 'Paid to maker' : redeem ? 'Burned' : settlement ? 'Staked' : 'Into pool'}
+          event={input}
+        />
         <ArrowRight size={15} />
-        <Token caption="Out of pool" event={output} />
+        <Token
+          caption={
+            settlement
+              ? 'Received'
+              : fees.some((e) => e.path === output.path && e.target.startsWith('withheld:'))
+                ? 'Received after withholding'
+                : 'Out of pool'
+          }
+          event={output}
+        />
       </div>
       <div className="mr-venue">
         <strong>
-          {venueName(poolAction)} ·{' '}
-          {poolAction.protocol === 'Pump.fun'
-            ? 'Bonding curve'
-            : isOrderBook(poolAction.program)
-              ? 'Order book'
-              : 'Pool'}
+          {venueName(poolAction)} · {description}
         </strong>
         <a {...external} href={'https://solscan.io/tx/' + tx.signature} title={tx.signature}>
           Instruction {poolAction.path} ↗
@@ -311,13 +350,23 @@ function Execution({ url, tx, leg }: { url: string; tx: NormalizedTransaction; l
       <a
         className="mr-pool"
         {...external}
-        href={'https://solscan.io/account/' + swap.pool}
-        aria-label={'Pool ' + swap.pool}
+        href={'https://solscan.io/account/' + address}
+        aria-label={(settlement ? description : 'Pool') + ' ' + address}
       >
-        <span>{swap.pool}</span>
+        <span>{address}</span>
         <ExternalLink size={13} />
       </a>
-      {fees.length > 0 && <FeeBreakdown fees={fees} input={input} output={output} />}
+      {settlement?.retained && (
+        <small>
+          Retained by the router · {amount(output, settlement.retained.amount)} in{' '}
+          <a {...external} href={'https://solscan.io/account/' + settlement.retained.account}>
+            {short(settlement.retained.account)} ↗
+          </a>
+        </small>
+      )}
+      {fees.length > 0 && (
+        <FeeBreakdown fees={fees} input={input} output={output} settlement={settlement?.kind} />
+      )}
       {matches && tx.time != null ? (
         <MarketChart
           market={data}
@@ -329,10 +378,20 @@ function Execution({ url, tx, leg }: { url: string; tx: NormalizedTransaction; l
       ) : (
         <>
           <div className="mr-rate">
+            {settlement && fees.length > 0 && (
+              <small>{redeem ? 'Per token burned' : rfq ? 'Maker rate' : 'Staking rate'}</small>
+            )}
             <strong>{price(fill)}</strong> {quote.asset.symbol} per {base.asset.symbol}
           </div>
           {tx.time != null && <small>{utc(tx.time)} UTC</small>}
-          {tx.time == null ? (
+          {settlement ? (
+            <p>
+              {rfq
+                ? 'The trader settled directly with the maker.'
+                : 'This rate comes from the staking operation.'}{' '}
+              There is no trading pool chart for this execution.
+            </p>
+          ) : tx.time == null ? (
             <p>Missing block time. Market comparison unavailable.</p>
           ) : (
             problem || (
@@ -349,7 +408,17 @@ function Execution({ url, tx, leg }: { url: string; tx: NormalizedTransaction; l
   );
 }
 
-function FeeBreakdown({ fees, input, output }: { fees: Event[]; input: Event; output: Event }) {
+function FeeBreakdown({
+  fees,
+  input,
+  output,
+  settlement,
+}: {
+  fees: Event[];
+  input: Event;
+  output: Event;
+  settlement?: 'rfq' | 'stake-deposit' | 'stake-withdraw';
+}) {
   const extra = fees
     .filter((e) => e.source === input.source && e.asset.id === input.asset.id)
     .reduce((n, e) => n + BigInt(e.amount), 0n);
@@ -359,22 +428,32 @@ function FeeBreakdown({ fees, input, output }: { fees: Event[]; input: Event; ou
   const paid = BigInt(input.amount) + extra,
     received = BigInt(output.amount) - deducted;
   return (
-    <details className="mr-fees">
+    <details className="mr-fees" open={!!settlement || undefined}>
       <summary>
         {extra > 0n
-          ? 'Paid with separate fees · ' + amount(input, String(paid))
+          ? (settlement === 'rfq' ? 'Total debited · ' : 'Paid with separate fees · ') +
+            amount(input, String(paid))
           : deducted > 0n && received > 0n
             ? 'After separate fees · ' + amount(output, String(received))
-            : 'Separate pool fee transfers'}
+            : fees.some((e) => e.target.startsWith('withheld:'))
+              ? 'Token-2022 withholding'
+              : 'Separate fee transfers'}
       </summary>
-      {fees.map((e) => (
-        <div key={e.id}>
-          {amount(e)} →{' '}
-          <a {...external} href={'https://solscan.io/account/' + e.target} title={e.target}>
-            {short(e.target)} ↗
-          </a>
-        </div>
-      ))}
+      {fees.map((e) =>
+        e.target.startsWith('withheld:') ? (
+          <div key={e.id}>
+            Withheld · {amount(e)}
+            <small>{e.evidence.split(' · ').slice(1).join(' · ')}</small>
+          </div>
+        ) : (
+          <div key={e.id}>
+            {amount(e)} →{' '}
+            <a {...external} href={'https://solscan.io/account/' + e.target} title={e.target}>
+              {short(e.target)} ↗
+            </a>
+          </div>
+        ),
+      )}
       {(extra > 0n || deducted > 0n) && received > 0n && (
         <div>
           Including these debits ·{' '}
@@ -386,8 +465,10 @@ function FeeBreakdown({ fees, input, output }: { fees: Event[]; input: Event; ou
         </div>
       )}
       <small>
-        The chart marks the ratio of the two pool transfers. Separate fees and network costs are
-        excluded.
+        Network costs are excluded.{' '}
+        {fees.some((e) => e.target.startsWith('withheld:'))
+          ? 'Token-2022 withholding stays locked on the destination account. The displayed credit is net.'
+          : ''}
       </small>
     </details>
   );
@@ -402,7 +483,8 @@ function total(events: Event[]) {
 function RouteSummary({ route }: { route: MarketRoute }) {
   const from = total(route.inputs),
     to = total(route.receipts);
-  if (!from || !to || route.legs.length < 2) return null;
+  if (!from || !to || (route.legs.length < 2 && !route.legs[0]?.action.poolSwap.settlement))
+    return null;
   return (
     <div className="mr-total">
       <small>
@@ -439,7 +521,7 @@ function Flow({
   );
   return (
     <section className="mr-flow" aria-label="Movement within transaction">
-      <strong>After this pool</strong>
+      <strong>After this stage</strong>
       <div>
         {amount(leg.output)} → {target(leg.output)}
       </div>
@@ -466,7 +548,7 @@ function Flow({
                 ? 'Unwrapped to SOL'
                 : next
                   ? next.route === route
-                    ? 'Next pool'
+                    ? 'Next stage'
                     : 'Another swap'
                   : route.receipts.some((r) => r.id === e.id)
                     ? 'Route receipt'
@@ -478,7 +560,12 @@ function Flow({
               <button className="link" title="Inspect this transfer" onClick={() => open(e)}>
                 {amount(e)}
               </button>{' '}
-              → {target(e)}
+              →{' '}
+              {e.kind === 'burn'
+                ? 'Burned'
+                : e.target.startsWith('withheld:')
+                  ? 'Withheld on recipient account'
+                  : target(e)}
             </div>
             {next && (
               <button className="link mr-next" onClick={() => pick(next)}>
@@ -523,7 +610,7 @@ export function MarketReplay({
     '?' + new URLSearchParams({ revision: String(s.revision), signature: tx.signature });
   const legacy = needsPoolSwaps(tx);
   const { data, problem } = useRecord<
-    Pick<NormalizedTransaction, 'actions' | 'events' | 'warnings'>
+    Pick<NormalizedTransaction, 'actions' | 'events' | 'warnings' | 'transferFeeSchedules'>
   >(legacy ? prefix + '/market-swaps' + query : undefined);
   const verified = useMemo(() => (data ? { ...tx, ...data } : tx), [tx, data]);
   const journal = useMemo(
@@ -637,12 +724,14 @@ export function MarketReplay({
                   .filter(Boolean),
               ),
             ];
+            const address = a.poolSwap.pool ?? a.poolSwap.settlement.address;
             return (
               <button
                 key={a.id}
                 aria-pressed={item === stage}
-                data-pool-stage={a.poolSwap.pool}
-                title={a.poolSwap.pool}
+                data-execution-stage={address}
+                data-pool-stage={a.poolSwap.pool ?? undefined}
+                title={address}
                 onClick={() => pick(item)}
               >
                 <span>{i + 1}</span>
@@ -654,7 +743,7 @@ export function MarketReplay({
                   </small>
                 </span>
                 <span>
-                  {short(a.poolSwap.pool, 4)}
+                  {short(address, 4)}
                   {next.length > 0 && (
                     <small>
                       To {next.length === 1 ? 'stage' : 'stages'} {next.join(', ')}
@@ -677,6 +766,15 @@ export function MarketReplay({
           {w}
         </p>
       ))}
+      {verified.warnings
+        .filter((w) =>
+          /^(Inferred rent refund|Trace origin adjusted|Token-2022 fee schedules)/.test(w),
+        )
+        .map((w) => (
+          <p key={w} className="mr-warning">
+            {w}
+          </p>
+        ))}
       {verified.warnings.some((w) => w.startsWith('Unexplained ')) && (
         <details className="mr-warning">
           <summary>Some balance changes in this transaction remain unexplained</summary>
@@ -690,6 +788,7 @@ export function MarketReplay({
         </details>
       )}
       <Execution
+        route={route}
         key={leg.action.id}
         tx={verified}
         leg={leg}

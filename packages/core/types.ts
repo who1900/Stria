@@ -83,17 +83,34 @@ export interface Action {
     message?: string;
   };
   swap?: { input: string[]; output: string[]; owner: string };
-  /** One executed venue leg. The outer router may own the accounting boundary in swap. */
+  /** One executed venue leg. A quote maker or staking account has no DEX pool chart. */
   poolSwap?: {
-    pool: string;
     input: string;
     output: string;
     fees?: string[];
     hostRebate?: string;
     inferred?: boolean;
-  };
+  } & (
+    | { pool: string; settlement?: never }
+    | {
+        pool: null;
+        settlement: {
+          kind: 'rfq' | 'stake-deposit' | 'stake-withdraw';
+          address: string;
+          retained?: { amount: string; account: string };
+        };
+      }
+  );
 }
+export type TransferFeeRate = { epoch: number; maximumFee: string; transferFeeBasisPoints: number };
+export type TransferFeeSchedule = {
+  slot: number;
+  owner: string;
+  older: TransferFeeRate;
+  newer: TransferFeeRate;
+};
 export interface NormalizedTransaction {
+  transferFeeSchedules?: Record<string, TransferFeeSchedule>;
   poolDecoderVersion?: number;
   movementDecoderVersion?: number;
   initializedMints?: string[];

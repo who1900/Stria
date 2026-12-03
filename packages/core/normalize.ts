@@ -1,4 +1,6 @@
 import { settleNative } from './native-settlement.js';
+import { decodeNativeAdjustments } from './native-adjustments.js';
+import { splitWithheld } from './transfer-fees.js';
 import { decodeOkxSwap } from './okx-swap.js';
 import { decodePoolSwaps, fixedPoolAction } from './pool-swaps.js';
 import { decodeMovementEvidence } from './movement-evidence.js';
@@ -549,6 +551,7 @@ export function normalize(
     }
   }
   settleNative(tx, instructions);
+  decodeNativeAdjustments(tx, raw);
   sortEvents(tx);
   for (const a of tx.actions) {
     a.eventIds = tx.events.filter((e) => e.actionId === a.id).map((e) => e.id);
@@ -650,13 +653,23 @@ function reconcile(tx: NormalizedTransaction) {
       tx.warnings.push(`Unexplained ${b.asset.symbol} delta ${residual} on ${b.account}`);
   }
 }
+function recheck(tx: NormalizedTransaction) {
+  sortEvents(tx);
+  tx.warnings = tx.warnings.filter((w) => !/^Unexplained .+ delta -?\d+ on /.test(w));
+  reconcile(tx);
+}
+export function applyTransferFees(
+  tx: NormalizedTransaction,
+  schedules: NonNullable<NormalizedTransaction['transferFeeSchedules']>,
+) {
+  if (splitWithheld(tx, schedules)) recheck(tx);
+}
 // Saved snapshots keep their event identifiers and are upgraded only against
 // their original, hash-checked evidence.
 export function upgradePoolSwaps(tx: NormalizedTransaction, raw: any) {
-  if (settleNative(tx, instructionRows(raw))) {
-    sortEvents(tx);
-    tx.warnings = tx.warnings.filter((w) => !/^Unexplained .+ delta -?\d+ on /.test(w));
-    reconcile(tx);
+  const settled = settleNative(tx, instructionRows(raw));
+  if (decodeNativeAdjustments(tx, raw) || settled) {
+    recheck(tx);
   }
   decodePoolSwaps(tx, raw);
 }

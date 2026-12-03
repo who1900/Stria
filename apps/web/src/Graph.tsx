@@ -969,7 +969,8 @@ function Canvas({
               : action?.bridge
                 ? 'Solana → ' + bridgeDestination(action).name
                 : action?.poolSwap
-                  ? (poolLabels.get(action.id) ?? short(action.poolSwap.pool))
+                  ? (poolLabels.get(action.id) ??
+                    short(action.poolSwap.pool ?? action.poolSwap.settlement.address))
                   : action?.swap
                     ? 'Swap'
                     : evidence

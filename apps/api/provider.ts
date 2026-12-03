@@ -2,7 +2,9 @@ import JSONBig from 'json-bigint';
 import { readFile } from 'node:fs/promises';
 import { config } from './config.js';
 import { db } from './store.js';
-import { normalize } from '../../packages/core/normalize.js';
+import { normalize, applyTransferFees } from '../../packages/core/normalize.js';
+import { feeCandidates } from '../../packages/core/transfer-fees.js';
+import type { TransferFeeSchedule } from '../../packages/core/types.js';
 import type { ProgramSpec } from '../../packages/core/idl.js';
 import type { Coverage, NormalizedTransaction, Price } from '../../packages/core/types.js';
 const json = JSONBig({ storeAsString: true });
@@ -103,7 +105,52 @@ export class Provider {
     }
     await this.cache(raw, source);
     const parsed = await this.parsed([signature]);
-    return normalize(raw, registry.programs, registry.tips, source, parsed.get(signature));
+    const tx = normalize(raw, registry.programs, registry.tips, source, parsed.get(signature));
+    await this.transferFees([tx]);
+    return tx;
+  }
+  // Ordinary Token-2022 transferChecked omits the withheld amount. Fetch only
+  // mints with unmatched credits, in the same RPC budget as the history page.
+  async transferFees(transactions: NormalizedTransaction[]) {
+    const pending = transactions.filter((t) => feeCandidates(t).length);
+    const mints = [...new Set(pending.flatMap(feeCandidates))];
+    const schedules: Record<string, TransferFeeSchedule> = {};
+    let unavailable = false;
+    for (let i = 0; i < mints.length; i += 100) {
+      const batch = mints.slice(i, i + 100);
+      try {
+        const result = await this.rpc('getMultipleAccounts', [
+          batch,
+          { encoding: 'jsonParsed', commitment: 'finalized' },
+        ]);
+        batch.forEach((mint, index) => {
+          const account = result.value[index],
+            data = account?.data?.parsed;
+          const state =
+            data?.type === 'mint' &&
+            data.info.extensions?.find((x: any) => x.extension === 'transferFeeConfig')?.state;
+          if (state)
+            schedules[mint] = {
+              slot: result.context.slot,
+              owner: account.owner,
+              older: state.olderTransferFee,
+              newer: state.newerTransferFee,
+            };
+        });
+      } catch (error) {
+        if ((error as Error).message === 'Cancelled') throw error;
+        // Preserve the original discrepancy. A missing schedule never proves a zero fee.
+        unavailable = true;
+        break;
+      }
+    }
+    const warning =
+      'Token-2022 fee schedules could not be loaded. Unmatched credits remain unresolved.';
+    for (const tx of pending) {
+      applyTransferFees(tx, schedules);
+      tx.warnings = tx.warnings.filter((w) => w !== warning);
+      if (unavailable && feeCandidates(tx).length) tx.warnings.push(warning);
+    }
   }
   async parsed(signatures: string[]): Promise<Map<string, any>> {
     const out = new Map<string, any>();
@@ -244,6 +291,7 @@ export class Provider {
           ),
         );
       }
+      await this.transferFees(transactions.filter((t) => !existing?.has(t.signature)));
       next = response.paginationToken ?? undefined;
       complete = !next && fromSlot >= firstOwnerHistorySlot;
       reason = next
