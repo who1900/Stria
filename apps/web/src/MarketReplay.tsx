@@ -10,8 +10,10 @@ import {
   type Snapshot,
 } from '../../../packages/core/types';
 import { needsPoolSwaps } from '../../../packages/core/pool-swaps';
+import { isOrderBook } from '../../../packages/core/other-markets';
 import {
   marketRoutes,
+  nonPoolReasons,
   type MarketLeg,
   type MarketRoute,
 } from '../../../packages/core/market-route';
@@ -295,7 +297,12 @@ function Execution({ url, tx, leg }: { url: string; tx: NormalizedTransaction; l
       </div>
       <div className="mr-venue">
         <strong>
-          {venueName(poolAction)} · {poolAction.protocol === 'Pump.fun' ? 'Bonding curve' : 'Pool'}
+          {venueName(poolAction)} ·{' '}
+          {poolAction.protocol === 'Pump.fun'
+            ? 'Bonding curve'
+            : isOrderBook(poolAction.program)
+              ? 'Order book'
+              : 'Pool'}
         </strong>
         <a {...external} href={'https://solscan.io/tx/' + tx.signature} title={tx.signature}>
           Instruction {poolAction.path} ↗
@@ -404,6 +411,12 @@ function RouteSummary({ route }: { route: MarketRoute }) {
       <strong>
         {from} → {to}
       </strong>
+      {route.circularSettlement && (
+        <small>
+          Round trip · Both transfers settled on the same trader account. One declared Jupiter
+          account was unused. The ending balance confirms the difference.
+        </small>
+      )}
     </div>
   );
 }
@@ -509,19 +522,26 @@ export function MarketReplay({
   const query =
     '?' + new URLSearchParams({ revision: String(s.revision), signature: tx.signature });
   const legacy = needsPoolSwaps(tx);
-  const { data, problem } = useRecord<{ actions: Action[] }>(
-    legacy ? prefix + '/market-swaps' + query : undefined,
+  const { data, problem } = useRecord<
+    Pick<NormalizedTransaction, 'actions' | 'events' | 'warnings'>
+  >(legacy ? prefix + '/market-swaps' + query : undefined);
+  const verified = useMemo(() => (data ? { ...tx, ...data } : tx), [tx, data]);
+  const journal = useMemo(
+    () =>
+      verified === tx
+        ? s
+        : {
+            ...s,
+            transactions: s.transactions.map((t) => (t.signature === tx.signature ? verified : t)),
+          },
+    [s, tx, verified],
   );
   const stages = useMemo(
-    () =>
-      marketRoutes(data ? { ...tx, actions: data.actions } : tx).flatMap((route) =>
-        route.legs.map((leg) => ({ route, leg })),
-      ),
-    [tx, data],
+    () => marketRoutes(verified).flatMap((route) => route.legs.map((leg) => ({ route, leg }))),
+    [verified],
   );
   const [chosen, setChosen] = useState('');
   const top = useRef<HTMLElement>(null);
-  if (tx.failed) return null;
   const matched =
     stages.find(({ leg }) => leg.action.id === action?.id && !selected) ??
     stages.find(
@@ -538,8 +558,23 @@ export function MarketReplay({
     stages.find(({ route }) => route.inputs.some((e) => e.id === selected?.id)) ??
     stages.find(({ route }) => route.router?.id !== undefined && route.router.id === action?.id) ??
     stages.find(({ leg }) => leg.action.path === action?.path && action?.kind === 'swap');
-  if (!matched) {
+  const stage = matched && (stages.find((s) => s.leg.action.id === chosen) ?? matched);
+  const output = stage?.leg.output.id;
+  useEffect(() => {
+    if (!output) return;
+    // Navigation belongs to this browser entry. Selecting a pool must not edit the case.
+    const marketStage = { caseId: s.id, signature: tx.signature, output };
+    history.replaceState({ ...history.state, marketStage }, '');
+    return () => {
+      if (history.state?.marketStage?.output === output)
+        history.replaceState({ ...history.state, marketStage: undefined }, '');
+    };
+  }, [s.id, tx.signature, output]);
+  if (tx.failed) return null;
+  if (!stage) {
     if (legacy && !data) return problem || <small>Checking pool instructions…</small>;
+    const reasons = nonPoolReasons(verified.actions, selected?.path ?? action?.path);
+    if (reasons.length) return <p className="fine-print">Market Replay · {reasons.join(' ')}</p>;
     if (action?.kind !== 'swap') return null;
     return (
       <p className="fine-print">
@@ -547,7 +582,6 @@ export function MarketReplay({
       </p>
     );
   }
-  const stage = stages.find((s) => s.leg.action.id === chosen) ?? matched;
   const { route, leg } = stage;
   const pick = (next: Stage) => {
     setChosen(next.leg.action.id);
@@ -582,10 +616,9 @@ export function MarketReplay({
           className="secondary full"
           disabled={disabled}
           onClick={() => {
-            const verified = data ? { ...tx, actions: data.actions } : tx;
             mapRoute(
               verified,
-              marketFocus(verified)?.ids ?? tx.events.map((e) => e.id),
+              marketFocus(verified)?.ids ?? verified.events.map((e) => e.id),
               leg.output,
             );
           }}
@@ -617,6 +650,7 @@ export function MarketReplay({
                   <strong>{venueName(a)}</strong>
                   <small>
                     {input.asset.symbol} → {output.asset.symbol}
+                    {a.poolSwap.inferred ? ' · Inferred' : ''}
                   </small>
                 </span>
                 <span>
@@ -643,9 +677,21 @@ export function MarketReplay({
           {w}
         </p>
       ))}
+      {verified.warnings.some((w) => w.startsWith('Unexplained ')) && (
+        <details className="mr-warning">
+          <summary>Some balance changes in this transaction remain unexplained</summary>
+          {verified.warnings
+            .filter((w) => w.startsWith('Unexplained '))
+            .map((w, i) => (
+              <p key={i} style={{ overflowWrap: 'anywhere' }}>
+                {w} (raw units)
+              </p>
+            ))}
+        </details>
+      )}
       <Execution
         key={leg.action.id}
-        tx={tx}
+        tx={verified}
         leg={leg}
         url={prefix + '/market-replay' + query + '&actionId=' + encodeURIComponent(leg.action.id)}
       />
@@ -659,7 +705,7 @@ export function MarketReplay({
       {receipts.map((output) => (
         <Proceeds
           key={output.id}
-          s={s}
+          s={journal}
           output={output}
           open={open}
           follow={follow}

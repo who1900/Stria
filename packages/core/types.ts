@@ -84,7 +84,14 @@ export interface Action {
   };
   swap?: { input: string[]; output: string[]; owner: string };
   /** One executed venue leg. The outer router may own the accounting boundary in swap. */
-  poolSwap?: { pool: string; input: string; output: string; fees?: string[]; inferred?: boolean };
+  poolSwap?: {
+    pool: string;
+    input: string;
+    output: string;
+    fees?: string[];
+    hostRebate?: string;
+    inferred?: boolean;
+  };
 }
 export interface NormalizedTransaction {
   poolDecoderVersion?: number;

@@ -1703,9 +1703,10 @@ async function marketTransaction(req: FastifyRequest) {
   return tx;
 }
 for (const path of ['/api/traces/:id', '/api/public/:token']) {
-  app.get(path + '/market-swaps', marketBudget, async (req) => ({
-    actions: (await marketTransaction(req)).actions,
-  }));
+  app.get(path + '/market-swaps', marketBudget, async (req) => {
+    const { actions, events, warnings } = await marketTransaction(req);
+    return { actions, events, warnings };
+  });
   app.get(path + '/market-replay', marketBudget, async (req) => {
     const { actionId } = z.object({ actionId: z.string().min(1).max(300) }).parse(req.query);
     return marketReplay(await marketTransaction(req), actionId);

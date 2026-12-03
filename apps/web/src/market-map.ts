@@ -1,4 +1,5 @@
 import { marketRoutes } from '../../../packages/core/market-route';
+import { needsPoolSwaps } from '../../../packages/core/pool-swaps';
 import {
   short,
   type Action,
@@ -55,7 +56,24 @@ export function poolMap(tx: NormalizedTransaction, visible: ReadonlySet<string>)
   return { legs, labels, side };
 }
 
-export function savedExecution(s: Snapshot) {
+type StageBookmark = { caseId: string; signature: string; output: string };
+
+export function savedExecution(s: Snapshot, bookmark?: StageBookmark) {
+  if (bookmark?.caseId === s.id && !s.view.hiddenTransactions?.includes(bookmark.signature)) {
+    const tx = s.transactions.find((t) => t.signature === bookmark.signature);
+    const output = bookmark.output;
+    if (tx?.events.some((e) => e.id === output)) {
+      const action = tx.actions.find((a) => a.poolSwap?.output === output);
+      if (action) return { id: action.id, output };
+      // Older journals resolve their pool instructions lazily from the transfer.
+      if (needsPoolSwaps(tx)) return { id: output, output };
+    }
+  }
+  const action = defaultExecution(s);
+  if (action?.poolSwap) return { id: action.id, output: action.poolSwap.output };
+}
+
+function defaultExecution(s: Snapshot) {
   if (s.rootEventId || s.view.walletAddress) return;
   const receipt = s.coverage.filter((c) => c.afterOutput).at(-1)?.afterOutput;
   if (s.transactions.length !== 1 && (!receipt || !s.view.focusEvents?.includes(receipt))) return;

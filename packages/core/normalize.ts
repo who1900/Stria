@@ -1,3 +1,4 @@
+import { settleNative } from './native-settlement.js';
 import { decodeOkxSwap } from './okx-swap.js';
 import { decodePoolSwaps, fixedPoolAction } from './pool-swaps.js';
 import { decodeMovementEvidence } from './movement-evidence.js';
@@ -114,14 +115,7 @@ export function normalize(
     }),
   );
   tx.balances.push(...tokenBalances.values());
-  const instructions: { ix: any; path: string; top: number; parent?: Action }[] = [];
-  (msg.instructions ?? []).forEach((ix: any, i: number) => {
-    instructions.push({ ix, path: String(i), top: i });
-    for (const [j, inner] of (
-      m.innerInstructions?.find((x: any) => x.index === i)?.instructions ?? []
-    ).entries())
-      instructions.push({ ix: inner, path: `${i}.${j}`, top: i });
-  });
+  const instructions = instructionRows(raw);
   tx.initializedMints = instructions
     .filter(
       ({ ix }) =>
@@ -554,13 +548,8 @@ export function normalize(
       }
     }
   }
-  tx.events.sort((a, b) => {
-    const path = (e: Event) => (e.path === 'fee' ? [-1] : e.path.split('.').map(Number));
-    const x = path(a),
-      y = path(b);
-    return x[0] - y[0] || (x[1] ?? -1) - (y[1] ?? -1) || a.ordinal - b.ordinal;
-  });
-  tx.events.forEach((e, i) => (e.ordinal = i));
+  settleNative(tx, instructions);
+  sortEvents(tx);
   for (const a of tx.actions) {
     a.eventIds = tx.events.filter((e) => e.actionId === a.id).map((e) => e.id);
     if (a.kind === 'swap') {
@@ -604,6 +593,37 @@ export function normalize(
         tx.warnings.push(`${a.protocol}: swap boundary is ambiguous; raw legs retained`);
     }
   }
+  reconcile(tx);
+  decodeOkxSwap(tx, raw);
+  decodePoolSwaps(tx, raw);
+  decodeMovementEvidence(tx, raw);
+  return tx;
+}
+
+function instructionRows(raw: any) {
+  const msg = raw.transaction.message,
+    m = raw.meta;
+  const instructions: { ix: any; path: string; top: number; parent?: Action }[] = [];
+  (msg.instructions ?? []).forEach((ix: any, i: number) => {
+    instructions.push({ ix, path: String(i), top: i });
+    for (const [j, inner] of (
+      m.innerInstructions?.find((x: any) => x.index === i)?.instructions ?? []
+    ).entries())
+      instructions.push({ ix: inner, path: `${i}.${j}`, top: i });
+  });
+
+  return instructions;
+}
+function sortEvents(tx: NormalizedTransaction) {
+  tx.events.sort((a, b) => {
+    const path = (e: Event) => (e.path === 'fee' ? [-1] : e.path.split('.').map(Number));
+    const x = path(a),
+      y = path(b);
+    return x[0] - y[0] || (x[1] ?? -1) - (y[1] ?? -1) || a.ordinal - b.ordinal;
+  });
+  tx.events.forEach((e, i) => (e.ordinal = i));
+}
+function reconcile(tx: NormalizedTransaction) {
   // Reconciliation never invents a counterparty for a residual delta.
   for (const b of tx.balances) {
     let net = 0n;
@@ -629,8 +649,14 @@ export function normalize(
     if (residual !== 0n)
       tx.warnings.push(`Unexplained ${b.asset.symbol} delta ${residual} on ${b.account}`);
   }
-  decodeOkxSwap(tx, raw);
+}
+// Saved snapshots keep their event identifiers and are upgraded only against
+// their original, hash-checked evidence.
+export function upgradePoolSwaps(tx: NormalizedTransaction, raw: any) {
+  if (settleNative(tx, instructionRows(raw))) {
+    sortEvents(tx);
+    tx.warnings = tx.warnings.filter((w) => !/^Unexplained .+ delta -?\d+ on /.test(w));
+    reconcile(tx);
+  }
   decodePoolSwaps(tx, raw);
-  decodeMovementEvidence(tx, raw);
-  return tx;
 }

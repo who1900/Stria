@@ -1,4 +1,7 @@
+import { bindAccounts, type Leg, type Layout } from './pool-layout.js';
 import bs58 from 'bs58';
+import { propLayout, propVenues } from './prop-markets.js';
+import { otherLayout, otherVenues } from './other-markets.js';
 import {
   SYSTEM,
   TOKEN,
@@ -41,6 +44,8 @@ const empirical = new Set([bison, pancake, byreal, goon, quantum, solfi, fusion]
 const saber = 'SSwpkEEcbUqx4vtoEByFjSkhKdCT862DNVb52nZg1UZ';
 const gh = 'https://github.com/';
 const venues = new Map<string, [string, string]>([
+  ...propVenues,
+  ...otherVenues,
   [bison, ['BisonFi', '']],
   [pancake, ['PancakeSwap CLMM', '']],
   [byreal, ['Byreal', '']],
@@ -81,7 +86,7 @@ const venues = new Map<string, [string, string]>([
     ['Saber StableSwap', 'saber-hq/stable-swap/blob/master/stable-swap-client/src/instruction.rs'],
   ],
 ]);
-const version = 4;
+const version = 5;
 export const isPoolProgram = (program: string) => venues.has(program);
 export function needsPoolSwaps(tx: NormalizedTransaction) {
   if (tx.failed || (tx.poolDecoderVersion ?? 0) >= version) return false;
@@ -122,16 +127,6 @@ const tags: Record<string, string> = {
   '9527de9bd37c981a': 'sell_exact_in',
   '5fc8472208090ba6': 'sell_exact_out',
 };
-type Leg = {
-  pool: string;
-  source: string;
-  into: string;
-  out: string;
-  target: string;
-  inputMint?: string;
-  outputMint?: string;
-};
-type Layout = { instruction: string; user: string; legs: Leg[][]; feeTargets?: string[] };
 const ammNames: Record<number, string> = {
   9: 'swap_base_in',
   11: 'swap_base_out',
@@ -144,23 +139,9 @@ const ammNames: Record<number, string> = {
 function layout(program: string, data: string, a: string[]): Layout | undefined {
   const bytes = bs58.decode(data),
     n = a.length;
-  const leg = (
-    pool: number,
-    source: number,
-    into: number,
-    out: number,
-    target: number,
-    im?: number,
-    om?: number,
-  ): Leg => ({
-    pool: a[pool],
-    source: a[source],
-    into: a[into],
-    out: a[out],
-    target: a[target],
-    inputMint: im === undefined ? undefined : (a[im] ?? ''),
-    outputMint: om === undefined ? undefined : (a[om] ?? ''),
-  });
+  if (propVenues.has(program)) return propLayout(program, bytes, a);
+  if (otherVenues.has(program)) return otherLayout(program, bytes, a);
+  const leg = bindAccounts(a);
   const either = (
     pool: number,
     source: number,
@@ -388,7 +369,13 @@ export function fixedPoolAction(
   data: string,
   accounts: string[],
 ) {
-  if (!isPoolProgram(program) || empirical.has(program)) return;
+  if (
+    !isPoolProgram(program) ||
+    empirical.has(program) ||
+    propVenues.has(program) ||
+    otherVenues.has(program)
+  )
+    return;
   const l = layout(program, data, accounts);
   if (!l || !l.user || !l.legs[0][0].pool) return;
   return makeAction(signature, path, program, l);
@@ -399,11 +386,14 @@ function matchLeg(
   events: Event[],
   program: string,
   feeTargets: string[],
+  hostFee?: Event,
 ): Action['poolSwap'] {
   if (!leg.pool || !leg.source || !leg.target || !leg.into || !leg.out || leg.into === leg.out)
     return;
   const inputs = events.filter((e) => e.source === leg.source && e.target === leg.into);
-  const outputs = events.filter((e) => e.source === leg.out && e.target === leg.target);
+  const outputs = events.filter(
+    (e) => e !== hostFee && e.source === leg.out && e.target === leg.target,
+  );
   if (inputs.length !== 1 || outputs.length !== 1) return;
   const [input] = inputs,
     [output] = outputs;
@@ -429,7 +419,36 @@ function matchLeg(
             e.asset.id === output.asset.id)),
     )
     .map((e) => e.id);
-  return { pool: leg.pool, input: input.id, output: output.id, ...(fees.length ? { fees } : {}) };
+  return {
+    pool: leg.pool,
+    input: input.id,
+    output: output.id,
+    ...(fees.length ? { fees } : {}),
+    ...(hostFee && fees.includes(hostFee.id) ? { hostRebate: hostFee.id } : {}),
+  };
+}
+
+// DLMM may pay the host into the very same account as the trader. The Swap
+// event binds the fee to the pair, user and exact amount. Refuse ties.
+function dlmmHostFee(data: string, accounts: string[], events: Event[]) {
+  const bytes = bs58.decode(data);
+  if (
+    bytes.length !== 145 ||
+    Array.from(bytes.slice(0, 16), (b) => b.toString(16).padStart(2, '0')).join('') !==
+      'e445a52e51cb9a1d516ce3becdd00ac4' ||
+    bs58.encode(bytes.slice(16, 48)) !== accounts[0] ||
+    bs58.encode(bytes.slice(48, 80)) !== accounts[10]
+  )
+    return;
+  const amount = new DataView(bytes.buffer, bytes.byteOffset).getBigUint64(137, true);
+  const matches = events.filter(
+    (e) =>
+      e.target === accounts[9] &&
+      (e.source === accounts[2] || e.source === accounts[3]) &&
+      amount > 0n &&
+      BigInt(e.amount) === amount,
+  );
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
@@ -494,9 +513,10 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
         // arbitrary grandchildren (e.g. Token-2022 hooks) qualify as pool transfers.
         if (height === depth + 1)
           inVault =
-            p === damm &&
-            program(nested) === dynamicVault &&
-            [accounts[3], accounts[4]].includes(key(nested.accounts?.[0]));
+            (l.settlement !== undefined && program(nested) === l.settlement) ||
+            (p === damm &&
+              program(nested) === dynamicVault &&
+              [accounts[3], accounts[4]].includes(key(nested.accounts?.[0])));
         if (height !== depth + 1 && !(inVault && height === depth + 2)) continue;
         const e = transfers.get(index + '.' + k);
         if (
@@ -518,10 +538,36 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
         )
       )
         l.feeTargets!.push(accounts.at(-1)!);
+      const hostFee =
+        p === dlmm && accounts[9] !== dlmm
+          ? instructions
+              .slice(j + 1, end)
+              .filter(
+                (child: any) =>
+                  child.stackHeight === depth + 1 &&
+                  program(child) === dlmm &&
+                  child.accounts?.length === 1 &&
+                  key(child.accounts[0]) === accounts[accounts.indexOf(dlmm, 13) - 1] &&
+                  child.data,
+              )
+              .map((child: any) => dlmmHostFee(child.data, accounts, events))
+              .find(Boolean)
+          : undefined;
       const fills = l.legs.map((directions) =>
-        directions.map((leg) => matchLeg(leg, events, p, l.feeTargets ?? [])).filter(Boolean),
+        directions
+          .map((leg) => matchLeg(leg, events, p, l.feeTargets ?? [], hostFee))
+          .filter(Boolean),
       );
       if (fills.some((matches) => matches.length !== 1)) continue;
+      if (l.validate || l.inferred) {
+        const fill = fills[0][0]!;
+        const input = events.find((e) => e.id === fill.input)!;
+        const output = events.find((e) => e.id === fill.output)!;
+        const info = instructions[Number(output.path.split('.')[1])]?.parsed?.info;
+        if (!l.validate?.(input, output, events, info?.authority ?? info?.multisigAuthority))
+          continue;
+        if (l.inferred) fill.inferred = true;
+      }
       if (empirical.has(p)) {
         const bytes = bs58.decode(ix.data);
         const fill = fills[0][0]!;

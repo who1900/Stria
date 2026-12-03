@@ -45,7 +45,15 @@ Run `npx tsx scripts/check-market-route.ts` against the local server on port 431
 
 The inspector follows token accounts and executed instruction order, including shared accounts and nested routes. It shows possible contributions when funds mix. Bounds across payments cannot be summed independently. LIFO, FIFO and Haircut start from the specified full receipt. Separate credits to the same account share the history lookup but have their own estimates. A missing or unmatched pool leaves a gap. Missing CoinGecko candles leave the observed transfers and rate available.
 
-Supported instruction families include Raydium AMM v4, CPMM, CLMM and LaunchLab, Orca Whirlpool and Token Swap, Meteora DLMM, DLMM Pro, DAMM v1/v2 and DBC, PumpSwap, Pump.fun and Saber. Seven more layouts were inferred from on-chain activity and are flagged in the inspector — BisonFi, Byreal, PancakeSwap CLMM, GoonFi V2, SolFi V2, Quantum and DefiTuna Fusion. Support is instruction-specific. Jupiter can route through unrecognized programs. Raw decoded transfers must match the expected accounts. Native SOL uses the WSOL market identifier only for the chart lookup.
+Market Replay recognizes specific instructions across 35 exchange programs, including Manifest and Phoenix order books. The inspector marks 16 programs whose account layouts were inferred from observed trades. The exact market still needs matching instruction accounts and executed transfers. Jupiter RFQ and Sanctum staking operations do not qualify as verified trading pools here. Native SOL uses the WSOL market identifier only for the chart lookup.
+
+Reloading the current browser tab restores the selected transaction and stage without creating a case revision. A separately opened link uses the saved investigation's default selection.
+
+### Recheck Jupiter coverage
+
+Run `npx tsx scripts/check-jupiter-coverage.ts CAPTURE_DIR [PREVIOUS_JSON]` from the repository root. Supply the four original jsonParsed arrays named Jupiter1.json through Jupiter4.json. The comparison checks the capture digest and reports gains and losses by signature. The raw capture stays local.
+
+On the December 3 development sample (SHA-256 `99336a8cb76d09ddaf786367dd762697bececc87feeecce798db6adeb31b1741`), the original criterion improved from 233 to 393 of 400 transactions. It requires a source debit, a reachable receipt from every decoded Jupiter stage and no route warnings. An additional check counts the actual route instructions, compares plan lengths and checks reachability from the inputs. It also passed 393. Four transactions had no Jupiter route, two involved staking and one used RFQ. Among the 393, 127 used only documented layouts and 75 had at least one unexplained transaction balance change. These measurements describe route connectivity on this sample. They do not establish complete accounting, historical chart availability or network-wide coverage.
 
 The server requests [CoinGecko pool OHLCV](https://docs.coingecko.com/reference/pool-ohlcv-contract-address) by exact Solana pool address and checks both mints. It requests up to 30 minutes either side of the swap and preserves missing intervals. The chart is live provider data and availability depends on indexing, retention and rate limits.
 

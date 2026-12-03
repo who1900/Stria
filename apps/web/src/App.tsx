@@ -967,6 +967,7 @@ export function App() {
   } | null>(null);
   const reload = useCallback(
     async (id: string, retry = false) => {
+      const marketStage = history.state?.marketStage;
       openingRequest.current?.abort();
       if (!retry) {
         unfinished.current = null;
@@ -1019,12 +1020,12 @@ export function App() {
         const chosenId = choice?.id;
         const chosenIndex = chosenId ? eventList(snapshot).findIndex((e) => e.id === chosenId) : -1;
         setProgress(1);
-        const reopenSwap = !choice ? savedExecution(snapshot) : undefined;
+        const reopenSwap = !choice ? savedExecution(snapshot, marketStage) : undefined;
         if (reopenSwap) {
           setSaleView({ id: snapshot.id, open: false });
           setPoolView({ id: snapshot.id, open: false });
         }
-        const swapOutput = reopenSwap?.poolSwap?.output;
+        const swapOutput = reopenSwap?.output;
         const start = swapOutput
           ? eventList(snapshot).findIndex((e) => e.id === swapOutput)
           : chosenIndex;
@@ -1469,10 +1470,10 @@ export function App() {
     setDirty(false);
     const transfers = allGraphEvents(next).filter((e) => e.kind === 'transfer');
     const execution = savedExecution(next);
-    if (execution?.poolSwap) {
+    if (execution) {
       setModal('');
       setSelection(execution.id);
-      const output = execution.poolSwap.output;
+      const output = execution.output;
       const index = eventList(next).findIndex((e) => e.id === output);
       setStep(index >= 0 ? index : initialEvidenceStep(next));
       setRevealMovement(index >= 0 ? { id: output } : undefined);

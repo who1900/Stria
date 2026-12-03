@@ -54,6 +54,15 @@ test('Raydium binds the executed pool and exact transfer instructions across AMM
           input: tx.events.find((e) => e.path === input)!.id,
           output: tx.events.find((e) => e.path === output)!.id,
         },
+        ...(name === 'clmm'
+          ? [
+              {
+                pool: '8sjV1AqBFvFuADBCQHhotaRq5DFFYSjjg1jMyVWMqXvZ',
+                input: tx.events.find((e) => e.path === '0.1')!.id,
+                output: tx.events.find((e) => e.path === '0.2')!.id,
+              },
+            ]
+          : []),
         ...(name === 'amm-v2'
           ? []
           : [
@@ -75,7 +84,7 @@ test('A transfer in a sibling invocation cannot complete a pool swap', () => {
   const tx = normalize(raw, registry.programs);
   assert.deepEqual(
     tx.actions.filter((a) => a.poolSwap).map((a) => a.protocol),
-    ['BisonFi'],
+    ['Manifest', 'BisonFi'],
   );
 });
 
@@ -151,9 +160,10 @@ test('A mismatched pool mint or unproven BisonFi vault authority suppresses the 
     if (b.accountIndex === index) delete b.owner;
   }
   const tx = normalize(raw, registry.programs);
-  assert.equal(
-    tx.actions.some((a) => a.poolSwap),
-    false,
+  // The independent Manifest execution remains intact.
+  assert.deepEqual(
+    tx.actions.filter((a) => a.poolSwap).map((a) => [a.protocol, a.path]),
+    [['Manifest', '0.0']],
   );
 });
 

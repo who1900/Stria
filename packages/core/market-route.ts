@@ -22,6 +22,25 @@ export interface MarketRoute {
   inputs: Event[];
   receipts: Event[];
   warnings: string[];
+  circularSettlement?: boolean;
+}
+
+export function nonPoolReason(program: string) {
+  if (program === 'fd3nMFYTQjX1yr5ER8u7tPdHJB7qt8RpDpNtLQX2Br5')
+    return 'Jupiter RFQ settles a quote directly with a market maker. There is no trading pool to chart.';
+  if (program === 'stkitrT1Uoy18Dk1fTrgPw8W6MVzoCfYoAFT4MLsmhq')
+    return 'Sanctum routes staking operations. Stria cannot verify a trading pool for this step.';
+}
+
+export function nonPoolReasons(actions: Action[], path?: string) {
+  return [
+    ...new Set(
+      actions
+        .filter((a) => a.program === JUPITER && (!path || contains(a, path)))
+        .flatMap((a) => Object.values((a.args.marketCalls as Record<string, string>) ?? {}))
+        .flatMap((program) => nonPoolReason(program) ?? []),
+    ),
+  ];
 }
 
 function contains(parent: Action, path: string) {
@@ -102,7 +121,8 @@ function destinations(router: Action, events: Event[]) {
   const account = a.destinationTokenAccount ?? a.user_destination ?? a.userDestinationTokenAccount;
   return events.filter(
     (e) =>
-      e.kind === 'transfer' &&
+      (e.kind === 'transfer' ||
+        (['wrap', 'unwrap'].includes(e.kind) && a.destinationMint === WSOL)) &&
       contains(router, e.path) &&
       (account ? e.target === account : router.swap?.output.includes(e.id)) &&
       (!a.destinationMint || e.asset.mint === a.destinationMint) &&
@@ -127,7 +147,7 @@ function routeInputs(route: MarketRoute, events: Event[]) {
   const account = a.sourceTokenAccount ?? a.user_source ?? a.userSourceTokenAccount;
   const debits = events.filter(
     (e) =>
-      (e.kind === 'transfer' || e.kind === 'fee') &&
+      (e.kind === 'transfer' || e.kind === 'fee' || e.kind === 'unwrap') &&
       e.source !== e.target &&
       BigInt(e.amount) > 0n &&
       contains(router, e.path) &&
@@ -137,6 +157,62 @@ function routeInputs(route: MarketRoute, events: Event[]) {
   );
   if (!account && debits.length !== router.swap?.input.length) return [];
   return new Set(debits.map((e) => key(e.source, e.asset.mint))).size === 1 ? debits : [];
+}
+
+// Some circular Jupiter trades specify an unused boundary account. Accept the
+// actual round trip only if both ends are executed pool transfers, every step
+// connects, the trader owns the account and its full balance change reconciles.
+function closedTrade(tx: NormalizedTransaction, route: MarketRoute, boundary: Event[]) {
+  const { router, legs } = route;
+  if (
+    router?.program !== JUPITER ||
+    router.accounts.programAuthority ||
+    route.warnings.length ||
+    (route.inputs.length && boundary.length) ||
+    router.args.marketPlanSteps !== legs.length ||
+    legs.length < 2
+  )
+    return;
+  const first = legs[0].input,
+    last = legs.at(-1)!.output,
+    account = first.source;
+  const a = router.accounts;
+  if (
+    last.target !== account ||
+    first.asset.id !== last.asset.id ||
+    last.asset.mint !== a.destinationMint ||
+    first.sourceOwner !== a.userTransferAuthority ||
+    last.targetOwner !== a.userTransferAuthority ||
+    (a.sourceTokenAccount !== account && a.destinationTokenAccount !== account)
+  )
+    return;
+  const unused =
+    a.sourceTokenAccount === account ? a.destinationTokenAccount : a.sourceTokenAccount;
+  if (
+    tx.events.some((e) => contains(router, e.path) && (e.source === unused || e.target === unused))
+  )
+    return;
+  if (legs.slice(1).some((leg, i) => !legs[i].onward.some((m) => m.nextActionId === leg.action.id)))
+    return;
+  const balance = tx.balances.find((b) => b.account === account && b.asset.id === first.asset.id);
+  if (
+    !balance ||
+    BigInt(balance.post) - BigInt(balance.pre) !== BigInt(last.amount) - BigInt(first.amount)
+  )
+    return;
+  if (
+    tx.events.some(
+      (e) =>
+        e !== first &&
+        e !== last &&
+        e.asset.id === first.asset.id &&
+        (e.source === account || e.target === account),
+    )
+  )
+    return;
+  route.inputs = [first];
+  boundary.splice(0, boundary.length, last);
+  route.circularSettlement = true;
 }
 
 export function marketRoutes(tx: NormalizedTransaction): MarketRoute[] {
@@ -233,6 +309,11 @@ export function marketRoutes(tx: NormalizedTransaction): MarketRoute[] {
       }
       for (const [path, program] of Object.entries(calls ?? {})) {
         if (route.legs.some((l) => l.action.path === path)) continue;
+        const reason = nonPoolReason(program);
+        if (reason) {
+          route.warnings.push('Instruction ' + path + ' · ' + reason);
+          continue;
+        }
         const known = tx.actions.find((a) => a.path === path && a.program === program)?.protocol;
         route.warnings.push(
           (known ? known + ' · ' : '') +
@@ -243,7 +324,11 @@ export function marketRoutes(tx: NormalizedTransaction): MarketRoute[] {
         );
       }
     }
-    const boundary = router ? destinations(router, events) : [];
+    // A DLMM host rebate can return to the trading account even on a circular
+    // route. Keep that transfer in the fee breakdown, outside swap proceeds.
+    const fees = new Set(route.legs.map((l) => l.action.poolSwap.hostRebate));
+    const boundary = router ? destinations(router, events).filter((e) => !fees.has(e.id)) : [];
+    closedTrade(tx, route, boundary);
     const explicit =
       router &&
       (router.program === JUPITER ||
