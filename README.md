@@ -28,6 +28,18 @@ Chromium and FFmpeg run locally. `npm run setup` installs Chromium under `.stria
 5. Replay, seek, step backward, adjust the camera, move nodes, group owners, collapse swaps, filter assets and amounts, annotate and label addresses with sources. Display filters never alter accounting.
 6. Save immutable revisions or share a pinned read-only revision. A selected connection opens **Selected path report** in Export. Its offline HTML includes the observed payment, all three estimates for the selected path and for all recorded paths from its source, the source signatures, and the calculation journal. The payment report, printable board, evidence bundle and visual exports are also available.
 
+## Market Replay
+
+Open a supported Raydium swap in the inspector. Solana instructions identify the pool and its input and output transfers. **Market Replay** compares the execution rate with the last completed one-minute candle in the preceding 30 minutes. A gap means the reference can be older than one minute. The execution marker and chart use quote tokens per base token. Volume uses the quote token. Price differences alone cannot establish market impact.
+
+The server requests [CoinGecko pool OHLCV](https://docs.coingecko.com/reference/pool-ohlcv-contract-address) by exact Solana pool address and checks both mints. It requests up to 30 minutes either side of the swap and preserves missing intervals. The chart is live provider data and availability depends on indexing, retention and rate limits.
+
+Without a key, the source is CoinGecko's public GeckoTerminal API. For CoinGecko API access set `COINGECKO_API_KEY` and `COINGECKO_API_PLAN=pro` (including Analyst) or `demo` in the server environment and restart the API. Keep the displayed provider attribution and link when sharing charts.
+
+For the hosted release, configure the repository Actions secret `COINGECKO_API_KEY`. Deployment updates the server environment, checks provider access and restores the previous configuration if the release fails. An empty secret leaves the server environment unchanged.
+
+[Try a Raydium WSOL → USDC swap](https://stria.baqbaq.world/?tx=4PgXHFyKvtpNKBf3TqTnjQiAfusji2yZS7FXuwTJbd8WkkLoQm2vp2dQKT1Zf6iMJCXQsJ3ssg39gyiXNwsEAbkA). Start the investigation and choose **Check later transfers**. Each page extends the same map. A page can end inside the payment slot, so check the next page to verify that interval. LIFO, FIFO and Haircut estimate the share of this particular pool output in each subsequent payment. A router or intermediary can receive the pool output.
+
 ## Implementation boundaries
 
 - Accounting uses integer raw amounts and actual token accounts. SOL/WSOL backing is counted once. Unknown movements and missing history make attribution uncertain; reconciliation never invents a counterparty.

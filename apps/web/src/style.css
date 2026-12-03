@@ -775,6 +775,9 @@ b {
   align-items: center;
   justify-content: space-between;
 }
+.inspector-head .inspector-size {
+  display: none;
+}
 .inspector-head h2 {
   font-size: 20px;
   margin-top: 7px;
@@ -3250,6 +3253,23 @@ dialog:has(.fund-outcome) {
     display: flex;
     align-items: center;
     gap: 6px;
+  }
+}
+@media screen and (max-width: 800px) and (min-height: 501px) {
+  .inspector-head .inspector-size {
+    display: inline-flex;
+    margin-left: auto;
+    flex-shrink: 0;
+    width: 44px;
+    height: 44px;
+  }
+  .work-area:has(> .inspector[data-expanded='true']) > :is(.canvas-area, .mobile-map-dock) {
+    display: none;
+  }
+  .work-area > .inspector[data-expanded='true'] {
+    flex: 1;
+    height: auto;
+    max-height: none;
   }
 }
 @media screen and (max-height: 500px) and (max-width: 980px) {

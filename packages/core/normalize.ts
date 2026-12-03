@@ -1,4 +1,5 @@
 import { decodeOkxSwap } from './okx-swap.js';
+import { decodePoolSwaps, raydiumAmm, raydiumAmmAction } from './raydium.js';
 import { decodeMovementEvidence } from './movement-evidence.js';
 import { canonicalSymbol, missingSymbol } from './token-symbol.js';
 import { evidenceHash } from './evidence.js';
@@ -212,39 +213,39 @@ export function normalize(
     const spec = specs.find((s) => s.address === program);
     let action: Action | undefined;
     // Fixed-layout SPL swap instructions predating Anchor. Bind both user token accounts.
-    const saber = program === 'SSwpkEEcbUqx4vtoEByFjSkhKdCT862DNVb52nZg1UZ',
-      ray = program === '675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8';
-    if ((saber || ray) && ix.data) {
-      const bytes = bs58.decode(ix.data),
-        n = accountList.length;
+    if (program === raydiumAmm && ix.data)
+      action = raydiumAmmAction(signature, path, ix.data, accountList);
+    if (program === 'SSwpkEEcbUqx4vtoEByFjSkhKdCT862DNVb52nZg1UZ' && ix.data) {
+      const bytes = bs58.decode(ix.data);
       if (
         bytes.length === 17 &&
-        (saber
-          ? bytes[0] === 1 && n === 9 && accountList[8] === TOKEN
-          : [9, 11].includes(bytes[0]) && [17, 18].includes(n) && accountList[0] === TOKEN)
+        bytes[0] === 1 &&
+        accountList.length === 9 &&
+        accountList[8] === TOKEN
       ) {
         action = {
           id: signature + ':action:' + path,
           path,
           signature,
           program,
-          protocol: saber ? 'Saber StableSwap' : 'Raydium AMM v4',
+          protocol: 'Saber StableSwap',
           kind: 'swap',
-          instruction: saber ? 'swap' : bytes[0] === 9 ? 'swap_base_in' : 'swap_base_out',
+          instruction: 'swap',
           accounts: {
-            user: accountList[saber ? 2 : n - 1],
-            user_source: accountList[saber ? 3 : n - 3],
-            user_destination: accountList[saber ? 6 : n - 2],
+            user: accountList[2],
+            user_source: accountList[3],
+            user_destination: accountList[6],
           },
           args: {},
           eventIds: [],
-          source: saber
-            ? 'https://github.com/saber-hq/stable-swap/blob/master/stable-swap-client/src/instruction.rs'
-            : 'https://github.com/raydium-io/raydium-amm/blob/master/program/src/instruction.rs',
+          source:
+            'https://github.com/saber-hq/stable-swap/blob/master/stable-swap-client/src/instruction.rs',
         };
-        tx.actions.push(action);
-        stack.push({ action, depth });
       }
+    }
+    if (action) {
+      tx.actions.push(action);
+      stack.push({ action, depth });
     }
     if (spec && ix.data) {
       try {
@@ -658,6 +659,7 @@ export function normalize(
       tx.warnings.push(`Unexplained ${b.asset.symbol} delta ${residual} on ${b.account}`);
   }
   decodeOkxSwap(tx, raw);
+  decodePoolSwaps(tx, raw);
   decodeMovementEvidence(tx, raw);
   return tx;
 }

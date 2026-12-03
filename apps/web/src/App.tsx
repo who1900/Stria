@@ -23,6 +23,7 @@ import {
 import { BridgeReceipt } from './BridgeReceipt';
 import { accountLabel, labelRole, bridgeDestination } from '../../../packages/core/entities';
 import { TransferResult, type HistoryControls } from './TransferResult';
+import { MarketReplay } from './MarketReplay';
 import { CurrentPathLine } from './PathAmounts';
 import { resolveConnectionPath } from '../../../packages/core/path-attribution';
 import { initialEvidenceStep } from './path-view';
@@ -45,6 +46,8 @@ import {
   Link2,
   LoaderCircle,
   LocateFixed,
+  Maximize2,
+  Minimize2,
   MessageSquare,
   Moon,
   Play,
@@ -222,6 +225,9 @@ function money(s: Snapshot, e: Event, current = false) {
 const explorer = (signature: string) => `https://solscan.io/tx/${signature}`;
 function Inspector({
   s,
+  shareToken,
+  onPayment,
+  onLoadPayments,
   selection,
   step,
   onSelect,
@@ -236,6 +242,9 @@ function Inspector({
   readonly,
 }: {
   s: Snapshot;
+  shareToken: string | null;
+  onPayment: (event: Event) => void;
+  onLoadPayments?: (event: Event) => void;
   selection: string;
   step: number;
   onSelect: (id: string) => void;
@@ -301,15 +310,17 @@ function Inspector({
     return result.balances.filter((b) => accounts.has(b.account));
   }, [e, action, tx, selection, s.transactions, result]);
   useEffect(() => {
-    if (tx?.signature === selection) setTab('Sources & raw');
+    setTab(tx?.signature === selection ? 'Sources & raw' : 'Overview');
     setRaw(null);
     setRawError('');
   }, [selection]);
   const networkFee = tx?.events.find((event) => event.kind === 'fee' && event.path === 'fee');
   const incident = incidentAddress(selection);
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => setExpanded(false), [selection]);
   const tabs = ['Overview', 'Timeline', 'Sources & raw'];
   return (
-    <aside className="inspector" data-inspected-event={e?.id}>
+    <aside className="inspector" data-expanded={expanded} data-inspected-event={e?.id}>
       <div className="inspector-head">
         <div>
           <span className="eyebrow">INSPECTOR</span>
@@ -327,6 +338,14 @@ function Inspector({
                     : (label?.label ?? 'Account')}
           </h2>
         </div>
+        <button
+          className="icon-button inspector-size"
+          aria-label={expanded ? 'Show map alongside inspector' : 'Expand inspector'}
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {expanded ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
+        </button>
         <IconButton label="Close inspector" onClick={onClose}>
           <X size={18} />
         </IconButton>
@@ -359,9 +378,22 @@ function Inspector({
           </button>
         ))}
       </div>
-      <div className="inspector-scroll">
+      <div className="inspector-scroll" key={selection}>
         {tab === 'Overview' && (
           <>
+            {tx && (
+              <MarketReplay
+                key={selection}
+                s={s}
+                tx={tx}
+                selected={e}
+                action={leg?.action ?? action}
+                shareToken={shareToken}
+                open={onPayment}
+                follow={onLoadPayments}
+                disabled={historyControls.disabled}
+              />
+            )}
             {e ? (
               <>
                 {leg?.action.swap && (
@@ -813,7 +845,7 @@ export function App() {
     [authorized, setAuthorized] = useState(readonly),
     [password, setPassword] = useState('');
   const [s, setS] = useState<Snapshot | null>(null),
-    [query, setQuery] = useState(''),
+    [query, setQuery] = useState(() => new URLSearchParams(location.search).get('tx') ?? ''),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(''),
     [taskStatusError, setTaskStatusError] = useState(''),
@@ -977,10 +1009,34 @@ export function App() {
         const choice = openingChoice.current;
         const chosenId = choice?.id;
         const chosenIndex = chosenId ? eventList(snapshot).findIndex((e) => e.id === chosenId) : -1;
-        setStep(chosenIndex >= 0 ? chosenIndex : initialEvidenceStep(snapshot));
-        setRevealMovement(chosenId && chosenIndex >= 0 ? { id: chosenId } : undefined);
         setProgress(1);
-        setSelection(chosenId && chosenIndex >= 0 && choice.inspect ? chosenId : '');
+        const output = snapshot.coverage.find((c) => c.afterOutput)?.afterOutput;
+        const reopenSwap =
+          !choice &&
+          !snapshot.rootEventId &&
+          !snapshot.view.walletAddress &&
+          (snapshot.transactions.length === 1 ||
+            (output && snapshot.view.focusEvents?.includes(output)))
+            ? snapshot.transactions
+                .flatMap((t) => t.actions)
+                .find(
+                  (a) =>
+                    a.poolSwap &&
+                    (!output || a.poolSwap.output === output) &&
+                    !snapshot.view.hiddenTransactions?.includes(a.signature),
+                )
+            : undefined;
+        const swapOutput =
+          snapshot.transactions.length === 1 ? reopenSwap?.poolSwap?.output : undefined;
+        const start = swapOutput
+          ? eventList(snapshot).findIndex((e) => e.id === swapOutput)
+          : chosenIndex;
+        const reveal = chosenId ?? swapOutput;
+        setStep(start >= 0 ? start : initialEvidenceStep(snapshot));
+        setRevealMovement(reveal && start >= 0 ? { id: reveal } : undefined);
+        setSelection(
+          chosenId && chosenIndex >= 0 && choice.inspect ? chosenId : (reopenSwap?.id ?? ''),
+        );
         setDirty(false);
         if (!shareToken) history.replaceState({}, '', '/?trace=' + id);
         unfinished.current = null;
@@ -1415,7 +1471,18 @@ export function App() {
     setSelection('');
     setDirty(false);
     const transfers = allGraphEvents(next).filter((e) => e.kind === 'transfer');
-    if (poolMovements(next.transactions).length || decodedSales(next.transactions).length)
+    const execution = next.transactions[0]?.actions.find((a) => a.poolSwap);
+    if (execution?.poolSwap) {
+      setModal('');
+      setSelection(execution.id);
+      const output = execution.poolSwap.output;
+      const index = eventList(next).findIndex((e) => e.id === output);
+      setStep(index >= 0 ? index : initialEvidenceStep(next));
+      setRevealMovement(index >= 0 ? { id: output } : undefined);
+      setProgress(1);
+      setSaleView({ id: next.id, open: false });
+      setPoolView({ id: next.id, open: false });
+    } else if (poolMovements(next.transactions).length || decodedSales(next.transactions).length)
       setModal('');
     else if (transfers.length === 1) chooseRoot(transfers[0]);
     else setModal('origin');
@@ -2544,6 +2611,42 @@ export function App() {
                 {selection && (
                   <Inspector
                     s={s}
+                    shareToken={shareToken}
+                    onPayment={(event) => {
+                      const index = events.findIndex((item) => item.id === event.id);
+                      setPlaying(false);
+                      if (index >= 0) {
+                        setStep(index);
+                        setProgress(1);
+                        setRevealMovement({ id: event.id });
+                      } else
+                        setMessage(
+                          'This payment is outside the current map filters. Its evidence is open in the inspector.',
+                        );
+                      setSelection(event.id);
+                    }}
+                    onLoadPayments={
+                      readonly
+                        ? undefined
+                        : (output) =>
+                            void run(async () => {
+                              setPlaying(false);
+                              const saved = dirty ? await save() : s;
+                              const next = await post<Snapshot>(
+                                '/traces/' + s.id + '/market-outflows',
+                                { revision: saved.revision, outputId: output.id },
+                              );
+                              if (draft.current.s?.id !== s.id) return;
+                              const local = draft.current;
+                              if (!local.s || local.s.revision !== saved.revision) return;
+                              const merged = local.dirty
+                                ? { ...next, title: local.s.title, view: local.s.view }
+                                : next;
+                              setS(merged);
+                              setStep(Math.max(0, eventList(merged).length - 1));
+                              setProgress(1);
+                            })
+                    }
                     selection={selection}
                     step={step}
                     onSelect={select}

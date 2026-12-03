@@ -250,30 +250,36 @@ export function saleAlerts(s: Snapshot) {
 }
 export type SaleAlert = ReturnType<typeof saleAlerts>[number];
 export function saleOutflows(s: Snapshot, sale: Sale, issuanceShare?: string[]) {
-  const results = issuanceShare
-    ? saleModels.map((model, i) =>
-        BigInt(issuanceShare[i]) > 0n
-          ? calculate({ ...s, model, rootEventId: sale.received.id, rootAmount: issuanceShare[i] })
-          : undefined,
-      )
-    : estimates(s, sale.received);
-  return ordered(s.transactions)
+  return receiptOutflows(s, sale.received, issuanceShare);
+}
+
+export function receiptOutflows(s: Snapshot, received: Event, issuanceShare?: string[]) {
+  const owner = recipient(received);
+  const payments = ordered(s.transactions)
     .filter((t) => !t.failed)
     .flatMap((t) => t.events)
     .filter(
       (e) =>
-        follows(sale.received, e) &&
+        follows(received, e) &&
         ['transfer', 'tip'].includes(e.kind) &&
-        sender(e) === sale.owner &&
-        recipient(e) !== sale.owner &&
-        (e.asset.id === sale.received.asset.id ||
-          ([WSOL, 'SOL'].includes(e.asset.mint) &&
-            [WSOL, 'SOL'].includes(sale.received.asset.mint))) &&
+        sender(e) === owner &&
+        recipient(e) !== owner &&
+        (e.asset.id === received.asset.id ||
+          ([WSOL, 'SOL'].includes(e.asset.mint) && [WSOL, 'SOL'].includes(received.asset.mint))) &&
         BigInt(e.amount) > 0n,
-    )
-    .map((event) => ({
-      event,
-      amounts: results.map((r) => r?.allocations[event.id]?.amount ?? '0'),
-      uncertain: results.some((r) => r?.allocations[event.id]?.status === 'uncertain'),
-    }));
+    );
+  if (!payments.length) return [];
+  const results = issuanceShare
+    ? saleModels.map((model, i) =>
+        BigInt(issuanceShare[i]) > 0n
+          ? calculate({ ...s, model, rootEventId: received.id, rootAmount: issuanceShare[i] })
+          : undefined,
+      )
+    : estimates(s, received);
+  return payments.map((event) => ({
+    event,
+    amounts: results.map((r) => r?.allocations[event.id]?.amount ?? '0'),
+    uncertain: results.some((r) => r?.allocations[event.id]?.status === 'uncertain'),
+    reasons: [...new Set(results.flatMap((r) => r?.allocations[event.id]?.reason ?? []))],
+  }));
 }

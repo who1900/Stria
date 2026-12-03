@@ -83,8 +83,11 @@ export interface Action {
     message?: string;
   };
   swap?: { input: string[]; output: string[]; owner: string };
+  /** One executed venue leg. The outer router may own the accounting boundary in swap. */
+  poolSwap?: { pool: string; input: string; output: string };
 }
 export interface NormalizedTransaction {
+  poolDecoderVersion?: number;
   movementDecoderVersion?: number;
   initializedMints?: string[];
   instructionPrograms?: string[];
@@ -121,6 +124,7 @@ export interface HistoryComparison {
   added: string[];
 }
 export interface Coverage extends HistoryInterval {
+  afterOutput?: string;
   comparison?: HistoryComparison;
   scope?: 'slot-interval' | 'research-window';
   checkedForEvent?: string;

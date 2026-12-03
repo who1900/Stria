@@ -4,12 +4,17 @@ import {
 } from '../../packages/core/connections.js';
 import { historyCandidates } from './connection-history.js';
 import { resolveTokenSymbols } from './token-metadata.js';
-import { decodedSales, upstreamTransfers } from '../../packages/core/sale-alerts.js';
+import {
+  decodedSales,
+  upstreamTransfers,
+  receiptOutflows,
+} from '../../packages/core/sale-alerts.js';
 import { poolMovements, withdrawalWindow } from '../../packages/core/liquidity.js';
 import { matchedWarnings, reputationInfo, scheduleReputationRefresh } from './reputation.js';
 import { transactionAddresses } from './address-catalog.js';
 import { catalogLabels, catalogSize, transactionLabels } from './address-catalog.js';
 import { receipt } from './bridge-receipt.js';
+import { marketReplay } from './market-replay.js';
 import { knownAccounts } from '../../packages/core/entities.js';
 import { replayEvidence } from '../../packages/core/evidence-steps.js';
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
@@ -26,8 +31,8 @@ import { resolve } from 'node:path';
 import { z } from 'zod';
 import bs58 from 'bs58';
 import { config } from './config.js';
-import { db, migrate, getTrace, getCaseOpening, saveTrace, uid } from './store.js';
-import { Provider, registry } from './provider.js';
+import { db, migrate, getTrace, getCaseOpening, saveTrace, uid, ensurePoolSwaps } from './store.js';
+import { firstOwnerHistorySlot, Provider, registry } from './provider.js';
 import { boss, startQueue } from './queue.js';
 import { calculate, coordination } from '../../packages/core/trace.js';
 import { normalize } from '../../packages/core/normalize.js';
@@ -36,6 +41,7 @@ import { parseSearch } from '../../packages/core/search.js';
 import { modelAllocations } from '../../packages/core/incidents.js';
 import {
   walletWindowFor,
+  WSOL,
   calculationVersion,
   defaultTraceDepth,
   maxTraceDepth,
@@ -853,6 +859,7 @@ const receiptSchema = z
     provider: z.enum(['rpc', 'helius']).optional(),
     cursor: z.string().max(2000).optional(),
     checkedForEvent: z.string().max(256).optional(),
+    afterOutput: z.string().max(256).optional(),
     fromTime: nonnegative.optional(),
     toTime: nonnegative.optional(),
     transactions: nonnegative,
@@ -1293,6 +1300,116 @@ async function enqueue(traceId: string, kind: 'trace' | 'export', params: unknow
     client.release();
   }
 }
+// Page forward from the actual credit. This lookup adds evidence to the same case
+// without changing the investigator's attribution origin or following a shared pool.
+app.post(
+  '/api/traces/:id/market-outflows',
+  { config: { rateLimit: { max: 12, timeWindow: '1 minute' } } },
+  async (req) => {
+    const { revision, outputId } = z
+      .object({ revision: z.number().int().positive(), outputId: z.string().max(256) })
+      .parse(req.body);
+    const s = await getTrace((req.params as { id: string }).id);
+    if (s.revision !== revision)
+      throw fail('Investigation changed. Reopen before loading payments.', 409);
+    const tx = s.transactions.find((t) => t.events.some((e) => e.id === outputId));
+    if (!tx || tx.failed) throw fail('Swap transaction missing.', 404);
+    await ensurePoolSwaps([tx]);
+    if (!tx.actions.some((a) => a.poolSwap?.output === outputId))
+      throw fail('Unknown pool output.', 404);
+    const output = tx.events.find((e) => e.id === outputId)!;
+    // Query the credited token account so unrelated activity at a busy owner cannot
+    // crowd out its payments. WSOL can be unwrapped into the owner's native balance.
+    const address =
+      output.asset.mint === WSOL ? (output.targetOwner ?? output.target) : output.target;
+    const provider = config.helius ? 'helius' : 'rpc';
+    const previous = s.coverage.find(
+      (c) => c.afterOutput === outputId && c.provider === provider && c.address === address,
+    );
+    const firstLookup =
+      s.transactions.length === 1 &&
+      !s.rootEventId &&
+      !s.view.walletAddress &&
+      !s.view.connectionPath?.length &&
+      !s.view.focusEvents?.length;
+    const p = new Provider(36);
+    const cutoff = previous?.cursor
+      ? previous.toSlot
+      : await p.rpc('getSlot', [{ commitment: 'finalized' }]);
+    if (!Number.isSafeInteger(cutoff) || cutoff < tx.slot)
+      throw fail('Invalid finalized slot.', 502);
+    const known = new Map(s.transactions.map((t) => [t.signature, t]));
+    const page = await p.history(
+      address,
+      tx.slot,
+      cutoff,
+      previous?.cursor,
+      undefined,
+      25,
+      'asc',
+      undefined,
+      known,
+    );
+    for (const item of page.transactions) {
+      if (item.slot < tx.slot || item.slot > cutoff)
+        throw fail('Payment history outside requested slots.', 502);
+      if (!known.has(item.signature)) known.set(item.signature, item);
+    }
+    s.transactions = [...known.values()];
+    s.cutoffSlot = Math.max(s.cutoffSlot, cutoff);
+    s.coverage = s.coverage.filter((c) => c.afterOutput !== outputId);
+    s.coverage.push({
+      ...page.coverage,
+      afterOutput: outputId,
+      transactions: (previous?.cursor ? previous.transactions : 0) + page.transactions.length,
+    });
+    // An ascending indexed page can stop midway through its last slot. Only the
+    // earlier slots are fully covered and may support a complete attribution.
+    const last = page.transactions.at(-1);
+    if (
+      provider === 'helius' &&
+      tx.slot >= firstOwnerHistorySlot &&
+      page.coverage.cursor &&
+      last &&
+      last.slot > tx.slot
+    ) {
+      if (page.transactions.some((t, i) => i > 0 && t.slot < page.transactions[i - 1].slot))
+        throw fail('Unexpected payment history order.', 502);
+      s.coverage.push({
+        address,
+        provider,
+        afterOutput: outputId,
+        scope: 'slot-interval',
+        fromSlot: tx.slot,
+        toSlot: last.slot - 1,
+        status: 'complete',
+        reason: 'Indexed recipient history through the last fully read slot.',
+        transactions: s.transactions.filter(
+          (t) =>
+            t.slot >= tx.slot &&
+            t.slot < last.slot &&
+            t.balances.some((b) => b.account === address || b.owner === address),
+        ).length,
+      });
+    }
+    if (firstLookup || s.view.focusEvents?.includes(output.id)) {
+      const keep = s.view.focusEvents?.length
+        ? s.view.focusEvents
+        : tx.events
+            .filter((e) => ['transfer', 'wrap', 'unwrap', 'tip'].includes(e.kind))
+            .map((e) => e.id);
+      const payments = receiptOutflows(s, output).filter((p) =>
+        p.amounts.some((a) => BigInt(a) > 0n),
+      );
+      s.view = {
+        ...s.view,
+        focusEvents: [...new Set([...keep, ...payments.map((p) => p.event.id)])],
+      };
+    }
+    s.groups = coordination(s);
+    return saveTrace(s);
+  },
+);
 app.post('/api/traces/:id/verify-history', async (req) => {
   const p = z
     .object({
@@ -1317,6 +1434,7 @@ app.post('/api/traces/:id/verify-history', async (req) => {
   const selected = s.transactions.flatMap((tx) => tx.events).find((e) => e.id === p.eventId)!;
   const throughSlot = selected.slot;
   const same = (c: Snapshot['coverage'][number]) =>
+    !c.afterOutput &&
     c.scope === 'slot-interval' &&
     c.address === gap.address &&
     c.fromSlot === gap.fromSlot &&
@@ -1529,6 +1647,34 @@ async function sharedRevision(value: string) {
 async function shared(value: string) {
   const row = await sharedRevision(value);
   return getTrace(row.trace_id, row.revision);
+}
+const marketQuery = z.object({ revision: z.coerce.number().int().positive(), signature });
+const marketBudget = { config: { rateLimit: { max: 24, timeWindow: '1 minute' } } };
+async function marketTransaction(req: FastifyRequest) {
+  const { revision, signature } = marketQuery.parse(req.query);
+  const params = req.params as { id: string } | { token: string };
+  const saved =
+    'token' in params ? await sharedRevision(params.token) : { trace_id: params.id, revision };
+  if (saved.revision !== revision) throw fail('This link opens only its saved revision.', 404);
+  // Project just this transaction. A chart should never reload the investigation journal.
+  const { rows } = await db.query<{ tx: Snapshot['transactions'][number] | null }>(
+    `SELECT jsonb_path_query_first(snapshot, '$.transactions[*] ? (@.signature == $sig)',
+      jsonb_build_object('sig', $3::text)) AS tx FROM revisions WHERE trace_id=$1 AND revision=$2`,
+    [saved.trace_id, revision, signature],
+  );
+  const tx = rows[0]?.tx;
+  if (!tx || tx.failed) throw fail('Executed transaction missing from this saved revision.', 404);
+  await ensurePoolSwaps([tx]);
+  return tx;
+}
+for (const path of ['/api/traces/:id', '/api/public/:token']) {
+  app.get(path + '/market-swaps', marketBudget, async (req) => ({
+    actions: (await marketTransaction(req)).actions,
+  }));
+  app.get(path + '/market-replay', marketBudget, async (req) => {
+    const { actionId } = z.object({ actionId: z.string().min(1).max(300) }).parse(req.query);
+    return marketReplay(await marketTransaction(req), actionId);
+  });
 }
 const stepQuery = z.object({
   event: z.string().min(1),

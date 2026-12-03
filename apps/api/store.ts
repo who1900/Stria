@@ -1,4 +1,5 @@
 import { decodeOkxSwap, OKX_ROUTER } from '../../packages/core/okx-swap.js';
+import { decodePoolSwaps, hasRaydium } from '../../packages/core/raydium.js';
 import {
   decodeMovementEvidence,
   needsMovementEvidence,
@@ -38,6 +39,32 @@ export async function migrate(pool = db) {
     CREATE TABLE IF NOT EXISTS artifacts(id text PRIMARY KEY,trace_id text REFERENCES traces(id),revision integer NOT NULL,path text NOT NULL,mime text NOT NULL,checksum text NOT NULL,created_at timestamptz DEFAULT now());
   `);
 }
+async function withVerifiedEvidence(
+  transactions: Snapshot['transactions'],
+  decode: (tx: Snapshot['transactions'][number], raw: any) => void,
+) {
+  if (!transactions.length) return;
+  const records = await db.query(
+    'SELECT signature,payload FROM raw_transactions WHERE signature=ANY($1) UNION ALL SELECT signature,payload FROM imported_evidence WHERE hash=ANY($2)',
+    [transactions.map((t) => t.signature), transactions.map((t) => t.evidenceId).filter(Boolean)],
+  );
+  const bySignature = new Map(transactions.map((t) => [t.signature, t]));
+  for (const row of records.rows) {
+    const tx = bySignature.get(row.signature),
+      raw = row.payload.result ?? row.payload;
+    if (tx && evidenceHash(raw) === tx.hash) decode(tx, raw);
+  }
+}
+
+// Backfill only the requested swap when inspecting older revisions. Opening a
+// large investigation should not fetch every transaction's raw evidence.
+export async function ensurePoolSwaps(transactions: Snapshot['transactions']) {
+  await withVerifiedEvidence(
+    transactions.filter((tx) => !tx.poolDecoderVersion && hasRaydium(tx)),
+    decodePoolSwaps,
+  );
+}
+
 export async function getTrace(
   id: string,
   revision?: number,
@@ -58,21 +85,10 @@ export async function getTrace(
           t.instructionPrograms?.includes(OKX_ROUTER) &&
           !t.actions.some((a) => a.program === OKX_ROUTER)),
     );
-    if (old.length) {
-      const records = await db.query(
-        'SELECT signature,payload FROM raw_transactions WHERE signature=ANY($1) UNION ALL SELECT signature,payload FROM imported_evidence WHERE hash=ANY($2)',
-        [old.map((t) => t.signature), old.map((t) => t.evidenceId).filter(Boolean)],
-      );
-      const bySignature = new Map(old.map((t) => [t.signature, t]));
-      for (const row of records.rows) {
-        const tx = bySignature.get(row.signature),
-          raw = row.payload.result ?? row.payload;
-        if (tx && evidenceHash(raw) === tx.hash) {
-          decodeOkxSwap(tx, raw);
-          decodeMovementEvidence(tx, raw);
-        }
-      }
-    }
+    await withVerifiedEvidence(old, (tx, raw) => {
+      decodeOkxSwap(tx, raw);
+      decodeMovementEvidence(tx, raw);
+    });
   }
   await resolveTokenSymbols(snapshot.transactions, symbols);
   return refresh ? withCatalog(snapshot) : snapshot;

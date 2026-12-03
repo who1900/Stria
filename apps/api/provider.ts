@@ -21,6 +21,7 @@ export const registry: {
   tips: string[];
   sources: Record<string, string>;
 } = JSON.parse(await readFile('data/registry.json', 'utf8'));
+export const firstOwnerHistorySlot = 111491819;
 export class Provider {
   calls = 0;
   credits = 0;
@@ -179,6 +180,7 @@ export class Provider {
     limit = 100,
     sortOrder: 'asc' | 'desc' = 'asc',
     fromTime?: number,
+    existing?: ReadonlyMap<string, NormalizedTransaction>,
   ): Promise<{ transactions: NormalizedTransaction[]; coverage: Coverage }> {
     const transactions: NormalizedTransaction[] = [];
     let next: string | undefined,
@@ -217,9 +219,20 @@ export class Provider {
       )
         throw new Error('Invalid history page or cursor');
       const parsed = await this.parsed(
-        (response.data ?? []).map((r: any) => r.transaction.signatures[0]),
+        (response.data ?? [])
+          .map((r: any) => r.transaction.signatures[0])
+          .filter((id: string) => !existing?.has(id)),
       );
       for (const raw of response.data ?? []) {
+        // The address endpoint can add transactionIndex to a prior getTransaction
+        // response. Preserve the exact source bytes backing the saved evidence hash.
+        const saved = existing?.get(raw.transaction.signatures[0]);
+        if (saved) {
+          if (saved.slot !== raw.slot)
+            throw new Error('Saved transaction slot differs from provider history');
+          transactions.push(saved);
+          continue;
+        }
         await this.cache(raw, 'Helius address history');
         transactions.push(
           normalize(
@@ -232,7 +245,7 @@ export class Provider {
         );
       }
       next = response.paginationToken ?? undefined;
-      complete = !next && fromSlot >= 111491819;
+      complete = !next && fromSlot >= firstOwnerHistorySlot;
       reason = next
         ? 'More history pages remain'
         : complete
@@ -249,7 +262,9 @@ export class Provider {
           item.slot <= toSlot &&
           (!toTime || !item.blockTime || item.blockTime <= toTime)
         )
-          transactions.push(await this.transaction(item.signature));
+          transactions.push(
+            existing?.get(item.signature) ?? (await this.transaction(item.signature)),
+          );
       }
       next =
         signatures.length === limit && signatures.at(-1).slot >= fromSlot

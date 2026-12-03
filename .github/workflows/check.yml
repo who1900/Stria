@@ -34,6 +34,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.STRIA_DEPLOY_KEY }}
           HOST_KEY: ${{ vars.STRIA_DEPLOY_KNOWN_HOST }}
           REPO_TOKEN: ${{ github.token }}
+          MARKET_KEY: ${{ secrets.COINGECKO_API_KEY }}
         run: |
           set -euo pipefail
           umask 077
@@ -41,7 +42,7 @@ jobs:
           trap 'rm -rf "$dir"' EXIT
           printf '%s\n' "$DEPLOY_KEY" > "$dir/key"
           printf '%s\n' "$HOST_KEY" > "$dir/known_hosts"
-          printf '%s\n' "$REPO_TOKEN" | ssh -i "$dir/key" -o BatchMode=yes \
+          printf '%s\n' "$REPO_TOKEN" "$MARKET_KEY" | ssh -i "$dir/key" -o BatchMode=yes \
             -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$dir/known_hosts" -o ServerAliveInterval=20 \
             root@161.97.126.166 "release $GITHUB_SHA"
