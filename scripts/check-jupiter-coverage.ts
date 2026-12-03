@@ -212,6 +212,7 @@ const rows = signatures.map((sig) => {
         routerEvent: action.poolSwap.jupiterEvent,
         executionOnly: action.poolSwap.executionOnly,
         lotFill: action.poolSwap.lotFill,
+        bookBudget: action.poolSwap.bookBudget,
         cashback: action.poolSwap.cashback,
         inputMint: leg.input.asset.mint,
         outputMint: leg.output.asset.mint,
@@ -230,11 +231,35 @@ const rows = signatures.map((sig) => {
   if (strict && venues.every((v) => !v.inferred)) stats.strictWithoutInferred++;
   const unexplained = tx.warnings.filter((w) => w.startsWith('Unexplained '));
   if (strict && unexplained.length) stats.strictWithUnexplainedBalance++;
+  const nativeWarnings = tx.warnings.filter((w) =>
+    /^(Unverified WSOL replay|WSOL (reserve on|close backing))/.test(w),
+  );
+  const amountsChecked =
+    venues.length > 0 &&
+    venues.every((v) =>
+      [
+        'exact',
+        'native',
+        'fees',
+        'event-only',
+        'input-limit',
+        'quote-budget',
+        'lot-budget',
+        'book-budget',
+      ].includes(v.comparison),
+    );
   return {
     sig,
     ok,
     strict,
     accounted,
+    amountsChecked,
+    nativeWarnings,
+    reconciled:
+      accounted &&
+      amountsChecked &&
+      !unexplained.length &&
+      nativeWarnings.every((w) => w.startsWith('WSOL reserve on')),
     zero,
     calls,
     venues,
@@ -244,7 +269,9 @@ const rows = signatures.map((sig) => {
     warnings,
     unexplained,
     nonce: tx.nonce,
-    inferredRefunds: tx.warnings.filter((w) => /^Inferred (rent|temporary account) refund/.test(w)),
+    inferredRefunds: tx.warnings.filter((w) =>
+      /^Inferred (rent|(?:temporary )?account) refund/.test(w),
+    ),
     adjustments: tx.events
       .filter((e) => e.target.startsWith('withheld:') || e.id.includes(':native-'))
       .map((e) => ({
@@ -255,6 +282,7 @@ const rows = signatures.map((sig) => {
         source: e.source,
         target: e.target,
         evidence: e.evidence,
+        warning: e.warning,
       })),
   };
 });
@@ -300,6 +328,7 @@ console.log(
   JSON.stringify(
     {
       ...stats,
+      reconciled: rows.filter((r) => r.reconciled).length,
       jupiterStages: rows.reduce((n, r) => n + r.venues.length, 0),
       unexplainedTransactions: rows.filter((r) => r.unexplained.length).length,
       inferredRefundTransactions: rows.filter((r) => r.inferredRefunds.length).length,

@@ -1,18 +1,21 @@
 import bs58 from 'bs58';
+import { manifest, otherLayout } from './other-markets.js';
 import { JUPITER } from './pool-routers.js';
 import type { Action, Event, NormalizedTransaction } from './types.js';
 
 /** All quantities are atomic. The remainder was not spent by this leg. */
-export interface LotFill {
+export interface BookBudget {
   budget: string;
   spent: string;
   remainder: string;
+  source: string;
+  evidence: string;
+}
+export interface LotFill extends BookBudget {
   lots: string;
   lotAsset: 'input' | 'output';
   lotAmount: string;
   costPerLot?: string;
-  source: string;
-  evidence: string;
 }
 
 const phoenix = 'PhoeNiXZ8ByJGLkxNfZRnkUfjvmuYqLR89jjFHGqdXY';
@@ -20,10 +23,74 @@ const archer = 'Archer8kgiavM61GyusMzaaS2ft5sALtNsD1HxkUPMhy';
 const pubkey = (b: Buffer, i: number) => bs58.encode(b.subarray(i, i + 32));
 const uint = (b: Buffer, i: number) => b.readBigUInt64LE(i);
 type Proof = Omit<LotFill, 'budget' | 'spent' | 'remainder'>;
+type Call = { path: string; program: string; accounts: string[]; ix: any };
+
+// Token-ledger routes spend the change since the last snapshot of this exact
+// account. Pre-existing inventory and later credits are not part of the budget.
+function ledgerBudget(tx: NormalizedTransaction, calls: Call[], router: Action, input: Event) {
+  const shared = router.instruction === 'shared_accounts_route_with_token_ledger';
+  if (!shared && router.instruction !== 'route_with_token_ledger') return;
+  const end = calls.findIndex((c) => c.path === router.path);
+  if (end < 0) return;
+  const ledger = calls[end].accounts[shared ? 11 : 7],
+    source = calls[end].accounts[shared ? 3 : 2];
+  if (!ledger || !source) return;
+  let start = end - 1;
+  for (; start >= 0; start--) {
+    const c = calls[start];
+    if (c.program !== JUPITER || c.accounts[0] !== ledger || !c.ix.data) continue;
+    const data = bs58.decodeUnsafe(c.ix.data);
+    if (data && Buffer.from(data).toString('hex').startsWith('e455b9704e4f4d02')) break;
+  }
+  if (start < 0) return;
+  const snapshot = calls[start];
+  if (bs58.decode(snapshot.ix.data).length !== 8 || snapshot.accounts[1] !== source) return;
+  const range = new Set(calls.slice(start + 1, end).map((c) => c.path));
+  const balance = tx.balances.find((b) => b.account === source && b.asset.id === input.asset.id);
+  if (!balance) return;
+  let delta = 0n,
+    ending = BigInt(balance.pre);
+  for (const e of tx.events) {
+    if (e.asset.id !== input.asset.id || (e.source !== source && e.target !== source)) continue;
+    if (e.kind !== 'transfer') return;
+    const change =
+      (e.target === source ? BigInt(e.amount) : 0n) - (e.source === source ? BigInt(e.amount) : 0n);
+    if (range.has(e.path)) delta += change;
+    ending += change;
+  }
+  if (String(ending) !== balance.post || delta <= 0n) return;
+  if (input.source !== source) {
+    if (!shared || input.source !== calls[end].accounts[4]) return;
+    const spend = calls.findIndex((c) => c.path === input.path);
+    if (spend <= end) return;
+    const before = new Set(calls.slice(end + 1, spend).map((c) => c.path));
+    if (
+      !tx.events.some(
+        (e) =>
+          before.has(e.path) &&
+          e.source === source &&
+          e.target === input.source &&
+          e.asset.id === input.asset.id &&
+          e.amount === String(delta),
+      )
+    )
+      return;
+  }
+  return {
+    amount: String(delta),
+    evidence: 'Jupiter token ledger · change between ' + snapshot.path + ' and ' + router.path,
+  };
+}
 
 // A small difference alone proves nothing. Require the input token account to
 // reconcile, and a full-size Jupiter step funded by the route or its previous hop.
-function funded(tx: NormalizedTransaction, action: Action, input: Event, budget: string) {
+function funded(
+  tx: NormalizedTransaction,
+  action: Action,
+  input: Event,
+  budget: string,
+  ordered: Call[],
+) {
   const balance = tx.balances.find(
     (b) => b.account === input.source && b.asset.id === input.asset.id,
   );
@@ -52,7 +119,12 @@ function funded(tx: NormalizedTransaction, action: Action, input: Event, budget:
     step = plan[i];
   if (calls.length !== plan.length || !(step?.percent === '100' || step?.bps === '10000'))
     return false;
-  if (!i) return step.input_index === '0' && router.args.in_amount === budget;
+  if (!i) {
+    if (step.input_index !== '0') return false;
+    if (router.args.in_amount !== undefined) return router.args.in_amount === budget;
+    const ledger = ledgerBudget(tx, ordered, router, input);
+    return ledger?.amount === budget && ledger.evidence;
+  }
   if (plan[i - 1].output_index !== step.input_index) return false;
   const prior = tx.actions.find((a) => a.path === calls[i - 1])?.poolSwap;
   const credit = tx.events.find((e) => e.id === prior?.output);
@@ -137,28 +209,105 @@ function phoenixAsk(
   };
 }
 
-// Program data has no instruction index. Only bind a unique completed Archer
-// call, ignoring all nested programs' logs, even if their event tags match.
-function archerEvents(logs: string[], depth: number) {
-  const stack: string[] = [],
+// Program data has no instruction index. Match every invocation of this
+// program in execution order and ignore nested programs' data.
+function venueEvents(logs: string[], calls: Call[], action: Action) {
+  const stack: { program: string; selected: boolean }[] = [],
     records: Buffer[] = [];
-  let seen = false;
+  const frames = calls.filter((c) => c.program === action.program);
+  let index = 0;
   for (const line of logs) {
     const start = /^Program (\w+) invoke \[(\d+)\]$/.exec(line);
     const end = /^Program (\w+) success$/.exec(line);
     if (start) {
-      if (stack.push(start[1]) !== Number(start[2])) return;
-      if (start[1] === archer) {
-        if (seen || stack.length !== depth) return;
-        seen = true;
+      const depth = Number(start[2]);
+      let selected = false;
+      if (start[1] === action.program) {
+        const call = frames[index++];
+        if (!call || (call.ix.stackHeight ?? (call.path.includes('.') ? undefined : 1)) !== depth)
+          return;
+        selected = call.path === action.path;
       }
+      if (stack.push({ program: start[1], selected }) !== depth) return;
     } else if (end) {
-      if (stack.pop() !== end[1]) return;
-    } else if (stack.at(-1) === archer && line.startsWith('Program data: ')) {
+      if (stack.pop()?.program !== end[1]) return;
+    } else if (stack.at(-1)?.selected && line.startsWith('Program data: ')) {
       records.push(Buffer.from(line.slice(14), 'base64'));
     }
   }
-  if (!stack.length && records.length === 2) return records;
+  if (!stack.length && index === frames.length) return records;
+}
+
+// Manifest Swap and SwapV2 exact-in set an upper budget. Matching may use
+// less. Require all venue fills to independently reconstruct both SPL totals.
+function manifestFill(
+  packet: Buffer,
+  accounts: string[],
+  records: Buffer[],
+  action: Action,
+  input: Event,
+  output: Event,
+  budget: bigint,
+): Pick<BookBudget, 'source' | 'evidence'> | undefined {
+  const layout = otherLayout(manifest, packet, accounts);
+  if (
+    !layout ||
+    packet[18] !== 1 ||
+    uint(packet, 1) !== budget ||
+    uint(packet, 9) > BigInt(output.amount)
+  )
+    return;
+  const leg = layout.legs[0][0];
+  if (
+    leg.pool !== action.poolSwap?.pool ||
+    leg.source !== input.source ||
+    leg.into !== input.target ||
+    leg.out !== output.source ||
+    leg.target !== output.target
+  )
+    return;
+  const bid = packet[17] === 0;
+  let base = 0n,
+    quote = 0n,
+    count = 0;
+  let sequence: bigint | undefined;
+  for (const b of records) {
+    if (b.toString('hex', 0, 8) !== '3ae6f2034b7104a9') continue;
+    if (
+      b.length !== 232 ||
+      pubkey(b, 8) !== leg.pool ||
+      pubkey(b, 72) !== layout.user ||
+      pubkey(b, 104) !== (bid ? output : input).asset.mint ||
+      pubkey(b, 136) !== (bid ? input : output).asset.mint ||
+      b[216] !== Number(bid) ||
+      b[217] > 1 ||
+      (sequence !== undefined && uint(b, 208) !== sequence)
+    )
+      return;
+    sequence = uint(b, 208);
+    base += uint(b, 184);
+    quote += uint(b, 192);
+    count++;
+  }
+  if (
+    !count ||
+    (bid ? quote : base) !== BigInt(input.amount) ||
+    (bid ? base : quote) !== BigInt(output.amount)
+  )
+    return;
+  return {
+    source:
+      'https://github.com/CKS-Systems/manifest/blob/bf5171cf916b6f941f666e4c659171365f039ded/programs/manifest/src/program/processor/swap.rs',
+    evidence:
+      'Manifest ' +
+      layout.instruction +
+      ' · ' +
+      action.path +
+      ' · ' +
+      count +
+      ' FillLog · order ' +
+      sequence,
+  };
 }
 
 function archerBid(
@@ -229,8 +378,14 @@ export function verifyLotFills(tx: NormalizedTransaction, raw: any) {
     const swap = action.poolSwap;
     if (!swap) continue;
     delete swap.lotFill;
+    delete swap.bookBudget;
     const report = swap.jupiterEvent;
-    if (tx.failed || !report || swap.fees?.length || ![phoenix, archer].includes(action.program))
+    if (
+      tx.failed ||
+      !report ||
+      swap.fees?.length ||
+      ![phoenix, archer, manifest].includes(action.program)
+    )
       continue;
     const input = tx.events.find((e) => e.id === swap.input),
       output = tx.events.find((e) => e.id === swap.output);
@@ -247,13 +402,7 @@ export function verifyLotFills(tx: NormalizedTransaction, raw: any) {
     const budget = BigInt(report.inputAmount),
       spent = BigInt(input.amount),
       received = BigInt(output.amount);
-    if (
-      spent <= 0n ||
-      received <= 0n ||
-      spent >= budget ||
-      !funded(tx, action, input, report.inputAmount)
-    )
-      continue;
+    if (spent <= 0n || received <= 0n || spent >= budget) continue;
     const [top, at] = action.path.split('.').map(Number);
     const inner = raw.meta.innerInstructions?.find((g: any) => g.index === top)?.instructions;
     const ix = inner?.[at];
@@ -269,6 +418,35 @@ export function verifyLotFills(tx: NormalizedTransaction, raw: any) {
     const data = bs58.decodeUnsafe(ix.data);
     if (!data) continue;
     const packet = Buffer.from(data);
+    const ordered: Call[] = [];
+    const add = (child: any, path: string) =>
+      ordered.push({
+        path,
+        ix: child,
+        program: program(child),
+        accounts: (child.accounts ?? []).map(key),
+      });
+    msg.instructions.forEach((child: any, i: number) => {
+      add(child, String(i));
+      raw.meta.innerInstructions
+        ?.find((g: any) => g.index === i)
+        ?.instructions.forEach((nested: any, j: number) => add(nested, i + '.' + j));
+    });
+    const amounts = {
+      budget: report.inputAmount,
+      spent: input.amount,
+      remainder: String(budget - spent),
+    };
+    if (action.program === manifest && report.variant === 'Manifest') {
+      const records = venueEvents(raw.meta.logMessages ?? [], ordered, action);
+      const fill =
+        records &&
+        manifestFill(packet, (ix.accounts ?? []).map(key), records, action, input, output, budget);
+      if (fill) swap.bookBudget = { ...fill, ...amounts };
+      continue;
+    }
+    const funding = funded(tx, action, input, report.inputAmount, ordered);
+    if (!funding) continue;
     let proof: Proof | undefined;
     if (action.program === phoenix && report.variant === 'Phoenix') {
       const logs = inner.slice(at + 1, action.innerEnd).filter((x: any) => program(x) === phoenix);
@@ -295,20 +473,12 @@ export function verifyLotFills(tx: NormalizedTransaction, raw: any) {
         budget,
       );
     } else if (action.program === archer && report.variant === 'Archer') {
-      const all = [
-        ...msg.instructions,
-        ...raw.meta.innerInstructions.flatMap((g: any) => g.instructions),
-      ];
-      if (all.filter((x) => program(x) === archer).length !== 1) continue;
-      const records = archerEvents(raw.meta.logMessages ?? [], ix.stackHeight);
-      if (records) proof = archerBid(packet, records, action, input, output, budget);
+      const records = venueEvents(raw.meta.logMessages ?? [], ordered, action);
+      if (records?.length === 2) proof = archerBid(packet, records, action, input, output, budget);
     }
-    if (proof)
-      swap.lotFill = {
-        ...proof,
-        budget: report.inputAmount,
-        spent: input.amount,
-        remainder: String(budget - spent),
-      };
+    if (proof) {
+      if (typeof funding === 'string') proof.evidence += ' · ' + funding;
+      swap.lotFill = { ...proof, ...amounts };
+    }
   }
 }

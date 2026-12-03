@@ -63,15 +63,15 @@ export function jupiterComparison(tx: NormalizedTransaction, leg: MarketLeg) {
     output.amount === e.outputAmount
   )
     return 'input-limit';
-  const lot = swap.lotFill;
+  const fill = swap.lotFill ?? swap.bookBudget;
   if (
-    lot &&
-    lot.budget === e.inputAmount &&
-    lot.spent === input.amount &&
+    fill &&
+    fill.budget === e.inputAmount &&
+    fill.spent === input.amount &&
     e.outputAmount === output.amount &&
-    BigInt(lot.spent) + BigInt(lot.remainder) === BigInt(lot.budget)
+    BigInt(fill.spent) + BigInt(fill.remainder) === BigInt(fill.budget)
   )
-    return 'lot-budget';
+    return swap.lotFill ? 'lot-budget' : 'book-budget';
   return 'different-amounts';
 }
 
@@ -188,7 +188,7 @@ function destinations(router: Action, events: Event[]) {
   return events.filter(
     (e) =>
       BigInt(e.amount) > 0n &&
-      (e.kind === 'transfer' ||
+      ((e.kind === 'transfer' && e.source !== e.target) ||
         (['wrap', 'unwrap'].includes(e.kind) && a.destinationMint === WSOL)) &&
       contains(router, e.path) &&
       (account ? e.target === account : router.swap?.output.includes(e.id)) &&
@@ -250,6 +250,7 @@ function reconciled(
     (e) =>
       e.asset.id === asset &&
       BigInt(e.amount) > 0n &&
+      !(e.kind === 'transfer' && e.source === e.target) &&
       (e.source === account || e.target === account),
   );
   if (movements.length !== expected.length || movements.some((e) => !expected.includes(e)))

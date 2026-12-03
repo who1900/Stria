@@ -27,6 +27,10 @@ export function calculate(
     .flatMap((t) => t.events)
     .find((e) => e.id === snapshot.rootEventId);
   if (!root) return result;
+  if (root.kind === 'transfer' && root.source === root.target) {
+    result.warnings.push('A transfer to the same account moves no funds. Select another movement.');
+    return result;
+  }
   const seed = BigInt(snapshot.rootAmount);
   if (seed <= 0n || seed > BigInt(root.amount))
     throw new Error('Root amount must be positive and no greater than the selected event');
@@ -172,6 +176,17 @@ export function calculate(
       let attributed = 0n,
         reason = src.reason,
         display: bigint | undefined;
+      if (e.kind === 'transfer' && src === dst) {
+        // A token self-transfer is a no-op. A debit followed by a credit would
+        // reorder FIFO lots or discard attribution when the edge is hidden.
+        if (started)
+          result.allocations[e.id] = { eventId: e.id, amount: '0', status: 'calculated' };
+        if (e.id === untilEvent) {
+          stop = true;
+          break;
+        }
+        continue;
+      }
       if (e.kind === 'wrap') {
         const native = get(e.source, SOL);
         attributed = take(native, n);

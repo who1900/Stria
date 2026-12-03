@@ -1,4 +1,6 @@
 import bs58 from 'bs58';
+import { accountRefunds, perps, references } from './account-refunds.js';
+import { VAULT_LIQUID } from './vault-liquid.js';
 import {
   SOL,
   SYSTEM,
@@ -15,12 +17,6 @@ const pumpSwap = 'pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA';
 const yolo = 'yoLovHV5eT4DNPMG2Bu1NLmq8nVygEAPrNT1Rx6vWFA';
 const limitOrder = '6Vo3245eszAb5wuqEMw8mGdbfRUdKbHhDHP5LcaGuTAB';
 const knownPrograms = new Set([stake, curve, pumpSwap, yolo, limitOrder]);
-
-function references(value: unknown, account: string): boolean {
-  if (typeof value === 'object' && value !== null)
-    return Object.values(value).some((v) => references(v, account));
-  return value === account;
-}
 
 function units(n: unknown) {
   if (typeof n === 'number' && !Number.isSafeInteger(n)) return;
@@ -61,7 +57,11 @@ export function decodeNativeAdjustments(tx: NormalizedTransaction, raw: any): bo
       !knownPrograms.has(ix.parsed.info.owner) &&
       ![SYSTEM, TOKEN, TOKEN22].includes(ix.parsed.info.owner),
   );
-  if (!candidates.length && !rows.some((r) => knownPrograms.has(r.ix.programId))) return false;
+  const checkRefunds = rows.some(
+    ({ ix }) => ix.programId === perps || ix.programId === VAULT_LIQUID,
+  );
+  if (!checkRefunds && !candidates.length && !rows.some((r) => knownPrograms.has(r.ix.programId)))
+    return false;
   const positions = new Map(rows.map((r, i) => [r.path, i]));
   const actions = new Map(tx.actions.map((a) => [a.path, a]));
   const balances = new Map(
@@ -77,7 +77,7 @@ export function decodeNativeAdjustments(tx: NormalizedTransaction, raw: any): bo
     n: bigint,
     actionId?: string,
     warning?: string,
-    lastUseOnly = false,
+    inferredAt?: 'last use' | 'related closure',
   ) => {
     if (
       !source ||
@@ -105,7 +105,9 @@ export function decodeNativeAdjustments(tx: NormalizedTransaction, raw: any): bo
       amount: String(n),
       asset: SOL,
       evidence:
-        tx.signature + (lastUseOnly ? ' / inferred at last use ' : ' / instruction ') + path,
+        tx.signature +
+        (inferredAt ? ' / inferred at ' + inferredAt + ' ' : ' / instruction ') +
+        path,
       ...(actionId ? { actionId } : {}),
       ...(warning ? { warning } : {}),
     });
@@ -114,7 +116,7 @@ export function decodeNativeAdjustments(tx: NormalizedTransaction, raw: any): bo
     if (warning && !tx.warnings.includes(warning)) {
       // Keep this transaction-wide inference ahead of later route diagnostics,
       // including when upgrading a snapshot that already has those diagnostics.
-      if (lastUseOnly) tx.warnings.unshift(warning);
+      if (inferredAt) tx.warnings.unshift(warning);
       else tx.warnings.push(warning);
     }
     changed = true;
@@ -437,8 +439,27 @@ export function decodeNativeAdjustments(tx: NormalizedTransaction, raw: any): bo
         '. It ended empty and the only unexplained credit exactly matches its funding. Shown at its last use (' +
         last +
         '). No explicit return transfer establishes the exact timing.',
-      true,
+      'last use',
     );
+  }
+  if (checkRefunds) {
+    const writable = new Set<string>(
+      msg.accountKeys.filter((k: any) => k.writable).map((k: any) => k.pubkey),
+    );
+    for (const r of accountRefunds(tx, rows, writable, lamports))
+      emit(
+        r.path,
+        r.program,
+        r.kind,
+        r.source,
+        r.target,
+        r.amount,
+        undefined,
+        (r.kind === 'fee' ? 'Inferred manager fee · ' : 'Inferred account refund · ') +
+          r.reason +
+          ' No separate transfer was emitted. Shown at the related closure.',
+        'related closure',
+      );
   }
   return changed;
 }

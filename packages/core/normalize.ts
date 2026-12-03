@@ -472,6 +472,7 @@ export function normalize(
           'burnChecked',
           'closeAccount',
           'syncNative',
+          'unwrapLamports',
           'initializeAccount',
           'initializeAccount2',
           'initializeAccount3',
@@ -714,7 +715,12 @@ function sortEvents(tx: NormalizedTransaction) {
     const path = (e: Event) => (e.path === 'fee' ? [-1] : e.path.split('.').map(Number));
     const x = path(a),
       y = path(b);
-    return x[0] - y[0] || (x[1] ?? -1) - (y[1] ?? -1) || a.ordinal - b.ordinal;
+    return (
+      x[0] - y[0] ||
+      (x[1] ?? -1) - (y[1] ?? -1) ||
+      (a.batchIndex ?? -1) - (b.batchIndex ?? -1) ||
+      a.ordinal - b.ordinal
+    );
   });
   tx.events.forEach((e, i) => (e.ordinal = i));
 }

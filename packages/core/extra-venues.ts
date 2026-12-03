@@ -1,5 +1,6 @@
 import { bindAccounts, type Layout, type Leg } from './pool-layout.js';
 import { SYSTEM, TOKEN, TOKEN22, WSOL } from './types.js';
+import { VAULT_LIQUID, vaultBuy, vaultIdl } from './vault-liquid.js';
 
 const spl = 'SwaPpA9LAaLfeLi3a68M4DjnLqgtticKg6CnyNwgAC8';
 const orca = 'DjVE6JNiYqPL2QXyCUUh8rNjHrbz9hXHNYt99MQ59qw1';
@@ -39,6 +40,7 @@ export const extraVenues = new Map<string, [string, string]>([
     ],
   ],
   [denali, ['Denali', '']],
+  [VAULT_LIQUID, ['The Vault', vaultIdl]],
   [peg, ['Sanctum Prop S', '']],
   [binary, ['BinaryFi', '']],
   [obsidian, ['Obsidian', '']],
@@ -54,6 +56,46 @@ export function extraLayout(program: string, b: Uint8Array, a: string[]): Layout
   const u64 = (i: number) => v.getBigUint64(i, true);
   const swap = v.getBigUint64(0) === 0xf8c69e91e17587c8n;
   const leg = bindAccounts(a);
+  if (program === VAULT_LIQUID) {
+    const buy = vaultBuy(program, b, a);
+    if (!buy) return;
+    return {
+      instruction: 'buy_lst',
+      user: buy.user,
+      args: {
+        lst_amount: String(buy.amount),
+        ...(buy.maximum === undefined ? {} : { maximum_lamports_in: String(buy.maximum) }),
+      },
+      legs: [
+        [
+          {
+            pool: buy.pool,
+            source: buy.userSource,
+            into: buy.buffer,
+            out: buy.lstVault,
+            target: buy.userDestination,
+            inputMint: WSOL,
+            outputMint: buy.lstMint,
+          },
+        ],
+      ],
+      validate(input, output, events, authority, signer) {
+        return (
+          events.length === 2 &&
+          events[0] === input &&
+          events[1] === output &&
+          input.program === TOKEN &&
+          output.program === TOKEN &&
+          signer === buy.user &&
+          authority === buy.pool &&
+          input.targetOwner === buy.pool &&
+          output.sourceOwner === buy.pool &&
+          output.amount === String(buy.amount) &&
+          (buy.maximum === undefined || BigInt(input.amount) <= buy.maximum)
+        );
+      },
+    };
+  }
   // Observed program-owned market layouts. BinaryFi stores authority, mints
   // and vaults at offsets 10,42,74,106,138. Obsidian stores mints/vaults at
   // 80,112,144,176 and each vault signs for itself. The wire formats remain
@@ -148,9 +190,10 @@ export function extraLayout(program: string, b: Uint8Array, a: string[]): Layout
         return false;
       if (program === omni) {
         if (!token(input.program) || !token(output.program)) return false;
-      } else if (program === dexlab || program === denali) {
-        const i = program === dexlab ? 11 : 6;
-        if (input.program !== a[i] || output.program !== a[i + 1]) return false;
+      } else if (program === dexlab) {
+        if (input.program !== a[11] || output.program !== a[12]) return false;
+      } else if (program === denali) {
+        if (input.program !== a[6 + b[8]] || output.program !== a[7 - b[8]]) return false;
       } else if (input.program !== TOKEN || output.program !== TOKEN) return false;
       if (events.length === 2) return true;
       const fee = events[2];
@@ -240,7 +283,7 @@ export function extraLayout(program: string, b: Uint8Array, a: string[]): Layout
     program === denali &&
     b.length === 25 &&
     v.getBigUint64(0) === 0x68688356a1bdb4d8n &&
-    b[8] === 0 &&
+    b[8] <= 1 &&
     u64(17) === 0n &&
     a.length === 14 &&
     token(a[6]) &&
@@ -248,7 +291,7 @@ export function extraLayout(program: string, b: Uint8Array, a: string[]): Layout
     a[13] === program
   )
     return {
-      ...trade(leg(1, 10, 4, 5, 11, 2, 3), a[0], a[1], u64(9)),
+      ...trade(b[8] ? leg(1, 11, 5, 4, 10, 3, 2) : leg(1, 10, 4, 5, 11, 2, 3), a[0], a[1], u64(9)),
       instruction: 'swap_exact_in',
     };
   // Per-LST state is account 4. The shared vault authority (6) is not a pool.

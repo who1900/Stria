@@ -105,3 +105,101 @@ test('Archer requires its own completed log frame and exact execution amounts', 
     assert.equal(jupiterComparison(tx, leg), 'different-amounts');
   }
 });
+
+const books = JSON.parse(readFileSync('tests/fixtures/orderbook-budgets.json', 'utf8'));
+function order(i: number) {
+  const raw = structuredClone(books[i]);
+  const tx = normalize(raw, registry.programs, registry.tips);
+  const leg = marketRoutes(tx)
+    .flatMap((r) => r.legs)
+    .find((l) => ['Manifest', 'Phoenix'].includes(l.action.protocol))!;
+  return { raw, tx, leg };
+}
+
+test('Phoenix uses the token change between the Jupiter ledger snapshot and the route', () => {
+  const { tx, leg } = order(1);
+  assert.equal(jupiterComparison(tx, leg), 'lot-budget');
+  const fill = leg.action.poolSwap.lotFill!;
+  assert.deepEqual(
+    [fill.budget, fill.spent, fill.remainder, fill.lots],
+    ['35228571', '35228000', '571', '35228'],
+  );
+  assert.match(fill.evidence, /token ledger .*2 and 4/);
+  for (const mutation of ['ledger', 'account', 'packet', 'late', 'superseded']) {
+    const { tx, raw, leg } = order(1);
+    const msg = raw.transaction.message,
+      marker = msg.instructions[2];
+    if (mutation === 'ledger') marker.accounts[0] = leg.input.source;
+    if (mutation === 'account') marker.accounts[1] = leg.output.target;
+    if (mutation === 'packet') marker.data = bs58.encode([...bs58.decode(marker.data), 0]);
+    if (mutation === 'late') tx.events.find((e) => e.path === '3.1')!.path = '4.4';
+    if (mutation === 'superseded')
+      raw.meta.innerInstructions
+        .find((g: any) => g.index === 3)
+        .instructions.push({ ...marker, stackHeight: 2 });
+    verifyLotFills(tx, raw);
+    assert.equal(jupiterComparison(tx, leg), 'different-amounts', mutation);
+  }
+});
+
+test('Manifest exact-in budgets are per order, including a split route and single-atom remainder', () => {
+  for (const [i, expected] of [
+    [0, ['9709000000', '9708999999', '1']],
+    [2, ['1101724', '1101216', '508']],
+  ] as const) {
+    const { tx, leg } = order(i);
+    assert.equal(jupiterComparison(tx, leg), 'book-budget');
+    const b = leg.action.poolSwap.bookBudget!;
+    assert.deepEqual([b.budget, b.spent, b.remainder], expected);
+    assert.match(b.evidence, /1 FillLog/);
+  }
+});
+
+test('Manifest sums only fills bound to the same invocation, taker, side, order, mints and amounts', () => {
+  for (const mutation of [
+    'split',
+    'sequence',
+    'owner',
+    'mint',
+    'side',
+    'sum',
+    'budget',
+    'mode',
+    'nested',
+    'truncated',
+  ]) {
+    const { tx, raw, leg } = order(2);
+    const logs: string[] = raw.meta.logMessages;
+    const i = logs.findIndex((l) => l.startsWith('Program data: Ouby'));
+    const a = Buffer.from(logs[i].slice(14), 'base64'),
+      b = Buffer.from(a);
+    for (const offset of [184, 192]) {
+      a.writeBigUInt64LE(a.readBigUInt64LE(offset) - 1n, offset);
+      b.writeBigUInt64LE(1n, offset);
+    }
+    const offsets: Record<string, number> = {
+      sequence: 208,
+      owner: 72,
+      mint: 104,
+      side: 216,
+      sum: 192,
+    };
+    if (mutation in offsets) b[offsets[mutation]] ^= 1;
+    logs.splice(i, 1, ...[a, b].map((bytes) => 'Program data: ' + bytes.toString('base64')));
+    if (mutation === 'nested')
+      logs.splice(i + 1, 1, 'Program Other invoke [3]', logs[i + 1], 'Program Other success');
+    if (mutation === 'truncated') logs.splice(i + 2);
+    const ix = raw.meta.innerInstructions.find((g: any) => g.index === 6).instructions[0];
+    if (mutation === 'budget' || mutation === 'mode') {
+      const packet = bs58.decode(ix.data);
+      packet[mutation === 'budget' ? 1 : 18] ^= 1;
+      ix.data = bs58.encode(packet);
+    }
+    verifyLotFills(tx, raw);
+    assert.equal(
+      jupiterComparison(tx, leg),
+      mutation === 'split' ? 'book-budget' : 'different-amounts',
+      mutation,
+    );
+  }
+});

@@ -98,7 +98,7 @@ const venues = new Map<string, [string, string]>([
     ['Saber StableSwap', 'saber-hq/stable-swap/blob/master/stable-swap-client/src/instruction.rs'],
   ],
 ]);
-export const poolDecoderVersion = 9;
+export const poolDecoderVersion = 10;
 const lateLayout = (program: string) =>
   officialClmmSources.has(program) ||
   propVenues.has(program) ||

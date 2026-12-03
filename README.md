@@ -89,6 +89,19 @@ The independent capture (SHA-256 `92be261aeeaeca581d255ac1d432d95b57a8efe59db13e
 
 The inspector shows System Program nonce operations separately. An initial advance alone identifies a candidate. **Check nonce history** compares the message hash with the [durable nonce](https://solana.com/docs/core/transactions/durable-nonces) derived from prior chain history. Missing evidence remains inconclusive. A failed transaction can still consume a nonce.
 
+### Decoder 10 · follow-up on 2,400 transactions
+
+The nine exceptions above now reconcile. Reverse Denali swaps retain an inferred layout label. [The Vault](https://github.com/SolanaVault/liquid-unstaker-client/blob/b4ab3ee905e1d4505cea6ce714281db53091d2f9/programs/liquid-unstaker/idls/liquid_unstaker.json) uses the BuyLst accounts. Direct reserve returns, including [Jupiter Perps](https://idl.solana.com/api/idl?programId=PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu) request closures, retain an inference warning. Phoenix and Manifest show the unspent budget only when matching fills support the calculation. WSOL accounting follows withdrawals and repeated account creation in execution order. Self-transfers preserve the lot order.
+
+| Sample | With routes | Positive fills throughout | Including proven zero fills | Matched amounts and balances before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Previous 2,000 | 1,946 | 1,937 | 1,946 | 1,937 → 1,946 |
+| Independent 400 | 390 | 379 | 384 | 380 → 383 |
+
+All 88,832 account and asset checks on the previous captures reconcile. Of the 1,946 routes, 1,025 use at least one inferred venue layout. Nineteen transactions include inferred refunds. Agreement with the journal does not certify these inferences. Previously saved records retain their event IDs. Where an old origin spans multiple corrected movements, Stria may ask the investigator to select it again.
+
+The independent capture starts at finalized slot 477100984 with four batches spaced 6,200 slots apart (SHA-256 `775e212f600fd7949fe364c768db13b4d6955c9b183b5f7290cfecf6ae1b33f0`). Six routes remain incomplete. Four use unrecognized BinaryFi V4 variants, one has two ZeroFi executions for one Jupiter step and one spends from a different account in a round trip. Another transaction has unresolved SOL returns. These seven cases were also unresolved in the previous decoder. No previously strict route was lost.
+
 ### Earlier balance audit
 
 Of the previous 393, 75 had unexplained balance changes. Token-2022 withholding explains 36, Pump volume account closures and buyback fees explain 38, and one Jupiter YOLO rent refund is inferred from the matched account lifecycle, funding and signer credit. The inspector retains that warning. A further discrepancy outside those 75 belonged to a newly decoded Sanctum withdrawal. All balances reconcile when the inferred refund is included.

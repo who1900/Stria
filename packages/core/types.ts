@@ -111,6 +111,7 @@ export interface Action {
     hostRebate?: string;
     cashback?: { transfer: string; eventPath: string; accumulator: string };
     lotFill?: import('./lot-fills.js').LotFill;
+    bookBudget?: import('./lot-fills.js').BookBudget;
     /** Strict evidence requires the entire plan and execution record. */
     jupiterEvent?: JupiterAmounts & { variant: string };
     /** An independently decoded event without a verified route plan. */

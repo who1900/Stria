@@ -1,8 +1,6 @@
 import {
   SOL,
   SYSTEM,
-  TOKEN,
-  TOKEN22,
   WSOL,
   type Event,
   type NormalizedTransaction,
@@ -56,229 +54,268 @@ function rentWitnesses(rows: Instruction[]) {
   return rents;
 }
 
-// A net WSOL delta misses a wrap followed by an unwrap in the same transaction.
-// Replay temporary accounts only when the complete lifetime and backing are visible.
-// Keep existing identifiers for saved selections, including a principal previously
-// assigned to CloseAccount that actually left via UnwrapLamports.
+// A single net WSOL delta loses explicit withdrawals and can cancel an entire
+// close/reopen cycle. Replay in instruction order and commit only if both the
+// lamports and token ledgers reconcile. A close ends that account lifetime.
 export function settleNative(tx: NormalizedTransaction, rows: Instruction[]) {
   let changed = false;
+  const unresolved = new Map<string, Event[]>();
   let witnesses: ReturnType<typeof rentWitnesses> | undefined;
-  for (const b of tx.balances) {
+  const key = (r: { path: string; batchIndex?: number }) =>
+    r.path + (r.batchIndex == null ? '' : '/' + r.batchIndex);
+  accountLoop: for (const b of tx.balances) {
     if (b.asset.mint !== WSOL) continue;
     const account = b.account;
-    const steps = rows.filter(
-      ({ ix }) =>
-        [TOKEN, TOKEN22].includes(ix.programId) &&
-        ((ix.parsed?.type === 'syncNative' && ix.parsed.info.account === account) ||
-          (ix.parsed?.type === 'unwrapLamports' && ix.parsed.info.source === account)),
-    );
     const native = tx.balances.find((v) => v.account === account && v.asset.mint === SOL.mint);
     if (!native) continue;
     const relevant = tx.events.filter((e) => e.source === account || e.target === account);
+    const old = relevant.filter(
+      (e) => e.source === account && (e.kind === 'wrap' || e.kind === 'unwrap'),
+    );
     const closes = relevant.filter((e) => e.kind === 'close' && e.source === account);
     const rents = relevant.filter((e) => e.kind === 'rent' && e.target === account);
-    const temporary =
-      closes.length === 1 &&
-      rents.length === 1 &&
-      native.pre === '0' &&
-      native.post === '0' &&
-      b.pre === '0' &&
-      b.post === '0';
-    const rent = rents[0];
-    const create =
-      rent &&
-      rows.find(
-        (r) =>
-          r.path === rent.path &&
-          r.ix.programId === SYSTEM &&
-          ['createAccount', 'createAccountWithSeed'].includes(r.ix.parsed?.type),
-      )?.ix.parsed.info;
-    const witness =
-      create?.owner === b.asset.program &&
-      create.newAccount === account &&
-      create.source === rent.source
-        ? (witnesses ??= rentWitnesses(rows)).get(create.space)
-        : undefined;
-    const opened = rents.length === 1 && native.pre === '0' && b.pre === '0' && !!witness;
-    if (opened && BigInt(rent.amount) < witness.amount) continue;
-    const funding = opened ? BigInt(rent.amount) - witness.amount : 0n;
-    if (!steps.length && !opened) continue;
-    // A persistent reserve account can pay native SOL directly. An unknown
-    // pre-existing unsynced balance makes SyncNative ambiguous there.
-    if (
-      !temporary &&
-      (closes.length ||
-        (!opened && (rents.length || steps.some((r) => r.ix.parsed.type === 'syncNative'))))
-    )
-      continue;
-    const close = closes[0];
-    const old = relevant.filter((e) => e.kind === 'wrap' || e.kind === 'unwrap');
-    const next: Event[] = [];
-    let pending = 0n,
-      tokens = BigInt(b.pre),
-      valid = true,
-      closed = false,
-      initialized = !temporary && !opened;
-    const add = (path: string, kind: 'wrap' | 'unwrap', amount: bigint, target: string) => {
+    const steps = rows.filter(
+      ({ ix }) =>
+        ix.programId === b.asset.program &&
+        ((ix.parsed?.type === 'syncNative' && ix.parsed.info.account === account) ||
+          (ix.parsed?.type === 'unwrapLamports' && ix.parsed.info.source === account)),
+    );
+    if (!steps.length && !rents.length) continue;
+    if (closes.length > 1 || steps.some((r) => r.ix.parsed.type === 'unwrapLamports'))
+      unresolved.set(account, [...old, ...closes]);
+    const existing = native.pre !== '0';
+    const movements = new Map<string, Event[]>();
+    for (const e of relevant) {
+      if (old.includes(e) || e.source === e.target) continue;
+      const k = key(e);
+      if (!movements.has(k)) movements.set(k, []);
+      movements.get(k)!.push(e);
+    }
+    let backing = BigInt(native.pre),
+      tokens = BigInt(b.pre);
+    let reserve = existing ? backing - tokens : undefined;
+    // Immediately after a sync the difference between backing and tokens is
+    // exactly the stored reserve. For accounts that stay open, undo later
+    // native-only movements to recover it even if the opening SOL was unsynced.
+    const lastSync = steps.filter((r) => r.ix.parsed.type === 'syncNative').at(-1);
+    if (existing && !closes.length && lastSync) {
+      reserve = BigInt(native.post) - BigInt(b.post);
+      for (const row of rows.slice(rows.indexOf(lastSync) + 1))
+        for (const e of movements.get(key(row)) ?? [])
+          if (e.asset.mint === SOL.mint)
+            reserve += e.source === account ? BigInt(e.amount) : -BigInt(e.amount);
+      if (reserve <= 0n || reserve > backing - tokens) continue;
+    }
+    let initialized = existing,
+      owner = b.owner;
+    let reason = '',
+      uncertain = false,
+      initial = existing;
+    const updates = new Map<Event, Partial<Event>>();
+    const next: Event[] = [],
+      funding: Event[] = [];
+    const warning =
+      'WSOL reserve on ' +
+      account +
+      ' · Only visible funding is counted at SyncNative. The closing SOL return may include previously unsynced funds.';
+    const add = (row: Instruction, kind: 'wrap' | 'unwrap', amount: bigint, target: string) => {
       if (!amount) return;
-      const previous =
-        old.find((e) => e.kind === kind && e.path === path) ??
-        (kind === 'unwrap' &&
-        old.length === 1 &&
-        old[0].kind === kind &&
-        old[0].target === target &&
-        old[0].amount === String(amount)
-          ? old[0]
-          : undefined);
       next.push({
-        id: previous?.id ?? tx.signature + ':' + path + ':' + kind,
+        id: tx.signature + ':' + key(row) + ':' + kind,
         signature: tx.signature,
         slot: tx.slot,
         transactionIndex: tx.index,
         time: tx.time,
         ordinal: tx.events.length + next.length,
-        path,
+        path: row.path,
+        ...(row.batchIndex == null ? {} : { batchIndex: row.batchIndex }),
         kind,
         source: account,
         target,
         asset: b.asset,
         amount: String(amount),
         program: b.asset.program,
-        ...(kind === 'wrap' ? { targetOwner: b.owner } : { sourceOwner: b.owner }),
-        evidence: tx.signature + ' / instruction ' + path,
+        ...(kind === 'wrap' ? { targetOwner: owner } : { sourceOwner: owner }),
+        ...(kind === 'wrap' && uncertain ? { warning } : {}),
+        evidence: tx.signature + ' / instruction ' + key(row) + reason,
       });
     };
     for (const row of rows) {
       const { ix, path } = row;
-      if (path === rent?.path) pending += funding;
+      for (const e of movements.get(key(row)) ?? []) {
+        const n = BigInt(e.amount);
+        if (rents.includes(e)) {
+          const create = ix.parsed?.info;
+          if (
+            initialized ||
+            reserve !== undefined ||
+            backing ||
+            ix.programId !== SYSTEM ||
+            !['createAccount', 'createAccountWithSeed'].includes(ix.parsed?.type) ||
+            create.owner !== b.asset.program ||
+            create.newAccount !== account ||
+            create.source !== e.source
+          )
+            continue accountLoop;
+          const witness = (witnesses ??= rentWitnesses(rows)).get(create.space);
+          if (witness && n < witness.amount) continue accountLoop;
+          reserve = witness?.amount ?? n;
+          backing += n;
+          if (witness && n > reserve) {
+            reason = ' · same-size ATA rent at instruction ' + witness.path;
+            updates.set(e, { amount: String(reserve), evidence: e.evidence + reason });
+            funding.push({
+              ...e,
+              actionId: undefined,
+              id: tx.signature + ':' + path + ':funding',
+              kind: 'transfer',
+              amount: String(n - reserve),
+              evidence: e.evidence + reason,
+              ordinal: tx.events.length + funding.length,
+            });
+          }
+        } else if (closes.includes(e)) {
+          if (
+            !initialized ||
+            reserve === undefined ||
+            backing - tokens < reserve ||
+            ix.programId !== b.asset.program ||
+            ix.parsed?.type !== 'closeAccount' ||
+            ix.parsed.info.account !== account ||
+            ix.parsed.info.destination !== e.target
+          )
+            continue accountLoop;
+          add(row, 'unwrap', tokens, e.target);
+          updates.set(e, {
+            amount: String(backing - tokens),
+            evidence: e.evidence + reason,
+            ...(uncertain ? { warning } : {}),
+          });
+          initialized = false;
+          initial = false;
+          uncertain = false;
+          reason = '';
+          reserve = undefined;
+          backing = 0n;
+          tokens = 0n;
+        } else if (e.asset.mint === SOL.mint || e.asset.mint === WSOL) {
+          const delta = e.target === account ? n : -n;
+          backing += delta;
+          if (e.asset.mint === WSOL) tokens += delta;
+        }
+      }
       if (
         ix.programId === b.asset.program &&
         /^initializeAccount/.test(ix.parsed?.type) &&
-        ix.parsed.info.account === account &&
-        ix.parsed.info.mint === WSOL
+        ix.parsed.info.account === account
       ) {
-        if (opened) {
-          if (initialized || closed || pending < 0n) {
-            valid = false;
-            break;
-          }
-          add(path, 'wrap', pending, account);
-          tokens += pending;
-          pending = 0n;
-        }
-        initialized = true;
-      }
-      for (const e of relevant) {
         if (
-          e.path !== path ||
-          e.batchIndex !== row.batchIndex ||
-          old.includes(e) ||
-          e === close ||
-          e === rents[0]
+          initialized ||
+          reserve === undefined ||
+          ix.parsed.info.mint !== WSOL ||
+          backing < reserve
         )
-          continue;
-        const delta = (e.target === account ? 1n : -1n) * BigInt(e.amount);
-        if (e.asset.mint === WSOL) tokens += delta;
-        else if (e.asset.mint === SOL.mint) pending += delta;
+          continue accountLoop;
+        owner = ix.parsed.info.owner;
+        initialized = true;
+        tokens = backing - reserve;
+        add(row, 'wrap', tokens, account);
       }
       if (steps.includes(row)) {
-        if (!initialized || closed || pending < 0n) {
-          valid = false;
-          break;
-        }
+        if (!initialized || reserve === undefined) continue accountLoop;
         if (ix.parsed.type === 'syncNative') {
-          add(path, 'wrap', pending, account);
-          tokens += pending;
-          pending = 0n;
+          // Pre-existing native backing includes rent and possibly unsynced SOL.
+          // If the account closes we cannot distinguish the two retrospectively.
+          uncertain = initial && closes.length > 0;
+          const n = backing - reserve - tokens;
+          if (n < 0n) continue accountLoop;
+          add(row, 'wrap', n, account);
+          tokens += n;
         } else {
           const { amount, destination } = ix.parsed.info;
+          // SPL UnwrapLamports without an amount withdraws the entire token balance.
           if (
             !destination ||
-            !/^\d+$/.test(String(amount)) ||
-            (typeof amount === 'number' && !Number.isSafeInteger(amount))
-          ) {
-            valid = false;
-            break;
-          }
-          const n = BigInt(amount);
-          if (n > tokens) {
-            valid = false;
-            break;
-          }
-          add(path, 'unwrap', n, destination);
+            destination === account ||
+            !tx.balances.some((v) => v.account === destination && v.asset.mint === SOL.mint) ||
+            (amount != null &&
+              (!/^\d+$/.test(String(amount)) ||
+                (typeof amount === 'number' && !Number.isSafeInteger(amount)))) ||
+            (amount == null && uncertain)
+          )
+            continue accountLoop;
+          const n = amount == null ? tokens : BigInt(amount);
+          if (n > tokens) continue accountLoop;
+          add(row, 'unwrap', n, destination);
+          backing -= n;
           tokens -= n;
         }
       }
-      if (tokens < 0n) {
-        valid = false;
-        break;
-      }
-      if (path === close?.path) {
-        if (!initialized || pending !== 0n) {
-          valid = false;
-          break;
-        }
-        add(path, 'unwrap', tokens, close.target);
-        tokens = 0n;
-        closed = true;
-      }
+      if (tokens < 0n || backing < tokens + (reserve ?? 0n)) continue accountLoop;
     }
     if (
-      !valid ||
-      !initialized ||
-      closed !== temporary ||
+      backing !== BigInt(native.post) ||
       tokens !== BigInt(b.post) ||
-      pending ||
-      new Set(next.map((e) => e.id)).size !== next.length
+      (!initialized && reserve !== undefined)
     )
       continue;
-    if (temporary) {
-      const gross =
-        BigInt(close.amount) +
-        old.filter((e) => e.kind === 'unwrap').reduce((n, e) => n + BigInt(e.amount), 0n);
-      const principal = next
-        .filter((e) => e.kind === 'unwrap')
-        .reduce((n, e) => n + BigInt(e.amount), 0n);
-      if (gross - principal !== BigInt(rent.amount) - funding) continue;
-    } else if (
-      BigInt(native.post) - BigInt(native.pre) !==
-      BigInt(b.post) - BigInt(b.pre) + (opened ? witness.amount : 0n)
-    )
-      continue;
+    // Preserve the identity of a previously misplaced withdrawal when the
+    // same amount went to the same recipient at a different instruction.
+    const remaining = new Set(next);
+    const unmatched = new Set(old);
+    const bind = (o: Event, e: Event) => {
+      e.id = o.id;
+      remaining.delete(e);
+      unmatched.delete(o);
+    };
+    const matches = (o: Event, e: Event) =>
+      o.kind === e.kind && o.target === e.target && o.amount === e.amount;
+    for (const o of unmatched) {
+      const e = next.find((e) => remaining.has(e) && key(o) === key(e) && matches(o, e));
+      if (e) bind(o, e);
+    }
+    for (const o of unmatched) {
+      const candidates = [...remaining].filter((e) => matches(o, e));
+      if (candidates.length === 1) bind(o, candidates[0]);
+    }
+    for (const o of unmatched) {
+      const e = next.find(
+        (e) => remaining.has(e) && key(o) === key(e) && o.kind === e.kind && o.target === e.target,
+      );
+      if (e) bind(o, e);
+    }
+    // A net placeholder at close may name the wrong destination entirely.
+    // Never keep its ID on an unrelated payment to another recipient.
+    if (new Set(next.map((e) => e.id)).size !== next.length) continue;
+    unresolved.delete(account);
     if (
-      !funding &&
-      next.length === old.length &&
+      !funding.length &&
+      !unmatched.size &&
+      !remaining.size &&
+      [...updates].every(
+        ([e, patch]) => patch.amount === e.amount && patch.warning === e.warning,
+      ) &&
       next.every((e) =>
         old.some(
-          (o) =>
-            o.path === e.path &&
-            o.kind === e.kind &&
-            o.amount === e.amount &&
-            o.target === e.target,
+          (o) => o.id === e.id && key(o) === key(e) && matches(o, e) && o.warning === e.warning,
         ),
       )
     )
       continue;
-    if (funding && witness) {
-      const reason = ' · same-size ATA rent at instruction ' + witness.path;
-      rent.amount = String(witness.amount);
-      rent.evidence += reason;
-      if (temporary) close.evidence += reason;
-      for (const e of next) e.evidence += reason;
-      // Split the actual System debit. The following initialization converts
-      // the excess to WSOL. Neither operation creates a second SOL payment.
-      tx.events.push({
-        ...rent,
-        actionId: undefined,
-        id: tx.signature + ':' + rent.path + ':funding',
-        kind: 'transfer',
-        amount: String(funding),
-        ordinal: tx.events.length,
-      });
+    for (const [e, patch] of updates) {
+      Object.assign(e, patch);
+      if (patch.warning && !tx.warnings.includes(patch.warning)) tx.warnings.push(patch.warning);
     }
-    if (temporary) close.amount = rent.amount;
-    tx.events = tx.events.filter((e) => !old.includes(e)).concat(next);
+    tx.events = tx.events.filter((e) => !old.includes(e)).concat(funding, next);
     changed = true;
+  }
+  for (const [account, estimates] of unresolved) {
+    const warning =
+      'Unverified WSOL replay on ' +
+      account +
+      ' · The withdrawals could not be reconciled in instruction order. Net amounts alone cannot identify their timing or recipients.';
+    if (!tx.warnings.includes(warning)) tx.warnings.push(warning);
+    for (const e of estimates) e.warning ??= warning;
   }
   return changed;
 }
@@ -304,9 +341,9 @@ export function alignNativeOrigin(
       (e) =>
         e.kind === 'transfer' &&
         e.target === account &&
+        e.path === root.path &&
         e.id === tx.signature + ':' + e.path + ':funding',
     );
-    if (!funding) return;
     const principal =
       root.kind === 'rent'
         ? funding
@@ -317,10 +354,17 @@ export function alignNativeOrigin(
               e.source === account &&
               e.target === root.target,
           );
-    if (!principal || principal.path !== root.path) return;
-    const gross = BigInt(principal.amount) + BigInt(root.amount);
-    if (BigInt(s.rootAmount) > gross) return;
-    if (BigInt(s.rootAmount) === gross) {
+    // An old close may have included earlier explicit withdrawals. Only a
+    // principal at the selected instruction can replace that gross selection.
+    const earlierWithdrawal =
+      root.kind === 'close' &&
+      tx.events.some(
+        (e) => e.kind === 'unwrap' && e.source === account && e.ordinal < root.ordinal,
+      );
+    if (!principal && !earlierWithdrawal) return;
+    const gross = BigInt(principal?.amount ?? '0') + BigInt(root.amount);
+    if (BigInt(s.rootAmount) > gross && !earlierWithdrawal) return;
+    if (principal && BigInt(s.rootAmount) === gross) {
       s.rootEventId = principal.id;
       s.rootAmount = principal.amount;
       tx.warnings.push(
@@ -334,7 +378,7 @@ export function alignNativeOrigin(
       tx.warnings.push(
         'The saved partial origin at instruction ' +
           root.path +
-          ' included an account reserve. Select the principal or the reserve to resume attribution.',
+          ' spans separate movements. Select the intended movement to resume attribution.',
       );
     }
     return;

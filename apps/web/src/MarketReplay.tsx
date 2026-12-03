@@ -3,6 +3,7 @@ import { ArrowRight, ExternalLink } from 'lucide-react';
 import { marketMint, type MarketReplay as Series } from '../../../packages/core/market-replay';
 import {
   formatAmount,
+  instructionKey,
   short,
   type Action,
   type Event,
@@ -468,6 +469,8 @@ function ExecutionEvidence({
       'Jupiter reports the instruction input limit. The transfer shows the actual debit. The output matches.',
     'lot-budget':
       'The venue filled whole trading lots. This stage left part of the Jupiter budget unspent.',
+    'book-budget':
+      'Jupiter reports the order budget. The fill records and token transfers agree on the actual spend and output.',
     'quote-budget':
       'Jupiter reports the RFQ input budget. The maker received the executed amount above.',
     'different-amounts':
@@ -521,7 +524,13 @@ function ExecutionEvidence({
       )}
       {e && (
         <details
-          open={conflict || result === 'input-limit' || result === 'lot-budget' || undefined}
+          open={
+            conflict ||
+            result === 'input-limit' ||
+            result === 'lot-budget' ||
+            result === 'book-budget' ||
+            undefined
+          }
         >
           <summary className={conflict ? 'mr-warning' : undefined}>
             {
@@ -534,6 +543,7 @@ function ExecutionEvidence({
                   : 'Jupiter amounts reconcile with fees',
                 'input-limit': 'Jupiter limit exceeds the actual debit',
                 'lot-budget': 'Jupiter budget · whole lots filled',
+                'book-budget': 'Order filled below the Jupiter budget',
                 'quote-budget': 'Jupiter reports the quote budget',
                 'different-amounts': 'Jupiter amounts differ',
                 'different-mints': 'Jupiter mints differ',
@@ -563,6 +573,20 @@ function ExecutionEvidence({
               Spent {amount(input, input.amount)} · Below limit by{' '}
               {amount(input, String(BigInt(e.inputAmount) - BigInt(input.amount)))}
             </small>
+          )}
+          {result === 'book-budget' && swap.bookBudget && (
+            <>
+              <small>
+                Spent {amount(input, swap.bookBudget.spent)} · Unspent{' '}
+                {amount(input, swap.bookBudget.remainder)}
+              </small>
+              <small>
+                {swap.bookBudget.evidence}{' '}
+                <a href={swap.bookBudget.source} {...external}>
+                  Order rules ↗
+                </a>
+              </small>
+            </>
           )}
           {result === 'lot-budget' && swap.lotFill && (
             <>
@@ -720,20 +744,50 @@ function total(events: Event[]) {
 // the quoted fill and proceeds, even when the token account is also the trader.
 function NativeSettlement({ tx }: { tx: NormalizedTransaction }) {
   const refunds = tx.events.filter(
-    (e) => e.warning && /^Inferred (rent|temporary account) refund/.test(e.warning),
+    (e) =>
+      e.warning && /^Inferred ((rent|(?:temporary )?account) refund|manager fee)/.test(e.warning),
   );
   const funding = tx.events.filter(
     (e) => e.kind === 'transfer' && e.id === tx.signature + ':' + e.path + ':funding',
   );
-  if (!refunds.length && !funding.length) return null;
+  const closes = tx.events.filter((e) => e.kind === 'close' && !e.id.includes(':native-'));
+  const unwraps = tx.events.filter((e) => e.kind === 'unwrap');
+  const closeFor = (e: Event) =>
+    closes.find((c) => c.source === e.source && instructionKey(c) === instructionKey(e));
+  const detailed = unwraps.filter(
+    (e) => !closeFor(e) || closes.filter((c) => c.source === e.source).length > 1,
+  );
+  if (!refunds.length && !funding.length && !detailed.length) return null;
   return (
     <>
+      {detailed.length > 0 && (
+        <details className="mr-fees">
+          <summary>
+            WSOL → SOL · {detailed.length} {detailed.length === 1 ? 'conversion' : 'conversions'}
+          </summary>
+          {detailed.map((e) => {
+            const close = closeFor(e);
+            return (
+              <small key={e.id}>
+                Instruction {instructionKey(e)} · {close ? 'At close' : 'Withdrawal'} · {amount(e)}{' '}
+                →{' '}
+                <a {...external} href={'https://solscan.io/account/' + e.target}>
+                  {short(e.target)}
+                </a>
+                {close && <> · Separate account return {amount(close)}</>}
+              </small>
+            );
+          })}
+        </details>
+      )}
       {refunds.map((e) => (
         <details key={e.id} className="mr-fees">
           <summary className="mr-warning">
-            {e.warning?.startsWith('Inferred rent')
-              ? 'Inferred rent refund'
-              : 'Inferred account refund'}{' '}
+            {e.kind === 'fee'
+              ? 'Inferred manager fee'
+              : e.warning?.startsWith('Inferred rent')
+                ? 'Inferred rent refund'
+                : 'Inferred account refund'}{' '}
             · {amount(e)}
           </summary>
           <small>{e.warning}</small>
@@ -752,9 +806,13 @@ function NativeSettlement({ tx }: { tx: NormalizedTransaction }) {
         const rent = tx.events.find(
           (x) => x.kind === 'rent' && x.path === e.path && x.target === e.target,
         );
-        const close = tx.events.find((x) => x.kind === 'close' && x.source === e.target);
+        const close = closes.find((x) => x.source === e.target && x.ordinal > e.ordinal);
         const unwrapped = tx.events.find(
-          (x) => x.kind === 'unwrap' && x.source === e.target && x.path === close?.path,
+          (x) =>
+            close &&
+            x.kind === 'unwrap' &&
+            x.source === e.target &&
+            instructionKey(x) === instructionKey(close),
         );
         return (
           <details key={e.id} className="mr-fees">
@@ -772,7 +830,13 @@ function NativeSettlement({ tx }: { tx: NormalizedTransaction }) {
               </small>
             )}
             {tx.events
-              .filter((x) => x.kind === 'wrap' && x.source === e.target)
+              .filter(
+                (x) =>
+                  x.kind === 'wrap' &&
+                  x.source === e.target &&
+                  x.ordinal >= e.ordinal &&
+                  (!close || x.ordinal < close.ordinal),
+              )
               .map((x) => (
                 <small key={x.id}>
                   Wrapped {amount(x)} · instruction {x.path}
@@ -1132,7 +1196,7 @@ export function MarketReplay({
       ))}
       {verified.warnings
         .filter((w) =>
-          /^(Inferred rent refund|Trace origin adjusted|Token-2022 fee schedules|Jupiter [\d.]+ · Cannot verify)/.test(
+          /^(WSOL reserve on |Unverified WSOL replay|WSOL close backing|Trace origin adjusted|Token-2022 fee schedules|Jupiter [\d.]+ · Cannot verify)/.test(
             w,
           ),
         )
