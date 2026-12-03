@@ -42,6 +42,7 @@ export interface Event {
   time: number | null;
   ordinal: number;
   path: string;
+  batchIndex?: number;
   kind: Kind;
   source: string;
   target: string;
@@ -61,7 +62,18 @@ export interface Balance {
   pre: string;
   post: string;
 }
+export function instructionKey(e: Pick<Event, 'path' | 'batchIndex'>) {
+  return e.batchIndex == null ? e.path : e.path + '/' + e.batchIndex;
+}
+export interface ZeroExecution {
+  path: string;
+  report: string;
+  market: string;
+  input: string;
+  output: string;
+}
 export interface Action {
+  zeroExecutions?: ZeroExecution[];
   /** Exclusive inner instruction index for this CPI subtree, when stack heights are available. */
   innerEnd?: number;
   id: string;
@@ -89,6 +101,7 @@ export interface Action {
     output: string;
     fees?: string[];
     hostRebate?: string;
+    lotFill?: import('./lot-fills.js').LotFill;
     /** Router evidence confirms execution quantities independently of the venue pool layout. */
     jupiterEvent?: {
       path: string;

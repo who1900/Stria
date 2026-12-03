@@ -1,3 +1,4 @@
+import { verifyLotFills } from './lot-fills.js';
 import { verifyJupiter } from './jupiter-evidence.js';
 import { settleNative } from './native-settlement.js';
 import { decodeNativeAdjustments } from './native-adjustments.js';
@@ -149,7 +150,7 @@ export function normalize(
     const fee = (computePrice * computeLimit + 999_999n) / 1_000_000n;
     if (fee <= BigInt(tx.fee)) tx.priorityFee = fee.toString();
   }
-  let ordinal = 0;
+  let ordinaryId = 0;
   const emit = (
     e: Omit<
       Event,
@@ -157,7 +158,9 @@ export function normalize(
     >,
   ) => {
     if (BigInt(e.amount) < 0n) throw new Error('Negative event amount');
-    const n = ordinal++;
+    // A batch is one CPI. Give its children their own namespace so decoding it
+    // never renumbers later transfers referenced by saved maps and annotations.
+    const n = e.batchIndex == null ? ordinaryId++ : 'batch-' + e.batchIndex + '-' + e.kind;
     tx.events.push({
       ...e,
       id: `${signature}:${e.path}:${n}`,
@@ -165,8 +168,10 @@ export function normalize(
       slot: tx.slot,
       transactionIndex: tx.index,
       time: tx.time,
-      ordinal: n,
-      evidence: `${signature} / instruction ${e.path}`,
+      ordinal: tx.events.length,
+      evidence:
+        `${signature} / instruction ${e.path}` +
+        (e.batchIndex == null ? '' : ' · batch item ' + (e.batchIndex + 1)),
     });
   };
   emit({
@@ -413,6 +418,29 @@ export function normalize(
         });
     }
     if (program === TOKEN || program === TOKEN22) {
+      const location = row.batchIndex == null ? { path } : { path, batchIndex: row.batchIndex };
+      if (
+        row.batchIndex != null &&
+        ![
+          'transfer',
+          'transferChecked',
+          'transferCheckedWithFee',
+          'mintTo',
+          'mintToChecked',
+          'burn',
+          'burnChecked',
+          'closeAccount',
+          'syncNative',
+          'initializeAccount',
+          'initializeAccount2',
+          'initializeAccount3',
+          'initializeMint',
+          'initializeMint2',
+        ].includes(type)
+      )
+        tx.warnings.push(
+          'Unparsed token batch item ' + (row.batchIndex + 1) + ' at ' + path + ' (' + type + ')',
+        );
       if (type === 'transfer' || type === 'transferChecked' || type === 'transferCheckedWithFee') {
         const src = tokenInfo.get(info.source),
           dst = tokenInfo.get(info.destination);
@@ -430,7 +458,7 @@ export function normalize(
         const fee = integer(info.feeAmount?.amount ?? info.feeAmount ?? info.fee ?? 0);
         if (fee > amount) throw new Error('Token fee exceeds transfer');
         emit({
-          path,
+          ...location,
           kind: 'transfer',
           source: info.source,
           target: info.destination,
@@ -443,7 +471,7 @@ export function normalize(
         });
         if (fee)
           emit({
-            path,
+            ...location,
             kind: 'fee',
             source: info.source,
             target: `withheld:${info.destination}`,
@@ -468,7 +496,7 @@ export function normalize(
           continue;
         }
         emit({
-          path,
+          ...location,
           kind: minting ? 'mint' : 'burn',
           source: minting ? 'system:mint' : account,
           target: minting ? account : 'system:burn',
@@ -492,7 +520,7 @@ export function normalize(
             }
           if (amount >= 0n)
             emit({
-              path,
+              ...location,
               kind: 'close',
               source: info.account,
               target: info.destination,
@@ -601,6 +629,7 @@ export function normalize(
   decodeOkxSwap(tx, raw);
   decodePoolSwaps(tx, raw);
   verifyJupiter(tx, raw);
+  verifyLotFills(tx, raw);
   decodeMovementEvidence(tx, raw);
   return tx;
 }
@@ -608,13 +637,33 @@ export function normalize(
 function instructionRows(raw: any) {
   const msg = raw.transaction.message,
     m = raw.meta;
-  const instructions: { ix: any; path: string; top: number; parent?: Action }[] = [];
+  const instructions: { ix: any; path: string; top: number; batchIndex?: number }[] = [];
+  function add(ix: any, path: string, top: number) {
+    const key = msg.accountKeys[ix.programIdIndex];
+    const program = ix.programId ?? key?.pubkey ?? key;
+    if (ix.parsed?.type !== 'batch' || ![TOKEN, TOKEN22].includes(program)) {
+      instructions.push({ ix, path, top });
+      return;
+    }
+    const children = ix.parsed.info?.instructions;
+    if (!Array.isArray(children)) throw new Error('Invalid token batch at ' + path);
+    children.forEach((parsed: any, batchIndex: number) => {
+      if (!parsed?.type || parsed.type === 'batch' || !parsed.info)
+        throw new Error('Invalid token batch item at ' + path + ' / ' + batchIndex);
+      instructions.push({
+        ix: { programId: program, stackHeight: ix.stackHeight, parsed },
+        path,
+        top,
+        batchIndex,
+      });
+    });
+  }
   (msg.instructions ?? []).forEach((ix: any, i: number) => {
-    instructions.push({ ix, path: String(i), top: i });
+    add(ix, String(i), i);
     for (const [j, inner] of (
       m.innerInstructions?.find((x: any) => x.index === i)?.instructions ?? []
     ).entries())
-      instructions.push({ ix: inner, path: `${i}.${j}`, top: i });
+      add(inner, `${i}.${j}`, i);
   });
 
   return instructions;
@@ -668,11 +717,48 @@ export function applyTransferFees(
 }
 // Saved snapshots keep their event identifiers and are upgraded only against
 // their original, hash-checked evidence.
-export function upgradePoolSwaps(tx: NormalizedTransaction, raw: any) {
-  const settled = settleNative(tx, instructionRows(raw));
+export function upgradePoolSwaps(
+  tx: NormalizedTransaction,
+  raw: any,
+  registry?: { programs: ProgramSpec[]; tips: string[] },
+) {
+  const rows = instructionRows(raw);
+  // A missed token batch changes accounting itself, including the owning
+  // action and any native close. Replay from the verified original in that case.
+  if (rows.some((r) => r.batchIndex != null) && !tx.events.some((e) => e.batchIndex != null)) {
+    if (!registry) throw new Error('Token batch replay requires the program registry');
+    const fresh = normalize(raw, registry.programs, registry.tips, tx.source);
+    if (tx.transferFeeSchedules) applyTransferFees(fresh, tx.transferFeeSchedules);
+    const byId = new Map(fresh.events.map((e) => [e.id, e]));
+    for (const old of tx.events) {
+      const next = byId.get(old.id);
+      if (
+        !next ||
+        old.source !== next.source ||
+        old.target !== next.target ||
+        old.asset.id !== next.asset.id ||
+        old.kind !== next.kind
+      )
+        throw new Error('Cannot preserve saved transfer ' + old.id + ' during token batch replay');
+    }
+    const assets = new Map([...tx.balances, ...tx.events].map((x) => [x.asset.id, x.asset]));
+    for (const x of [...fresh.balances, ...fresh.events])
+      x.asset = assets.get(x.asset.id) ?? x.asset;
+    for (const e of fresh.events) e.transactionIndex = tx.index;
+    Object.assign(tx, {
+      events: fresh.events,
+      actions: fresh.actions,
+      balances: fresh.balances,
+      warnings: fresh.warnings,
+      poolDecoderVersion: fresh.poolDecoderVersion,
+    });
+    return;
+  }
+  const settled = settleNative(tx, rows);
   if (decodeNativeAdjustments(tx, raw) || settled) {
     recheck(tx);
   }
   decodePoolSwaps(tx, raw);
   verifyJupiter(tx, raw);
+  verifyLotFills(tx, raw);
 }

@@ -1,3 +1,4 @@
+import { usesSwapLimit } from './extra-venues.js';
 import { JUPITER } from './pool-routers.js';
 import { SOL, WSOL, type Action, type Event, type NormalizedTransaction } from './types.js';
 
@@ -51,6 +52,22 @@ export function jupiterComparison(tx: NormalizedTransaction, leg: MarketLeg) {
     output.amount === e.outputAmount
   )
     return 'quote-budget';
+  if (
+    usesSwapLimit(action.program) &&
+    action.args.maximum_amount_in === e.inputAmount &&
+    BigInt(input.amount) < BigInt(e.inputAmount) &&
+    output.amount === e.outputAmount
+  )
+    return 'input-limit';
+  const lot = swap.lotFill;
+  if (
+    lot &&
+    lot.budget === e.inputAmount &&
+    lot.spent === input.amount &&
+    e.outputAmount === output.amount &&
+    BigInt(lot.spent) + BigInt(lot.remainder) === BigInt(lot.budget)
+  )
+    return 'lot-budget';
   return 'different-amounts';
 }
 
@@ -61,6 +78,8 @@ export interface MarketRoute {
   receipts: Event[];
   warnings: string[];
   circularSettlement?: boolean;
+  rebates?: Event[];
+  alternateReceipt?: boolean;
 }
 
 export function nonPoolReason(program: string) {
@@ -164,6 +183,7 @@ function destinations(router: Action, events: Event[]) {
   const account = a.destinationTokenAccount ?? a.user_destination ?? a.userDestinationTokenAccount;
   return events.filter(
     (e) =>
+      BigInt(e.amount) > 0n &&
       (e.kind === 'transfer' ||
         (['wrap', 'unwrap'].includes(e.kind) && a.destinationMint === WSOL)) &&
       contains(router, e.path) &&
@@ -208,6 +228,87 @@ function routeInputs(route: MarketRoute, events: Event[]) {
   return new Set(debits.map((e) => key(e.source, e.asset.mint))).size === 1 ? debits : [];
 }
 
+// For exceptional settlement paths require an exact account delta and
+// exhaustively identify every non-zero movement in that asset.
+function reconciled(
+  tx: NormalizedTransaction,
+  account: string,
+  asset: string,
+  owner: string,
+  expected: Event[],
+) {
+  const balance = tx.balances.find((b) => b.account === account && b.asset.id === asset);
+  if (!owner || !balance || balance.owner !== owner) return false;
+  const movements = tx.events.filter(
+    (e) =>
+      e.asset.id === asset &&
+      BigInt(e.amount) > 0n &&
+      (e.source === account || e.target === account),
+  );
+  if (movements.length !== expected.length || movements.some((e) => !expected.includes(e)))
+    return false;
+  const net = movements.reduce(
+    (n, e) =>
+      n +
+      (e.target === account ? BigInt(e.amount) : 0n) -
+      (e.source === account ? BigInt(e.amount) : 0n),
+    0n,
+  );
+  return BigInt(balance.post) - BigInt(balance.pre) === net;
+}
+
+// A zero-sized parallel branch can point to an unused destination. Only
+// accept the other credit if the trader owns both ends and the books balance.
+function splitReceipt(tx: NormalizedTransaction, route: MarketRoute, boundary: Event[]) {
+  const { router, legs, inputs } = route;
+  if (
+    router?.program !== JUPITER ||
+    !router.zeroExecutions?.length ||
+    legs.length !== 1 ||
+    route.warnings.length ||
+    boundary.length
+  )
+    return;
+  const a = router.accounts,
+    { input, output } = legs[0],
+    owner = a.userTransferAuthority;
+  if (
+    a.programAuthority ||
+    inputs.length !== 1 ||
+    inputs[0] !== input ||
+    input.sourceOwner !== owner ||
+    output.targetOwner !== owner ||
+    output.asset.mint !== a.destinationMint ||
+    output.target === a.destinationTokenAccount ||
+    jupiterComparison(tx, legs[0]) !== 'exact'
+  )
+    return;
+  for (const zero of router.zeroExecutions) {
+    const debit = tx.events.find((e) => e.id === zero.input),
+      credit = tx.events.find((e) => e.id === zero.output);
+    if (
+      !debit ||
+      !credit ||
+      debit.amount !== '0' ||
+      credit.amount !== '0' ||
+      debit.source !== input.source ||
+      debit.asset.id !== input.asset.id ||
+      credit.target !== a.destinationTokenAccount ||
+      credit.asset.id !== output.asset.id ||
+      credit.targetOwner !== owner
+    )
+      return;
+  }
+  if (
+    !reconciled(tx, input.source, input.asset.id, owner, [input]) ||
+    !reconciled(tx, output.target, output.asset.id, owner, [output]) ||
+    !reconciled(tx, a.destinationTokenAccount, output.asset.id, owner, [])
+  )
+    return;
+  boundary.push(output);
+  route.alternateReceipt = true;
+}
+
 // Some circular Jupiter trades specify an unused boundary account. Accept the
 // actual round trip only if both ends are executed pool transfers, every step
 // connects, the trader owns the account and its full balance change reconciles.
@@ -243,22 +344,22 @@ function closedTrade(tx: NormalizedTransaction, route: MarketRoute, boundary: Ev
     return;
   if (legs.slice(1).some((leg, i) => !legs[i].onward.some((m) => m.nextActionId === leg.action.id)))
     return;
-  const balance = tx.balances.find((b) => b.account === account && b.asset.id === first.asset.id);
-  if (
-    !balance ||
-    BigInt(balance.post) - BigInt(balance.pre) !== BigInt(last.amount) - BigInt(first.amount)
-  )
+  const rebates = tx.events.filter(
+    (e) =>
+      e.target === account &&
+      e.targetOwner === a.userTransferAuthority &&
+      e.kind === 'transfer' &&
+      e.asset.id === first.asset.id &&
+      legs.some(
+        (l) =>
+          l.action.poolSwap.hostRebate === e.id &&
+          l.action.poolSwap.fees?.includes(e.id) &&
+          (e.source === l.input.target || e.source === l.output.source),
+      ),
+  );
+  if (!reconciled(tx, account, first.asset.id, a.userTransferAuthority, [first, last, ...rebates]))
     return;
-  if (
-    tx.events.some(
-      (e) =>
-        e !== first &&
-        e !== last &&
-        e.asset.id === first.asset.id &&
-        (e.source === account || e.target === account),
-    )
-  )
-    return;
+  if (rebates.length) route.rebates = rebates;
   route.inputs = [first];
   boundary.splice(0, boundary.length, last);
   route.circularSettlement = true;
@@ -336,7 +437,8 @@ export function marketRoutes(tx: NormalizedTransaction): MarketRoute[] {
     const { router } = route;
     const expected = Number(router?.args.marketPlanSteps);
     const decoded = new Set(route.legs.map((l) => l.action.path)).size;
-    if (expected > decoded)
+    const zeroPaths = new Set(router?.zeroExecutions?.map((z) => z.path));
+    if (expected > decoded + zeroPaths.size)
       route.warnings.push(
         'Verified pools for ' +
           decoded +
@@ -357,7 +459,7 @@ export function marketRoutes(tx: NormalizedTransaction): MarketRoute[] {
         route.warnings.push(a.protocol + ' · instruction ' + a.path + ' has no verified pool.');
       }
       for (const [path, program] of Object.entries(calls ?? {})) {
-        if (route.legs.some((l) => l.action.path === path)) continue;
+        if (zeroPaths.has(path) || route.legs.some((l) => l.action.path === path)) continue;
         const reason = nonPoolReason(program);
         if (reason) {
           route.warnings.push('Instruction ' + path + ' · ' + reason);
@@ -378,6 +480,7 @@ export function marketRoutes(tx: NormalizedTransaction): MarketRoute[] {
     const fees = new Set(route.legs.map((l) => l.action.poolSwap.hostRebate));
     const boundary = router ? destinations(router, events).filter((e) => !fees.has(e.id)) : [];
     closedTrade(tx, route, boundary);
+    splitReceipt(tx, route, boundary);
     const explicit =
       router &&
       (router.program === JUPITER ||

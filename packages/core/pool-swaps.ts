@@ -1,11 +1,15 @@
 import { officialClmm, officialClmmSources } from './official-clmm.js';
 import { bindAccounts, type Leg, type Layout } from './pool-layout.js';
+import { whaleLayout, whaleProgram } from './whale.js';
+import { flintLayout, flintProgram } from './flint.js';
+import { extraLayout, extraVenues } from './extra-venues.js';
 import bs58 from 'bs58';
 import { decodeSanctum, isSanctum } from './sanctum.js';
 import { decodeRfq, isRfq } from './rfq.js';
 import { propLayout, propVenues } from './prop-markets.js';
 import { otherLayout, otherVenues } from './other-markets.js';
 import {
+  instructionKey,
   SYSTEM,
   TOKEN,
   TOKEN22,
@@ -43,6 +47,9 @@ const empirical = new Set([bison, goon, quantum, solfi]);
 const saber = 'SSwpkEEcbUqx4vtoEByFjSkhKdCT862DNVb52nZg1UZ';
 const gh = 'https://github.com/';
 const venues = new Map<string, [string, string]>([
+  [whaleProgram, ['WhaleStreet', '']],
+  [flintProgram, ['Flint', '']],
+  ...extraVenues,
   ...propVenues,
   ...otherVenues,
   [bison, ['BisonFi', '']],
@@ -85,11 +92,18 @@ const venues = new Map<string, [string, string]>([
     ['Saber StableSwap', 'saber-hq/stable-swap/blob/master/stable-swap-client/src/instruction.rs'],
   ],
 ]);
-const version = 7;
+const version = 8;
+const lateLayout = (program: string) =>
+  officialClmmSources.has(program) ||
+  propVenues.has(program) ||
+  otherVenues.has(program) ||
+  extraVenues.has(program) ||
+  program === whaleProgram ||
+  program === flintProgram;
 export const isPoolProgram = (program: string) => venues.has(program);
 export function needsPoolSwaps(tx: NormalizedTransaction) {
   if (tx.failed || (tx.poolDecoderVersion ?? 0) >= version) return false;
-  if (tx.warnings.some((w) => w.startsWith('Unexplained SOL delta '))) return true;
+  if (tx.warnings.some((w) => /^Unexplained .+ delta /.test(w))) return true;
   const relevant = (id: string) =>
     isPoolProgram(id) || isRouterProgram(id) || isSanctum(id) || isRfq(id);
   return (
@@ -141,6 +155,9 @@ function layout(program: string, data: string, a: string[]): Layout | undefined 
   const bytes = bs58.decode(data),
     n = a.length;
   if (officialClmmSources.has(program)) return officialClmm(program, bytes, a);
+  if (program === whaleProgram) return whaleLayout(bytes, a);
+  if (program === flintProgram) return flintLayout(bytes, a);
+  if (extraVenues.has(program)) return extraLayout(program, bytes, a);
   if (propVenues.has(program)) return propLayout(program, bytes, a);
   if (otherVenues.has(program)) return otherLayout(program, bytes, a);
   const leg = bindAccounts(a);
@@ -360,14 +377,7 @@ export function fixedPoolAction(
   data: string,
   accounts: string[],
 ) {
-  if (
-    !isPoolProgram(program) ||
-    empirical.has(program) ||
-    officialClmmSources.has(program) ||
-    propVenues.has(program) ||
-    otherVenues.has(program)
-  )
-    return;
+  if (!isPoolProgram(program) || empirical.has(program) || lateLayout(program)) return;
   const l = layout(program, data, accounts);
   if (!l || !l.user || !l.legs[0][0].pool) return;
   return makeAction(signature, path, program, l);
@@ -458,11 +468,13 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
     );
   const key = (k: number | string): string => (typeof k === 'number' ? keys[k] : k);
   const program = (ix: any): string => ix.programId ?? keys[ix.programIdIndex];
-  const transfers = new Map(
-    tx.events
-      .filter((e) => e.kind === 'transfer' && [TOKEN, TOKEN22, SYSTEM, curve].includes(e.program))
-      .map((e) => [e.path, e]),
-  );
+  const transfers = new Map<string, Event[]>();
+  for (const e of tx.events) {
+    if (e.kind !== 'transfer' || ![TOKEN, TOKEN22, SYSTEM, curve].includes(e.program)) continue;
+    const group = transfers.get(e.path) ?? [];
+    group.push(e);
+    transfers.set(e.path, group);
+  }
   const actions = new Map(tx.actions.map((a) => [a.id, a]));
   for (const { index, instructions } of raw.meta.innerInstructions ?? []) {
     for (let j = -1; j < instructions.length; j++) {
@@ -510,13 +522,12 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
               program(nested) === dynamicVault &&
               [accounts[3], accounts[4]].includes(key(nested.accounts?.[0])));
         if (height !== depth + 1 && !(inVault && height === depth + 2)) continue;
-        const e = transfers.get(index + '.' + k);
-        if (
-          e &&
-          e.program === program(nested) &&
-          (p === curve || e.program === TOKEN || e.program === TOKEN22)
-        )
-          events.push(e);
+        for (const e of transfers.get(index + '.' + k) ?? [])
+          if (
+            e.program === program(nested) &&
+            (p === curve || e.program === TOKEN || e.program === TOKEN22)
+          )
+            events.push(e);
       }
       if (
         buybackFee !== undefined &&
@@ -556,7 +567,8 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
         const input = events.find((e) => e.id === fill.input)!;
         const output = events.find((e) => e.id === fill.output)!;
         const authority = (e: Event) => {
-          const info = instructions[Number(e.path.split('.')[1])]?.parsed?.info;
+          const parent = instructions[Number(e.path.split('.')[1])]?.parsed?.info;
+          const info = e.batchIndex == null ? parent : parent?.instructions?.[e.batchIndex]?.info;
           return info?.authority ?? info?.multisigAuthority;
         };
         if (!l.validate?.(input, output, events, authority(output), authority(input))) continue;
@@ -585,7 +597,7 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
       if (j >= 0) action.innerEnd = end;
       if (fills.length === 1) {
         action.poolSwap = fills[0][0];
-        if (officialClmmSources.has(p) || propVenues.has(p) || otherVenues.has(p)) {
+        if (lateLayout(p)) {
           // Refresh the old inferred label and source only after the new layout
           // passed validation. Preserve IDs, accounting links and annotations.
           const matched = makeAction(tx.signature, path, p, l);
@@ -618,15 +630,30 @@ export function decodePoolSwaps(tx: NormalizedTransaction, raw: any) {
     const swap = a.poolSwap;
     if (!swap) continue;
     const paths = new Set(
-      tx.events.filter((e) => e.id === swap.input || e.id === swap.output).map((e) => e.path),
+      tx.events.filter((e) => e.id === swap.input || e.id === swap.output).map(instructionKey),
     );
     const fees = tx.events.filter(
       (e) =>
         e.kind === 'fee' &&
         ((a.program === curve && e.actionId === a.id && e.source === swap.pool) ||
-          (e.program === TOKEN22 && e.target.startsWith('withheld:') && paths.has(e.path))),
+          (e.program === TOKEN22 &&
+            e.target.startsWith('withheld:') &&
+            paths.has(instructionKey(e)))),
     );
     if (fees.length) swap.fees = [...new Set([...(swap.fees ?? []), ...fees.map((e) => e.id)])];
+  }
+  // A saved map may already contain later fills when an earlier venue becomes
+  // decodable. Order presentation-only fills by invocation, preserving the
+  // relative order of accounting actions (used to resolve ownership).
+  const display = tx.actions.filter((a) => a.poolSwap && !a.swap && !a.eventIds.length);
+  if (display.length > 1) {
+    const entries = new Set(display);
+    display.sort((a, b) => {
+      const [ta, ia = -1] = a.path.split('.').map(Number),
+        [tb, ib = -1] = b.path.split('.').map(Number);
+      return ta - tb || ia - ib || a.id.localeCompare(b.id);
+    });
+    tx.actions = [...tx.actions.filter((a) => !entries.has(a)), ...display];
   }
   tx.poolDecoderVersion = version;
 }

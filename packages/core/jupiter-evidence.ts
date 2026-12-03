@@ -1,7 +1,14 @@
 import bs58 from 'bs58';
 import schema from './jupiter-schema.json' with { type: 'json' };
 import { exactFields, isAnchorEvent } from './idl.js';
-import type { NormalizedTransaction } from './types.js';
+import { manifest, otherLayout } from './other-markets.js';
+import {
+  TOKEN,
+  TOKEN22,
+  type Action,
+  type ZeroExecution,
+  type NormalizedTransaction,
+} from './types.js';
 
 const eventAuthority = schema.instructions[0].accounts.find(
   (a) => a.name === 'event_authority',
@@ -24,6 +31,55 @@ function fills(bytes: Uint8Array): Fill[] | undefined {
   return event.name === 'SwapEvent' ? [data] : data.swap_events;
 }
 
+// A planned split can execute with zero size. Require the actual book call,
+// both zero SPL instructions and (below) the matching Jupiter execution report.
+function emptyBook(
+  tx: NormalizedTransaction,
+  inner: any[],
+  j: number,
+  top: number,
+  key: (a: string | number) => string,
+) {
+  const ix = inner[j],
+    accounts = (ix.accounts ?? []).map(key);
+  if (!ix.data) return;
+  const bytes = bs58.decode(ix.data);
+  const layout = otherLayout(manifest, bytes, accounts);
+  if (layout?.instruction !== 'swap_v2' || bytes.slice(1, 17).some(Boolean)) return;
+  const leg = layout.legs[0][0];
+  if (!leg.pool || !layout.user || !accounts[9] || !accounts[11]) return;
+  const transfers = [];
+  for (let k = j + 1; k < inner.length; k++) {
+    const child = inner[k];
+    if (child.stackHeight == null) return;
+    if (child.stackHeight <= ix.stackHeight) break;
+    const program = key(child.programId ?? child.programIdIndex);
+    if (child.stackHeight !== ix.stackHeight + 1 || ![TOKEN, TOKEN22].includes(program)) return;
+    const events = tx.events.filter((e) => e.path === top + '.' + k);
+    if (
+      events.length !== 1 ||
+      events[0].kind !== 'transfer' ||
+      events[0].amount !== '0' ||
+      events[0].program !== program
+    )
+      return;
+    transfers.push(events[0]);
+  }
+  if (transfers.length !== 2) return;
+  const [input, output] = transfers;
+  if (
+    input.source !== leg.source ||
+    input.target !== leg.into ||
+    output.source !== leg.out ||
+    output.target !== leg.target ||
+    input.asset.mint !== accounts[bytes[17] ? 9 : 11] ||
+    output.asset.mint !== accounts[bytes[17] ? 11 : 9] ||
+    input.asset.mint === output.asset.mint
+  )
+    return;
+  return { market: leg.pool, input, output };
+}
+
 // Scope by call depth, not just signature. The event's "amm" field is the
 // invoked program. It cannot establish which of that program's pools was used.
 export function verifyJupiter(tx: NormalizedTransaction, raw: any) {
@@ -38,6 +94,7 @@ export function verifyJupiter(tx: NormalizedTransaction, raw: any) {
   const key = (k: number | string): string => (typeof k === 'number' ? keys[k] : k);
   const program = (ix: any) => key(ix.programId ?? ix.programIdIndex);
   for (const router of routers) {
+    delete router.zeroExecutions;
     const [top, at = -1] = router.path.split('.').map(Number);
     const inner = raw.meta.innerInstructions?.find((g: any) => g.index === top)?.instructions ?? [];
     const ix = at < 0 ? msg.instructions[top] : inner[at];
@@ -77,7 +134,10 @@ export function verifyJupiter(tx: NormalizedTransaction, raw: any) {
       const depth = at < 0 ? 1 : ix.stackHeight;
       if (!depth) continue;
       const reports: { fill: Fill; path: string; index: number; position: number }[] = [];
-      const stages: { action: typeof router; position: number }[] = [];
+      const stages: (
+        | { action: Action; position: number }
+        | { empty: NonNullable<ReturnType<typeof emptyBook>>; position: number }
+      )[] = [];
       let complete = true;
       for (let j = at + 1; j < inner.length; j++) {
         const child = inner[j];
@@ -105,20 +165,48 @@ export function verifyJupiter(tx: NormalizedTransaction, raw: any) {
           }
           batch.forEach((fill, index) => reports.push({ fill, index, path, position: j }));
         } else {
+          if (program(child) === manifest) {
+            const empty = emptyBook(tx, inner, j, top, key);
+            if (empty) {
+              stages.push({ empty, position: j });
+              continue;
+            }
+          }
           for (const action of tx.actions)
             if (action.poolSwap && action.path === path && action.program === program(child))
               stages.push({ action, position: j });
         }
       }
       if (!complete || reports.length !== plan.length || stages.length !== plan.length) continue;
-      if (
-        stages.some(
-          ({ action, position }, i) =>
-            reports[i].position <= position || reports[i].fill.amm !== action.program,
+      const zeros: ZeroExecution[] = [];
+      const aligned = stages.every((stage, i) => {
+        const { fill, path } = reports[i];
+        if (reports[i].position <= stage.position) return false;
+        if ('action' in stage) return fill.amm === stage.action.program;
+        const { market, input, output } = stage.empty;
+        if (
+          plan[i].swap.variant !== 'Manifest' ||
+          fill.amm !== manifest ||
+          fill.input_amount !== '0' ||
+          fill.output_amount !== '0' ||
+          fill.input_mint !== input.asset.mint ||
+          fill.output_mint !== output.asset.mint
         )
-      )
-        continue;
-      stages.forEach(({ action }, i) => {
+          return false;
+        zeros.push({
+          path: top + '.' + stage.position,
+          report: path,
+          market,
+          input: input.id,
+          output: output.id,
+        });
+        return true;
+      });
+      if (!aligned) continue;
+      if (zeros.length) router.zeroExecutions = zeros;
+      stages.forEach((stage, i) => {
+        if (!('action' in stage)) return;
+        const { action } = stage;
         const { fill, path, index } = reports[i];
         action.poolSwap!.jupiterEvent = {
           path,

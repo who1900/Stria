@@ -1,11 +1,11 @@
 import JSONBig from 'json-bigint';
-import { readFile } from 'node:fs/promises';
+import { registry } from './registry.js';
+export { registry };
 import { config } from './config.js';
 import { db } from './store.js';
 import { normalize, applyTransferFees } from '../../packages/core/normalize.js';
 import { feeCandidates } from '../../packages/core/transfer-fees.js';
 import type { TransferFeeSchedule } from '../../packages/core/types.js';
-import type { ProgramSpec } from '../../packages/core/idl.js';
 import type { Coverage, NormalizedTransaction, Price } from '../../packages/core/types.js';
 const json = JSONBig({ storeAsString: true });
 let networkCheck: Promise<void> | undefined;
@@ -18,11 +18,6 @@ async function throttle(parser = false) {
   else nextRpc = at + 150;
   await new Promise((r) => setTimeout(r, at - now));
 }
-export const registry: {
-  programs: ProgramSpec[];
-  tips: string[];
-  sources: Record<string, string>;
-} = JSON.parse(await readFile('data/registry.json', 'utf8'));
 export const firstOwnerHistorySlot = 111491819;
 export class Provider {
   calls = 0;

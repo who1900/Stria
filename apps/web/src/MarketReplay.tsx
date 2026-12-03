@@ -429,6 +429,10 @@ function ExecutionEvidence({
     exact: 'Both amounts match the token transfers.',
     native: 'Amounts match with SOL represented as WSOL by Jupiter.',
     fees: 'Amounts reconcile after the itemized fees or rebate.',
+    'input-limit':
+      'Jupiter reports the instruction input limit. The transfer shows the actual debit. The output matches.',
+    'lot-budget':
+      'The venue filled whole trading lots. This stage left part of the Jupiter budget unspent.',
     'quote-budget':
       'Jupiter reports the RFQ input budget. The maker received the executed amount above.',
     'different-amounts':
@@ -462,17 +466,31 @@ function ExecutionEvidence({
           </small>
         )
       )}
+      {input.batchIndex != null && (
+        <small>
+          Debit · Instruction {input.path} · batch item {input.batchIndex + 1}
+        </small>
+      )}
+      {output.batchIndex != null && (
+        <small>
+          Credit · Instruction {output.path} · batch item {output.batchIndex + 1}
+        </small>
+      )}
       {!e && route.router?.protocol === 'Jupiter' && (
         <small>Jupiter amounts could not be checked for this stage.</small>
       )}
       {e && (
-        <details open={conflict || undefined}>
+        <details
+          open={conflict || result === 'input-limit' || result === 'lot-budget' || undefined}
+        >
           <summary className={conflict ? 'mr-warning' : undefined}>
             {
               {
                 exact: 'Jupiter amounts match',
                 native: 'Jupiter amounts match · SOL / WSOL',
                 fees: 'Jupiter amounts reconcile with fees',
+                'input-limit': 'Jupiter limit exceeds the actual debit',
+                'lot-budget': 'Jupiter budget · whole lots filled',
                 'quote-budget': 'Jupiter reports the quote budget',
                 'different-amounts': 'Jupiter amounts differ',
                 'different-mints': 'Jupiter mints differ',
@@ -497,6 +515,29 @@ function ExecutionEvidence({
                 e.outputMint
               : amount(input, e.inputAmount) + ' → ' + amount(output, e.outputAmount)}
           </small>
+          {result === 'input-limit' && (
+            <small>
+              Spent {amount(input, input.amount)} · Below limit by{' '}
+              {amount(input, String(BigInt(e.inputAmount) - BigInt(input.amount)))}
+            </small>
+          )}
+          {result === 'lot-budget' && swap.lotFill && (
+            <>
+              <small>
+                Spent {amount(input, swap.lotFill.spent)} · Unspent{' '}
+                {amount(input, swap.lotFill.remainder)}
+              </small>
+              <small>
+                {swap.lotFill.lots} lots ×{' '}
+                {amount(swap.lotFill.lotAsset === 'input' ? input : output, swap.lotFill.lotAmount)}{' '}
+                ·{' '}
+                <a href={swap.lotFill.source} {...external}>
+                  Fill details ↗
+                </a>
+              </small>
+              <small>{swap.lotFill.evidence}</small>
+            </>
+          )}
           {result === 'different-amounts' &&
             (
               [
@@ -614,7 +655,13 @@ function total(events: Event[]) {
 function RouteSummary({ route }: { route: MarketRoute }) {
   const from = total(route.inputs),
     to = total(route.receipts);
-  if (!from || !to || (route.legs.length < 2 && !route.legs[0]?.action.poolSwap.settlement))
+  if (
+    !from ||
+    !to ||
+    (route.legs.length < 2 &&
+      !route.router?.zeroExecutions?.length &&
+      !route.legs[0]?.action.poolSwap.settlement)
+  )
     return null;
   return (
     <div className="mr-total">
@@ -624,6 +671,31 @@ function RouteSummary({ route }: { route: MarketRoute }) {
       <strong>
         {from} → {to}
       </strong>
+      {route.router?.zeroExecutions?.map((z) => (
+        <small key={z.path}>
+          <a href={'https://solscan.io/account/' + z.market} {...external}>
+            Manifest ↗
+          </a>{' '}
+          · 0 in / 0 out · Instruction {z.path} and Jupiter event {z.report}. No trade on this
+          branch.
+        </small>
+      ))}
+      {route.alternateReceipt && (
+        <small>
+          Declared destination received zero. The trader received {to} in{' '}
+          <a
+            href={'https://solscan.io/account/' + route.receipts[0].target}
+            title={route.receipts[0].target}
+            {...external}
+          >
+            {short(route.receipts[0].target)} ↗
+          </a>
+          . Both account balances reconcile.
+        </small>
+      )}
+      {route.rebates?.length && (
+        <small>Separate host rebate · {total(route.rebates)} excluded from swap proceeds.</small>
+      )}
       {route.circularSettlement && (
         <small>
           Round trip · Both transfers settled on the same trader account. One declared Jupiter

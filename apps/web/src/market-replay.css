@@ -40,6 +40,12 @@
 .mr-total {
   margin-bottom: 12px;
 }
+.mr-total > small {
+  display: block;
+}
+.mr-total > :not(:first-child) + small {
+  margin-top: 5px;
+}
 .mr-total strong {
   display: block;
   margin-top: 3px;

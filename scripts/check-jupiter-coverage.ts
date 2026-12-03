@@ -115,6 +115,8 @@ const stats = {
   routeInstructions: 0,
   multipleRoutes: 0,
   strict: 0,
+  accounted: 0,
+  zeroExecutions: 0,
   strictWithoutInferred: 0,
   strictWithUnexplainedBalance: 0,
   blockers: count(),
@@ -156,6 +158,7 @@ const rows = signatures.map((sig) => {
   if (actual.length !== calls.length) issues.add('unclassified Jupiter instruction');
   if (warnings.length) issues.add('route warning');
   if (j.length !== actual.length) issues.add('route count mismatch');
+  let allStepsAccounted = true;
   for (const { path, steps } of actual) {
     const route = j.find((r) => r.router?.path === path);
     const action = tx.actions.find((a) => a.path === path && a.program === JUPITER);
@@ -168,6 +171,10 @@ const rows = signatures.map((sig) => {
       issues.add('route omitted');
       continue;
     }
+    const zero = action?.zeroExecutions ?? [];
+    const paths = new Set([...decoded, ...zero.map((z) => z.path)]);
+    if (paths.size !== steps || paths.size !== decoded.size + zero.length)
+      allStepsAccounted = false;
     if (decoded.size !== steps) issues.add('planned step count mismatch');
     if (!route.inputs.length) issues.add('missing source debit');
     if (route.legs.some((l) => !l.receipts.length)) issues.add('missing reachable receipt');
@@ -178,6 +185,13 @@ const rows = signatures.map((sig) => {
   for (const program of new Set(Object.values(missing))) add(stats.missingPrograms, program);
   for (const issue of issues) add(stats.blockers, issue);
   const strict = ok && !issues.size;
+  // Preserve the original positive-fill benchmark. Separately count plans
+  // whose only missing fills are proven zero executions.
+  const zero = j.flatMap((r) => r.router?.zeroExecutions ?? []);
+  const accounted =
+    ok && allStepsAccounted && [...issues].every((x) => x === 'planned step count mismatch');
+  if (accounted) stats.accounted++;
+  stats.zeroExecutions += zero.length;
   stats.exactPlans += actual.filter((c) =>
     tx.actions.some((a) => a.program === JUPITER && a.path === c.path && a.args.jupiterSchema),
   ).length;
@@ -191,6 +205,7 @@ const rows = signatures.map((sig) => {
         source: action.source,
         comparison: jupiterComparison(tx, leg),
         routerEvent: action.poolSwap.jupiterEvent,
+        lotFill: action.poolSwap.lotFill,
         inputMint: leg.input.asset.mint,
         outputMint: leg.output.asset.mint,
         input: leg.input.amount,
@@ -212,6 +227,8 @@ const rows = signatures.map((sig) => {
     sig,
     ok,
     strict,
+    accounted,
+    zero,
     calls,
     venues,
     issues: [...issues],

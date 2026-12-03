@@ -1,3 +1,4 @@
+import { instructionKey } from './types.js';
 import {
   TOKEN22,
   type Event,
@@ -82,7 +83,9 @@ export function splitWithheld(
     if (!schedule) continue;
     const events = tx.events.filter((e) => e.asset.mint === mint);
     const explicit = new Set(
-      events.filter((e) => e.kind === 'fee' && e.target.startsWith('withheld:')).map((e) => e.path),
+      events
+        .filter((e) => e.kind === 'fee' && e.target.startsWith('withheld:'))
+        .map(instructionKey),
     );
     const net = new Map<string, bigint>();
     const changes: { transfer: Event; fee: Event }[] = [];
@@ -92,7 +95,7 @@ export function splitWithheld(
       if (
         e.kind !== 'transfer' ||
         e.program !== TOKEN22 ||
-        explicit.has(e.path) ||
+        explicit.has(instructionKey(e)) ||
         e.source === e.target
       )
         continue;
