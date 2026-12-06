@@ -1,5 +1,5 @@
 import type { ReverseOptions } from '../../../packages/core/reverse-trace';
-import { SourceMap } from './SourceMap';
+import { SourceBalance, SourceMap } from './SourceMap';
 import type { ReverseControls } from './ReverseTrace';
 import { CompactSlot, useCompactLayout } from './CompactSlot';
 import { OpeningCase, readJournal, type OpeningState } from './CaseOpening';
@@ -1628,7 +1628,7 @@ export function App() {
   const [reverseFit, fitSources] = useState(0);
   const pauseReverse = useRef(false);
   const [checking, setChecking] = useState(false);
-  function checkSources() {
+  function checkSources(includeReceipts = false) {
     if (!s || readonly || busy || saving || checking) return;
     setChecking(true);
     void run(async () => {
@@ -1637,8 +1637,15 @@ export function App() {
         const patch = await post<
           Pick<Snapshot, 'revision' | 'savedAt'> & {
             ledgers: NonNullable<Snapshot['view']['reverseLedgers']>;
+            extra?: Pick<Snapshot, 'transactions' | 'prices' | 'labels'> & {
+              trace: Snapshot['view']['reverseTrace'];
+              pins: string[];
+            };
           }
-        >('/traces/' + current.id + '/reverse-amounts', { revision: current.revision });
+        >('/traces/' + current.id + '/reverse-amounts', {
+          revision: current.revision,
+          includeReceipts: includeReceipts && i === 0,
+        });
         const local = draft.current.s;
         if (!local || local.id !== current.id) return;
         if (local.revision !== current.revision)
@@ -1647,9 +1654,27 @@ export function App() {
           ...local,
           revision: patch.revision,
           savedAt: patch.savedAt,
-          view: { ...local.view, reverseLedgers: patch.ledgers },
+          ...(patch.extra && {
+            transactions: [...local.transactions, ...patch.extra.transactions],
+            prices: patch.extra.prices,
+            labels: patch.extra.labels,
+          }),
+          view: {
+            ...local.view,
+            reverseLedgers: patch.ledgers,
+            ...(patch.extra && {
+              reverseTrace: patch.extra.trace,
+              pinnedEvents: [...new Set([...(local.view.pinnedEvents ?? []), ...patch.extra.pins])],
+            }),
+          },
         };
-        flushSync(() => setS(current));
+        flushSync(() => {
+          setS(current);
+          if (patch.extra) {
+            setStep(eventList(current).findIndex((e) => e.id === patch.extra!.trace?.start));
+            fitSources((n) => n + 1);
+          }
+        });
         if (patch.ledgers.every((l) => l.done || l.error)) break;
       }
       setModal('contributions');
@@ -2511,6 +2536,7 @@ export function App() {
           ) : (
             <>
               <div id="board-controls" />
+              <SourceBalance s={s} compact />
               <div className="work-area">
                 <div className="canvas-area">
                   <Graph
@@ -3095,7 +3121,7 @@ export function App() {
                             running: reverseBusy,
                             disabled: !!historyControls.disabled || saving,
                             start: traceBack,
-                            check: checkSources,
+                            check: () => checkSources(),
                             checking,
                             pause: () => {
                               pauseReverse.current = true;
@@ -3400,6 +3426,8 @@ export function App() {
           )}
           {modal === 'contributions' && s && (
             <SourceMap
+              more={readonly ? undefined : () => checkSources(true)}
+              checking={checking || !!busy || saving}
               s={s}
               open={(e) => {
                 setModal('');

@@ -455,3 +455,67 @@ test('a later close restores tagged reserve only after checking the intervening 
     );
   }
 });
+
+import { sourceBalance } from '../packages/core/reverse-amounts.js';
+import { supplement } from '../packages/core/reverse-trace.js';
+test('payment balance pools receipts once across nested paths, repeated senders and rounding', async () => {
+  const a = native('a', 'transfer', 'same', 'wallet', 3, 0),
+    b = native('b', 'transfer', 'same', 'wallet', 2, 1),
+    fee = native('cost', 'fee', 'wallet', 'network', 1, 2),
+    pay = native('target', 'transfer', 'wallet', 'out', 4, 3);
+  const t = tx(pay);
+  t.events = [a, b, fee, pay];
+  t.balances = [{ account: 'wallet', asset: SOL, pre: '0', post: '0' }];
+  const run = beginReverse({ start: pay.id, depth: 2, width: 1, order: 'largest', minimum: '1' });
+  run.steps = [
+    { id: pay.id, level: 1, credits: [a.id], reason: '' },
+    { id: a.id, level: 2, credits: ['upstream'], reason: '' },
+  ];
+  const s = { transactions: [t], view: { ...defaults, reverseTrace: run } } as Snapshot;
+  const provider = {
+    rpc: async () => {
+      throw Error('unexpected RPC');
+    },
+  };
+  await extendLedgers(s, provider);
+  assert.deepEqual(
+    sourceBalance(s)?.rows.map((x) => x.remaining),
+    [1n, 2n, 1n],
+  );
+  supplement(s, pay, [t]);
+  await extendLedgers(s, provider);
+  const result = sourceBalance(s)!;
+  assert.equal(result.count, 2);
+  assert.deepEqual(
+    result.rows.map((x) => x.explained),
+    [4n, 4n, 4n],
+  );
+  assert.deepEqual(
+    result.rows.map((x) => x.main),
+    [1n, 2n, 1n],
+  );
+  assert.equal(result.rows[2].remaining, 0n);
+  supplement(s, pay, [t]);
+  assert.equal(sourceBalance(s)?.count, 2);
+  s.view.reverseLedgers!.find((l) => l.id === pay.id)!.error = 'gap';
+  assert.equal(sourceBalance(s)?.rows[0].remaining, null);
+});
+test('supplement respects hidden receipts, ignores paired reserve returns and keeps paging past unrelated saved zeros', () => {
+  const pay = native('p', 'transfer', 'wallet', 'out', 5, 5),
+    r = native('r', 'rent', 'wallet', 'ata', 2, 1),
+    c = native('c', 'close', 'ata', 'wallet', 2, 2),
+    hidden = native('h', 'transfer', 'hidden', 'wallet', 2, 3);
+  const t = tx(pay);
+  t.events = [r, c, hidden, pay];
+  t.balances = [{ account: 'wallet', asset: SOL, pre: '3', post: '0' }];
+  const old = tx({ ...pay, signature: 'old', slot: 1 });
+  old.balances = [{ account: 'wallet', asset: SOL, pre: '0', post: '1' }];
+  const run = beginReverse({ start: pay.id, depth: 1, width: 1, order: 'recent' });
+  const s = {
+    transactions: [old, t],
+    view: { ...defaults, hidden: ['hidden'], reverseTrace: run },
+  } as Snapshot;
+  supplement(s, pay, [t], 'next');
+  assert.equal(run.receiptScan?.cursor, 'next');
+  assert.equal(run.steps.length, 0);
+});

@@ -114,3 +114,139 @@ dialog:has(.source-tree) {
 .source-cost-line {
   display: block;
 }
+.source-balance {
+  display: flex;
+  align-items: center;
+  gap: 14px 28px;
+  flex-wrap: wrap;
+  padding: 12px 0;
+  margin: 8px 0;
+  border-block: 1px solid var(--line);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.source-balance.balance-strip {
+  margin: 0;
+  padding: 6px 18px;
+  flex: none;
+  border-top: 0;
+}
+.balance-heading,
+.balance-help {
+  display: grid;
+  gap: 5px;
+}
+.balance-heading span,
+.source-balance thead {
+  color: var(--muted);
+  font-size: 12px;
+}
+.source-balance table {
+  border-collapse: collapse;
+  width: auto;
+  flex: 0 1 420px;
+}
+.source-balance :is(th, td) {
+  padding: 2px 5px;
+  text-align: right;
+  white-space: nowrap;
+  border: 0;
+}
+.source-balance th {
+  font-weight: 500;
+}
+.source-balance th:first-child {
+  text-align: left;
+}
+.balance-help {
+  flex: 1 1 260px;
+  justify-items: start;
+}
+@media (min-width: 850px) {
+  .balance-strip table {
+    display: flex;
+    gap: 22px;
+    flex: auto;
+  }
+  .balance-strip tbody {
+    display: contents;
+  }
+  .balance-strip tr {
+    display: grid;
+    justify-items: end;
+  }
+  .balance-strip thead tr {
+    justify-items: start;
+  }
+  .balance-strip :is(th, td) {
+    padding: 0;
+    line-height: 17px;
+  }
+}
+@media (max-width: 849px) {
+  .source-balance {
+    gap: 5px;
+  }
+  .balance-heading {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .source-balance table {
+    flex: 1 1 100%;
+    font-size: 12px;
+  }
+  .source-balance :is(th, td) {
+    padding: 1px;
+  }
+}
+.balance-detail {
+  flex: 1 0 100%;
+  min-width: 0;
+  display: grid;
+  gap: 5px;
+}
+.balance-detail button {
+  justify-self: start;
+  white-space: normal;
+  text-align: left;
+}
+.balance-detail table {
+  width: min(100%, 610px);
+}
+@media (max-width: 540px) {
+  .balance-detail table {
+    display: flex;
+    gap: 8px;
+    justify-content: space-between;
+  }
+  .balance-detail tbody {
+    display: contents;
+  }
+  .balance-detail tr {
+    display: grid;
+  }
+  .balance-detail :is(th, td) {
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+  }
+  .balance-detail thead th {
+    text-align: left;
+  }
+}
+.receipt-evidence {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  align-items: baseline;
+}
+.receipt-evidence a {
+  color: var(--text);
+  text-underline-offset: 3px;
+}
+.balance-detail {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}

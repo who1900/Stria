@@ -37,12 +37,20 @@ export const reverseSchema = reverseOptions.extend({
       z.object({
         id,
         level,
+        supplemental: z.boolean().optional(),
         credits: z.array(id).max(8),
         cursor: z.string().max(1024).optional(),
         reason: z.string().max(500),
       }),
     )
     .max(400),
+  receiptScan: z
+    .object({
+      cursor: z.string().max(1024).optional(),
+      finished: z.boolean(),
+      scanned: z.number().int().nonnegative(),
+    })
+    .optional(),
   scanned: z.number().int().nonnegative(),
 });
 export type ReverseRun = z.infer<typeof reverseSchema>;
@@ -132,41 +140,7 @@ export function advanceReverse(
     root && unit(root) !== unit(anchor)
       ? 0n
       : BigInt(parseAmount(run.minimum ?? '0', anchor.asset.decimals));
-  // A recorded zero breaks continuity even if history between observations is sparse.
-  // Within a slot with unknown ordering, never infer which transaction came first.
-  const mint = debitMint(anchor);
-  const zeros: { slot: number; index: number | null; signature: string; after: boolean }[] = [];
-  for (const t of known.values()) {
-    const same = t.signature === anchor.signature;
-    if (
-      !same &&
-      !(
-        t.slot < anchor.slot ||
-        (t.slot === anchor.slot &&
-          t.index != null &&
-          anchor.transactionIndex != null &&
-          t.index < anchor.transactionIndex)
-      )
-    )
-      continue;
-    const b = t.balances.find((b) => b.account === anchor.source && b.asset.mint === mint);
-    if (!b) continue;
-    const after = !same && b.post === '0';
-    if (after || b.pre === '0')
-      zeros.push({ slot: t.slot, index: t.index, signature: t.signature, after });
-  }
-  const available = credits.filter(
-    (e) =>
-      !zeros.some((z) =>
-        z.signature === e.signature
-          ? z.after
-          : z.slot > e.slot ||
-            (z.slot === e.slot &&
-              z.index != null &&
-              e.transactionIndex != null &&
-              z.index > e.transactionIndex),
-      ),
-  );
+  const { available } = continuousCredits(anchor, credits, known);
   const eligible = available.filter(
     (e) =>
       BigInt(e.amount) >= minimum &&
@@ -266,4 +240,108 @@ export function resumeOlder(run: ReverseRun, index: number): ReverseRun {
       ...run.pending,
     ],
   };
+}
+
+function continuousCredits(
+  anchor: Event,
+  credits: Event[],
+  known: Map<string, NormalizedTransaction>,
+) {
+  // A recorded zero breaks continuity even if history between observations is sparse.
+  // Within a slot with unknown ordering, never infer which transaction came first.
+  const mint = debitMint(anchor);
+  const zeros: { slot: number; index: number | null; signature: string; after: boolean }[] = [];
+  for (const t of known.values()) {
+    const same = t.signature === anchor.signature;
+    if (
+      !same &&
+      !(
+        t.slot < anchor.slot ||
+        (t.slot === anchor.slot &&
+          t.index != null &&
+          anchor.transactionIndex != null &&
+          t.index < anchor.transactionIndex)
+      )
+    )
+      continue;
+    const b = t.balances.find((b) => b.account === anchor.source && b.asset.mint === mint);
+    if (!b) continue;
+    const after = !same && b.post === '0';
+    if (after || b.pre === '0')
+      zeros.push({ slot: t.slot, index: t.index, signature: t.signature, after });
+  }
+  const available = credits.filter(
+    (e) =>
+      !zeros.some((z) =>
+        z.signature === e.signature
+          ? z.after
+          : z.slot > e.slot ||
+            (z.slot === e.slot &&
+              z.index != null &&
+              e.transactionIndex != null &&
+              z.index > e.transactionIndex),
+      ),
+  );
+  return { available, zeros };
+}
+// Supplement only the target's incoming layer. Keep every previously selected
+// path and ignore amount and sender limits, but respect explicit exclusions.
+export function supplement(
+  s: Snapshot,
+  anchor: Event,
+  page: NormalizedTransaction[],
+  cursor?: string,
+) {
+  const run = s.view.reverseTrace!;
+  const known = new Map([...page, ...s.transactions].map((t) => [t.signature, t]));
+  const { credits, unordered } = priorCredits(anchor, page);
+  const { available, zeros } = continuousCredits(anchor, credits, known);
+  const pageIds = new Set(page.map((t) => t.signature));
+  const zero = zeros.some((z) => pageIds.has(z.signature));
+  const seen = new Set(run.steps.filter((x) => x.id === anchor.id).flatMap((x) => x.credits));
+  const excluded = new Set(s.view.hiddenTransactions),
+    hidden = new Set(s.view.hidden);
+  const selected = available.filter(
+    (e) =>
+      !seen.has(e.id) &&
+      !excluded.has(e.signature) &&
+      ![e.source, e.target, e.sourceOwner, e.targetOwner].some((x) => x && hidden.has(x)) &&
+      !(
+        e.kind === 'close' &&
+        known
+          .get(e.signature)
+          ?.events.some(
+            (x) =>
+              x.kind === 'rent' &&
+              x.source === anchor.source &&
+              x.target === e.source &&
+              x.amount === e.amount,
+          )
+      ),
+  );
+  if (run.steps.length + Math.ceil(selected.length / 8) > 400)
+    throw Error('Source limit reached. Narrow the investigation.');
+  for (let i = 0; i < selected.length; i += 8)
+    run.steps.push({
+      id: anchor.id,
+      level: 1,
+      supplemental: true,
+      credits: selected.slice(i, i + 8).map((e) => e.id),
+      reason: 'Additional direct receipts, including small and repeated payments.',
+    });
+  const scanned = (run.receiptScan?.scanned ?? 0) + page.length;
+  run.receiptScan = { scanned, finished: zero || !cursor, cursor: zero ? undefined : cursor };
+  run.scanned += page.length;
+  if (unordered) throw Error('Cannot establish the order of receipts in the payment slot.');
+  if (selected.length)
+    s.view.reverseLedgers = s.view.reverseLedgers?.filter((l) => l.id !== anchor.id);
+  const saved = new Set(s.transactions.map((t) => t.signature));
+  const added = [...new Set(selected.map((e) => e.signature))]
+    .filter((sig) => !saved.has(sig))
+    .map((sig) => known.get(sig)!);
+  s.transactions.push(...added);
+  s.view.pinnedEvents = [
+    ...new Set([...(s.view.pinnedEvents ?? []), ...selected.map((e) => e.id)]),
+  ];
+  return added;
 }

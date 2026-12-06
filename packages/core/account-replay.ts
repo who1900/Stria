@@ -100,17 +100,29 @@ export function throughAccount(
   const a = l.account!,
     hit = l.hits.find((h) => h.id === e.id);
   if (!l.done || !hit || a.openings[e.id] == null || l.changes[hit.index] !== e.amount) return null;
-  let total = BigInt(a.openings[e.id]) + BigInt(e.amount);
+  return replayReceipts(l, hit.index, BigInt(a.openings[e.id]), new Map([[hit.index, tag]]), model);
+}
+// Replay the union once. Adding separately rounded Haircut results can create
+// or lose units. A refund restores the previous tag, never a second copy.
+export function replayReceipts(
+  l: Ledger,
+  start: number,
+  opening: bigint,
+  tags: ReadonlyMap<number, bigint>,
+  model: 'FIFO' | 'LIFO' | 'Haircut',
+) {
+  const first = BigInt(l.changes[start]);
+  let total = opening + first;
   const state = {
     lots: [
-      { amount: BigInt(a.openings[e.id]), tracked: 0n },
-      { amount: BigInt(e.amount), tracked: tag },
+      { amount: opening, tracked: 0n },
+      { amount: first, tracked: tags.get(start) ?? 0n },
     ].filter((x) => x.amount > 0n) as Lot[],
   };
-  const info = new Map(a.details.map((x) => [x.at, x]));
+  const info = new Map(l.account?.details.map((x) => [x.at, x]));
   // Follow reserve held outside the wallet until the matching account closes.
   const reserves = new Map<string, { amount: bigint; tracked: bigint; signature: string }>();
-  for (let i = hit.index - 1; i >= 0; i--) {
+  for (let i = start - 1; i >= 0; i--) {
     const n = BigInt(l.changes[i]),
       op = info.get(i);
     if (total + n < 0n) return null;
@@ -133,7 +145,7 @@ export function throughAccount(
       )
         return null;
       if (refund && op) reserves.delete(op.account);
-      state.lots.push({ amount: n, tracked: refund?.tracked ?? 0n });
+      state.lots.push({ amount: n, tracked: refund?.tracked ?? tags.get(i) ?? 0n });
     }
     total += n;
   }

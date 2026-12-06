@@ -1,5 +1,5 @@
 import { creditMint, debitMint } from './asset-sources.js';
-import { accountSchema, throughAccount } from './account-replay.js';
+import { accountSchema, throughAccount, replayReceipts } from './account-replay.js';
 import { conversion } from './reverse-trace.js';
 import { z } from 'zod';
 import { formatAmount, type Snapshot, type Event } from './types.js';
@@ -173,4 +173,94 @@ export function contributions(s: Snapshot) {
     labels.set(id, values.map((v, i) => models[i] + ' ' + v).join(' · '));
   }
   return labels;
+}
+
+// The boundary is the first hop into the paying account. Deeper receipts
+// explain those same units and must never be added to the payment again.
+export function sourceBalance(s: Snapshot) {
+  const start = s.view.reverseTrace?.start;
+  if (!start || !s.view.reverseLedgers?.length) return;
+  const { events, tx, balance } = inventory(s),
+    p = events.get(start);
+  if (!p) return;
+  const l = s.view.reverseLedgers.find((x) => x.id === start),
+    ids = branches(s).get(start) ?? new Set<string>();
+  const total = BigInt(p.amount),
+    tags = new Map<number, bigint>();
+  let opening: bigint | undefined,
+    startIndex = 0,
+    converted = false;
+  if (l && !l.error) {
+    if (l.swap) {
+      const t = tx.get(p.signature),
+        swap = t && conversion(t, p);
+      converted = !!swap && swap.inputs.every((e) => ids.has(e.id));
+    } else if (
+      (!l.account || l.done) &&
+      l.changes[0] === '-' + p.amount &&
+      l.hits[0]?.id === start
+    ) {
+      for (const hit of l.hits) {
+        const e = events.get(hit.id);
+        if (
+          !ids.has(hit.id) ||
+          !e ||
+          e.target !== p.source ||
+          creditMint(e) !== debitMint(p) ||
+          l.changes[hit.index] !== e.amount
+        )
+          continue;
+        const pre = l.account ? l.account.openings[e.id] : balance(e, p.source)?.pre;
+        if (pre == null) continue;
+        tags.set(hit.index, BigInt(e.amount));
+        if (hit.index > startIndex) {
+          opening = BigInt(pre);
+          startIndex = hit.index;
+        }
+      }
+    }
+  }
+  const extra = new Set(
+    s.view
+      .reverseTrace!.steps.filter((x) => x.id === start && x.supplemental)
+      .flatMap((x) => x.credits),
+  );
+  const added = [...extra].map((id) => events.get(id)).filter((e) => !!e);
+  const largest = added.reduce<Event | undefined>(
+    (a, e) => (!a || BigInt(e.amount) > BigInt(a.amount) ? e : a),
+    undefined,
+  );
+  const original = new Map(tags),
+    withLargest = new Map(tags);
+  for (const hit of l?.hits ?? [])
+    if (extra.has(hit.id)) {
+      original.delete(hit.index);
+      if (hit.id !== largest?.id) withLargest.delete(hit.index);
+    }
+  const rows = models.map((model) => {
+    const replay = (set: Map<number, bigint>) =>
+      l && opening !== undefined ? replayReceipts(l, startIndex, opening, set, model) : null;
+    const value = converted ? total : replay(tags);
+    const explained = value !== null && value >= 0n && value <= total ? value : null;
+    const before = largest ? replay(original) : null,
+      mid = largest ? replay(withLargest) : null;
+    return {
+      model,
+      explained,
+      remaining: explained === null ? null : total - explained,
+      before,
+      main: mid === null || before === null ? null : mid - before,
+      others: mid === null || explained === null ? null : explained - mid,
+    };
+  });
+  return {
+    target: p,
+    total,
+    rows,
+    largest,
+    extra: added.length,
+    count: converted ? ids.size : tags.size,
+    selected: ids.size,
+    converted,
+  };
 }

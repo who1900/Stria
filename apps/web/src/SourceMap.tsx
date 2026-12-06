@@ -1,7 +1,23 @@
-import { branches, contributions, inventory } from '../../../packages/core/reverse-amounts';
+import { useMemo } from 'react';
+import {
+  sourceBalance,
+  branches,
+  contributions,
+  inventory,
+} from '../../../packages/core/reverse-amounts';
 import { formatAmount, short, type Snapshot, type Event } from '../../../packages/core/types';
 import './source-map.css';
-export function SourceMap({ s, open }: { s: Snapshot; open: (e: Event) => void }) {
+export function SourceMap({
+  s,
+  open,
+  more,
+  checking,
+}: {
+  s: Snapshot;
+  open: (e: Event) => void;
+  more?: () => void;
+  checking: boolean;
+}) {
   const root = s.view.reverseTrace?.start,
     { events, tx } = inventory(s),
     links = branches(s),
@@ -117,6 +133,7 @@ export function SourceMap({ s, open }: { s: Snapshot; open: (e: Event) => void }
         at the target. Successive hops overlap. Other receipts and opening balances may contribute.
         Select a payment to inspect it.
       </small>
+      <SourceBalance s={s} inspect={open} more={more} checking={checking} />
       {native && (
         <details className="native-costs">
           <summary>Fees and account returns · estimates below in {target.asset.symbol}</summary>
@@ -228,6 +245,142 @@ export function SourceMap({ s, open }: { s: Snapshot; open: (e: Event) => void }
         · * upper limit rounds to zero at token precision · ≤ upper limit · ? missing evidence,
         unverified account return or multiple paths. Each spend rounds down independently.
       </small>
+    </section>
+  );
+}
+export function SourceBalance({
+  s,
+  compact = false,
+  more,
+  checking,
+  inspect,
+}: {
+  s: Snapshot;
+  inspect?: (e: Event) => void;
+  compact?: boolean;
+  more?: () => void;
+  checking?: boolean;
+}) {
+  const b = useMemo(
+    () => sourceBalance(s),
+    [s.transactions, s.view.reverseTrace, s.view.reverseLedgers],
+  );
+  if (!b) return null;
+  const scan = s.view.reverseTrace?.receiptScan;
+  const fmt = (v: bigint | null) =>
+    v === null ? '?' : formatAmount(String(v), b.target.asset.decimals, b.target.asset.decimals);
+  const sender = b.largest?.sourceOwner ?? b.largest?.source;
+  const label = s.labels.find((x) => x.address === sender);
+  const incomplete =
+    b.count < b.selected || b.rows.some((r) => r.remaining === null || r.remaining > 0n);
+  return (
+    <section
+      className={'source-balance' + (compact ? ' balance-strip' : '')}
+      aria-label="Payment balance"
+    >
+      <div className="balance-heading">
+        <strong>
+          {fmt(b.total)} {b.target.asset.symbol}
+        </strong>
+        <span>
+          {b.count} of {b.selected} direct {b.converted ? 'inputs' : 'receipts'} counted
+        </span>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Model</th>
+            <th>Explained</th>
+            <th>Unassigned</th>
+          </tr>
+        </thead>
+        <tbody>
+          {b.rows.map((r) => (
+            <tr key={r.model}>
+              <th>{r.model}</th>
+              <td>{fmt(r.explained)}</td>
+              <td>{fmt(r.remaining)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {!compact && (
+        <div className="balance-help">
+          <small>
+            Direct receipts are counted together once. Rounding can differ from individual
+            estimates. A zero remainder explains this payment at the first hop. Earlier origins may
+            still be unknown.
+          </small>
+          {scan && (
+            <small>
+              {scan.scanned.toLocaleString()} records searched without the minimum.{' '}
+              {scan.finished
+                ? 'Reached the start of this balance or the end of available history.'
+                : 'Older receipts may remain.'}
+            </small>
+          )}
+          {more && incomplete && !b.converted && !scan?.finished && (
+            <button className="secondary" disabled={checking} onClick={more}>
+              {checking
+                ? 'Checking receipts…'
+                : scan
+                  ? 'Check older receipts'
+                  : 'Include smaller and repeated receipts'}
+            </button>
+          )}
+        </div>
+      )}
+      {!compact && b.largest && (
+        <div className="balance-detail">
+          <button className="link" onClick={() => inspect?.(b.largest!)}>
+            Largest added receipt · {fmt(BigInt(b.largest.amount))} {b.target.asset.symbol} from{' '}
+            {short(b.largest.sourceOwner ?? b.largest.source, 7)} ↗
+          </button>
+          <small className="receipt-evidence">
+            {b.largest.time != null &&
+              new Date(b.largest.time * 1000).toISOString().slice(0, 19).replace('T', ' ') + ' UTC'}
+            <a
+              href={'https://solscan.io/tx/' + encodeURIComponent(b.largest.signature)}
+              target="_blank"
+              rel="noreferrer"
+            >
+              Transaction ↗
+            </a>
+            {label &&
+              (/^https:\/\//i.test(label.source ?? '') ? (
+                <a href={label.source} target="_blank" rel="noreferrer">
+                  {label.label} ↗
+                </a>
+              ) : (
+                label.label
+              ))}
+          </small>
+          <small>
+            Each addition shows how much more of the payment it explains, starting with the largest
+            new receipt.
+          </small>
+          <table>
+            <thead>
+              <tr>
+                <th>Model</th>
+                <th>Original</th>
+                <th>+ largest</th>
+                <th>+ other {b.extra - 1}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {b.rows.map((r) => (
+                <tr key={r.model}>
+                  <th>{r.model}</th>
+                  <td>{fmt(r.before)}</td>
+                  <td>{fmt(r.main)}</td>
+                  <td>{fmt(r.others)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </section>
   );
 }

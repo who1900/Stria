@@ -46,6 +46,7 @@ import {
 } from './store.js';
 import { firstOwnerHistorySlot, Provider, registry } from './provider.js';
 import {
+  supplement,
   advanceReverse,
   beginReverse,
   boundary,
@@ -1286,15 +1287,60 @@ app.post(
   '/api/traces/:id/reverse-amounts',
   { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } },
   async (req) => {
-    const { revision } = z.object({ revision: z.number().int().positive() }).parse(req.body);
+    const { revision, includeReceipts } = z
+      .object({ includeReceipts: z.boolean().optional(), revision: z.number().int().positive() })
+      .parse(req.body);
     const s = await getTrace((req.params as { id: string }).id);
     if (s.revision !== revision) throw fail('Map changed. Reload before continuing.', 409);
     if (!s.view.reverseTrace) throw fail('Requires a reverse trace.', 422);
+
+    let added: Snapshot['transactions'] = [];
+    if (includeReceipts) {
+      const run = s.view.reverseTrace;
+      const tx = s.transactions.find((t) => !t.failed && t.events.some((e) => e.id === run.start));
+      const anchor = tx?.events.find((e) => e.id === run.start);
+      if (!tx || !anchor || boundary(s, tx, anchor) || !pubkey.safeParse(anchor.source).success)
+        throw fail('Choose a direct payment to check earlier receipts.', 422);
+      if (run.receiptScan?.finished) throw fail('No more receipt pages for this payment.', 422);
+      const provider = new Provider(64);
+      const page = await provider.history(
+        anchor.source,
+        0,
+        anchor.slot,
+        run.receiptScan?.cursor,
+        undefined,
+        config.helius ? 50 : 8,
+        'desc',
+        undefined,
+        new Map(s.transactions.map((t) => [t.signature, t])),
+        true,
+      );
+      added = supplement(s, anchor, page.transactions, page.coverage.cursor);
+      if ((s.view.pinnedEvents?.length ?? 0) > 20000)
+        throw fail('Unpin some movements before continuing.', 422);
+      if (added.length) {
+        await ensurePoolSwaps(added);
+        s.prices.push(...(await provider.priceEvidence(added)));
+      }
+    }
     s.view.reverseLedgers = ledgersSchema.parse(
       await extendLedgers(s, new Provider(64), config.helius ? 8 : 1, !!config.helius),
     );
     const next = await saveTrace(s);
-    return { revision: next.revision, savedAt: next.savedAt, ledgers: next.view.reverseLedgers };
+    return {
+      revision: next.revision,
+      savedAt: next.savedAt,
+      ledgers: next.view.reverseLedgers,
+      extra: includeReceipts
+        ? {
+            transactions: added,
+            labels: next.labels,
+            prices: next.prices,
+            trace: next.view.reverseTrace,
+            pins: next.view.pinnedEvents,
+          }
+        : undefined,
+    };
   },
 );
 app.post(
