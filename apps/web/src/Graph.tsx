@@ -1,3 +1,4 @@
+import { contributions } from '../../../packages/core/reverse-amounts';
 import { ChevronLeft, ChevronRight, Map as MapIcon, MessageSquare, Scan } from 'lucide-react';
 import './graph-reading.css';
 import { allowedOnMap, endpoints as eventAccounts } from './map-visibility';
@@ -348,28 +349,30 @@ function TraceEdge(props: EdgeProps) {
           pointerEvents="none"
         />
       )}
-      {(!d.quiet || hover) && (
+      {(!d.quiet || hover || d.amounts?.length > 0) && (
         <EdgeLabelRenderer>
           <button
             data-route-label={props.id}
             data-map-signal={signal?.kind}
             data-matching={summary.identical || undefined}
             data-label-priority={
-              d.active
-                ? 7
-                : d.pathStep
-                  ? 6
-                  : d.largest
-                    ? 5
-                    : signal?.kind === 'risk'
-                      ? 4.8
-                      : mark
-                        ? 4
-                        : signal || mixed
-                          ? 3
-                          : summary.identical
-                            ? 2
-                            : 1
+              d.amounts?.length
+                ? 8
+                : d.active
+                  ? 7
+                  : d.pathStep
+                    ? 6
+                    : d.largest
+                      ? 5
+                      : signal?.kind === 'risk'
+                        ? 4.8
+                        : mark
+                          ? 4
+                          : signal || mixed
+                            ? 3
+                            : summary.identical
+                              ? 2
+                              : 1
             }
             className={`edge-label nodrag nopan ${d.labelSide ? 'lane-label' : ''} ${d.active ? 'active' : ''}`}
             style={{
@@ -455,6 +458,19 @@ function TraceEdge(props: EdgeProps) {
                 Mixed activity
               </span>
             ) : null}
+            {d.amounts?.map((line: string, i: number) => (
+              <span
+                key={i}
+                className="source-share"
+                title={
+                  line +
+                  ' · Estimated contribution to target. Open Contributions for the full path.'
+                }
+                style={{ display: 'block', color: 'var(--text)', lineHeight: 1.35, fontSize: 12 }}
+              >
+                {line.replace('LIFO ', 'L ').replace('FIFO ', 'F ').replace('Haircut ', 'H ')}
+              </span>
+            ))}
             {(d.assetWarnings as AddressWarning[]).map((w) => (
               <small key={w.source} className={'address-warning risk-' + w.status}>
                 Asset · {warningStatus[w.status]} · {w.publisher}
@@ -1721,6 +1737,10 @@ function Canvas({
       }),
     );
   }, [projection.routes, snapshot, significance, signals, executionKeys]);
+  const amounts = useMemo(
+    () => contributions(snapshot),
+    [snapshot.transactions, snapshot.view.reverseTrace, snapshot.view.reverseLedgers],
+  );
   const edges = useMemo(
     () =>
       [...projection.routes].map(([key, group]) => {
@@ -1825,6 +1845,20 @@ function Canvas({
                 : 'in',
           data: {
             ...d,
+            amounts: group.flatMap((edge) => {
+              const ev = edge.data!.event as Event;
+              const value = amounts.get(ev.id);
+              return value
+                ? [
+                    (group.length > 1
+                      ? formatAmount(ev.amount, ev.asset.decimals, ev.asset.decimals) +
+                        ' ' +
+                        ev.asset.symbol +
+                        ' → '
+                      : '') + value,
+                  ]
+                : [];
+            }),
             summary,
             largeReason,
             returnReason,
@@ -1871,6 +1905,7 @@ function Canvas({
         };
       }),
     [
+      amounts,
       selectedRoute,
       projection.timeRows,
       projection.routes,

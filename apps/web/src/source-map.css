@@ -1,0 +1,89 @@
+dialog:has(.source-tree) {
+  width: min(1180px, 96vw);
+  max-width: 96vw;
+  max-height: 94dvh;
+}
+.source-tree p {
+  margin: 0 0 5px;
+}
+.source-tree small {
+  color: var(--muted);
+  line-height: 1.4;
+}
+.source-scroll {
+  overflow: auto;
+  margin: 16px 0 6px;
+  max-height: 65dvh;
+  padding: 4px;
+}
+.source-field {
+  position: relative;
+  margin: auto;
+}
+.source-field button {
+  position: absolute;
+  width: 224px;
+  min-height: 84px;
+  text-align: left;
+  display: grid;
+  gap: 3px;
+  padding: 7px 11px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.source-field button:first-of-type,
+.source-field button:hover {
+  border-color: var(--line-active);
+  background: var(--accent-soft);
+}
+.source-field button > span {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--muted);
+}
+.source-field b {
+  display: block;
+  font-size: 13px;
+  color: var(--text);
+}
+.source-field button small {
+  font-size: 12px;
+}
+@media (max-width: 760px) {
+  .source-field {
+    width: auto !important;
+    height: auto !important;
+    display: grid;
+    gap: 8px;
+  }
+  .source-field svg {
+    display: none;
+  }
+  .source-field button {
+    position: relative;
+    left: auto !important;
+    top: auto !important;
+    margin-left: calc(var(--depth) * 12px);
+    width: auto;
+    border-left: 3px solid var(--line-active);
+  }
+  .source-scroll {
+    max-height: none;
+  }
+}
+
+@media (min-width: 761px) {
+  .source-depth {
+    display: none;
+  }
+  .source-field button small {
+    white-space: nowrap;
+  }
+}
+.source-field button:first-of-type {
+  border-width: 2px;
+}

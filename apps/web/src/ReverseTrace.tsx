@@ -1,3 +1,4 @@
+import { contributions } from '../../../packages/core/reverse-amounts';
 import { useMemo, useState } from 'react';
 import {
   defaultTraceDepth,
@@ -10,6 +11,8 @@ import {
 } from '../../../packages/core/types';
 import type { ReverseOptions } from '../../../packages/core/reverse-trace';
 export type ReverseControls = {
+  check: () => void;
+  checking: boolean;
   running: boolean;
   start: (options?: ReverseOptions, older?: number) => void;
   pause: () => void;
@@ -26,6 +29,12 @@ export function ReverseTrace({
   controls?: ReverseControls;
   reveal: (event: Event, relatedIds: string[]) => void;
 }) {
+  const amounts = useMemo(
+    () => contributions(s),
+    [s.transactions, s.view.reverseTrace, s.view.reverseLedgers],
+  );
+  const ledgers = s.view.reverseLedgers;
+  const more = ledgers?.some((l) => !l.done && !l.error);
   const run = s.view.reverseTrace;
   const [depth, setDepth] = useState(run?.depth ?? defaultTraceDepth),
     [width, setWidth] = useState(run?.width ?? 2),
@@ -127,6 +136,36 @@ export function ReverseTrace({
             credit per selected sender and page. Other payments may exist. Candidate links only. The
             tracing origin and history coverage are unchanged.
           </small>
+          {selected && run.steps.some((x) => x.credits.length > 0) && (
+            <>
+              <strong>{amounts.get(run.start) ?? 'How much reached this payment?'}</strong>
+              {controls && (!ledgers || more) && (
+                <button
+                  className="primary full"
+                  disabled={controls.disabled || controls.running || controls.checking}
+                  onClick={controls.check}
+                >
+                  {controls.checking
+                    ? 'Checking history…'
+                    : more
+                      ? 'Continue checking history'
+                      : 'Calculate LIFO, FIFO & Haircut'}
+                </button>
+              )}
+              <small>
+                Each estimate follows one receipt to the target. Do not add successive hops. Uses
+                indexed SPL movements and endpoint balances, rounded down at each spend. Other
+                sources may exist.
+              </small>
+              {ledgers && (
+                <small>
+                  {ledgers.reduce((n, l) => n + l.changes.length, 0).toLocaleString()} movements
+                  checked · {more ? 'Partial history · ' : ''}0* upper bound rounds to zero · ≤
+                  upper bound with missing earlier history · ? unavailable
+                </small>
+              )}
+            </>
+          )}
           {controls?.running ? (
             <button className="secondary full" onClick={controls.pause}>
               Pause after this step
@@ -163,12 +202,13 @@ export function ReverseTrace({
                       >
                         {short(e.sourceOwner ?? e.source, 7)} ·{' '}
                         {formatAmount(e.amount, e.asset.decimals, e.asset.decimals)}{' '}
-                        {e.asset.symbol} ↗
+                        {e.asset.symbol} ↗{' '}
+                        <small style={{ display: 'block' }}>{amounts.get(id)}</small>
                       </button>
                     )
                   );
                 })}
-                <small>{step.reason}</small>
+                <small>{ledgers?.find((l) => l.id === step.id)?.error ?? step.reason}</small>
                 {step.cursor && controls && (
                   <button
                     className="secondary"

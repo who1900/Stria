@@ -1,4 +1,5 @@
 import type { ReverseOptions } from '../../../packages/core/reverse-trace';
+import { SourceMap } from './SourceMap';
 import type { ReverseControls } from './ReverseTrace';
 import { CompactSlot, useCompactLayout } from './CompactSlot';
 import { OpeningCase, readJournal, type OpeningState } from './CaseOpening';
@@ -1626,6 +1627,35 @@ export function App() {
   const [reverseBusy, setReverseBusy] = useState(false);
   const [reverseFit, fitSources] = useState(0);
   const pauseReverse = useRef(false);
+  const [checking, setChecking] = useState(false);
+  function checkSources() {
+    if (!s || readonly || busy || saving || checking) return;
+    setChecking(true);
+    void run(async () => {
+      let current = dirty ? await save() : s;
+      for (let i = 0; i < 9; i++) {
+        const patch = await post<
+          Pick<Snapshot, 'revision' | 'savedAt'> & {
+            ledgers: NonNullable<Snapshot['view']['reverseLedgers']>;
+          }
+        >('/traces/' + current.id + '/reverse-amounts', { revision: current.revision });
+        const local = draft.current.s;
+        if (!local || local.id !== current.id) return;
+        if (local.revision !== current.revision)
+          throw Error('Map changed. Reload to continue checking.');
+        current = {
+          ...local,
+          revision: patch.revision,
+          savedAt: patch.savedAt,
+          view: { ...local.view, reverseLedgers: patch.ledgers },
+        };
+        flushSync(() => setS(current));
+        if (patch.ledgers.every((l) => l.done || l.error)) break;
+      }
+      setModal('contributions');
+      setMessage('Source estimates saved. ≤ is an upper bound. ? means insufficient evidence.');
+    }).finally(() => setChecking(false));
+  }
   function traceBack(options?: ReverseOptions, older?: number) {
     if (!s || readonly || busy || saving) return;
     pauseReverse.current = false;
@@ -1650,6 +1680,7 @@ export function App() {
           ? {
               ...local.s.view,
               reverseTrace: patch.view.reverseTrace,
+              reverseLedgers: undefined,
               pinnedEvents: [
                 ...new Set([
                   ...(local.s.view.pinnedEvents ?? []),
@@ -2204,6 +2235,14 @@ export function App() {
                     ? 'Resume sources'
                     : 'Sources'}{' '}
                 · {s.view.reverseTrace.steps.length}
+              </button>
+            )}
+            {!!s.view.reverseLedgers?.length && (
+              <button
+                className="secondary reverse-status"
+                onClick={() => setModal('contributions')}
+              >
+                Contributions
               </button>
             )}
             {hiddenCount > 0 && (
@@ -3056,6 +3095,8 @@ export function App() {
                             running: reverseBusy,
                             disabled: !!historyControls.disabled || saving,
                             start: traceBack,
+                            check: checkSources,
+                            checking,
                             pause: () => {
                               pauseReverse.current = true;
                               setMessage('Pausing after the current page…');
@@ -3113,6 +3154,7 @@ export function App() {
                 highlights: 'Map highlights',
                 connections: 'Find connection',
                 period: 'Open wallet activity by date',
+                contributions: 'Source contributions',
                 curate: 'Hidden on this map',
                 sourceHistory: 'Attribution sources and evidence',
                 wallet: 'Wallet transactions',
@@ -3355,6 +3397,15 @@ export function App() {
                 Open period
               </button>
             </>
+          )}
+          {modal === 'contributions' && s && (
+            <SourceMap
+              s={s}
+              open={(e) => {
+                setModal('');
+                revealTransfer(e);
+              }}
+            />
           )}
           {modal === 'curate' && s && (
             <HiddenItems snapshot={s} restore={readonly ? undefined : restoreHidden} />

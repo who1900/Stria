@@ -1,3 +1,5 @@
+import { extendLedgers } from './reverse-amounts.js';
+import { ledgersSchema } from '../../packages/core/reverse-amounts.js';
 import { reversePage } from './reverse-page.js';
 import {
   maxConnectionIntermediaries,
@@ -192,6 +194,7 @@ const viewSchema = z.object({
   contextEventIds: z.array(z.string().max(256)).max(100000).optional(),
   connectionPath: z.array(z.string().max(256)).max(20000).optional(),
   focusEvents: z.array(z.string().max(256)).max(20000).optional(),
+  reverseLedgers: ledgersSchema.optional(),
   reverseTrace: reverseSchema.optional(),
   pinnedEvents: z.array(z.string().max(256)).max(20000).optional(),
   marketEvents: z.array(z.string().max(256)).max(20000).optional(),
@@ -1276,6 +1279,20 @@ app.post('/api/traces/:id/labels', async (req) => {
   return saveTrace(s);
 });
 app.post(
+  '/api/traces/:id/reverse-amounts',
+  { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } },
+  async (req) => {
+    const { revision } = z.object({ revision: z.number().int().positive() }).parse(req.body);
+    const s = await getTrace((req.params as { id: string }).id);
+    if (s.revision !== revision) throw fail('Map changed. Reload before continuing.', 409);
+    if (!config.helius || !s.view.reverseTrace)
+      throw fail('Requires a reverse trace and the Helius transfer index.', 422);
+    s.view.reverseLedgers = ledgersSchema.parse(await extendLedgers(s, new Provider(24)));
+    const next = await saveTrace(s);
+    return { revision: next.revision, savedAt: next.savedAt, ledgers: next.view.reverseLedgers };
+  },
+);
+app.post(
   '/api/traces/:id/reverse-step',
   { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } },
   async (req) => {
@@ -1327,6 +1344,7 @@ app.post(
     ]);
     if (pins.size > 20000) throw fail('Unpin some movements before continuing.', 422);
     s.view.pinnedEvents = [...pins];
+    delete s.view.reverseLedgers;
     s.view.reverseTrace = reverseSchema.parse(result.run);
     const next = await saveTrace(s);
     // Return only the appended evidence, avoiding a full journal download per hop.
