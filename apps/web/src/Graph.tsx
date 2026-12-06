@@ -1,3 +1,4 @@
+import { TokenIcon } from './TokenIcon';
 import { contributions } from '../../../packages/core/reverse-amounts';
 import { ChevronLeft, ChevronRight, Map as MapIcon, MessageSquare, Scan } from 'lucide-react';
 import './graph-reading.css';
@@ -399,6 +400,9 @@ function TraceEdge(props: EdgeProps) {
               >
                 <MapGlyph kind={mark} />
               </span>
+            )}
+            {(d.active || d.pathStep || summary.amounts.length === 1) && (
+              <TokenIcon asset={d.event.asset} size={14} />
             )}
             {(d.active || d.pathStep) && d.event.kind === 'transfer' ? (
               <>

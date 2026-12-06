@@ -1,3 +1,4 @@
+import { TokenIcon } from './TokenIcon';
 import { useMemo, useState } from 'react';
 import { formatAmount, short, type Event } from '../../../packages/core/types';
 import { endpoints } from './map-visibility';
@@ -94,6 +95,7 @@ export function MovementTimeline({
           <span className="timeline-dot" />
           <div>
             <b>
+              <TokenIcon asset={event.asset} />
               {formatAmount(event.amount, event.asset.decimals, event.asset.decimals)}{' '}
               {event.asset.symbol}
             </b>

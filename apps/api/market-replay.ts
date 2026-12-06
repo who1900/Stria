@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { marketMint, type MarketReplay } from '../../packages/core/market-replay.js';
 import type { NormalizedTransaction } from '../../packages/core/types.js';
-import { config } from './config.js';
+import { provider } from './gecko.js';
 
 const minute = 60;
 const radius = 30;
@@ -21,23 +21,6 @@ const chart = z.object({
 });
 const problem = (message: string, statusCode = 502) =>
   Object.assign(new Error(message), { statusCode });
-
-function provider() {
-  if (!config.coinGeckoKey)
-    return {
-      source: 'GeckoTerminal' as const,
-      base: 'https://api.geckoterminal.com/api/v2',
-      headers: new Headers(),
-    };
-  const plan = config.coinGeckoPlan;
-  if (plan !== 'pro' && plan !== 'demo')
-    throw problem('Set COINGECKO_API_PLAN to pro or demo.', 503);
-  return {
-    source: 'CoinGecko' as const,
-    base: 'https://' + (plan === 'pro' ? 'pro-api' : 'api') + '.coingecko.com/api/v3/onchain',
-    headers: new Headers({ ['x-cg-' + plan + '-api-key']: config.coinGeckoKey }),
-  };
-}
 
 async function load(
   pool: string,

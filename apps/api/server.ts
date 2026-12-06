@@ -6,6 +6,7 @@ import {
   defaultConnectionIntermediaries,
 } from '../../packages/core/connections.js';
 import { historyCandidates } from './connection-history.js';
+import { tokenImage } from './token-image.js';
 import { resolveTokenSymbols } from './token-metadata.js';
 import {
   decodedSales,
@@ -302,6 +303,18 @@ app.get('/api/address-catalog/:address', async (req) => {
   };
 });
 const readBudget = { config: { rateLimit: { max: 120, timeWindow: '1 minute' } } };
+app.get(
+  '/api/public/token-image',
+  { config: { rateLimit: { max: 360, timeWindow: '1 minute' } } },
+  async (req, reply) => {
+    const image = await tokenImage((req.query as { url?: string }).url);
+    if (!image) return reply.code(404).send();
+    return reply
+      .header('Cache-Control', 'public, max-age=86400')
+      .type(image.type)
+      .send(image.bytes);
+  },
+);
 app.get('/api/health', readBudget, async (req) => ({
   sessionActive: !!(
     req.cookies.stria_session &&
@@ -902,6 +915,7 @@ function walletHistoryRows(
           source: e.sourceOwner ?? e.source,
           target: e.targetOwner ?? e.target,
           amount: e.amount,
+          gecko: e.asset.gecko,
           symbol: e.asset.symbol,
           mint: e.asset.mint,
           decimals: e.asset.decimals,

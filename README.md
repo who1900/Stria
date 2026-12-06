@@ -142,6 +142,8 @@ The server requests [CoinGecko pool OHLCV](https://docs.coingecko.com/reference/
 
 Without a key, the source is CoinGecko's public GeckoTerminal API. For CoinGecko API access set `COINGECKO_API_KEY` and `COINGECKO_API_PLAN=pro` (including Analyst) or `demo` in the server environment and restart the API. Keep the displayed provider attribution and link when sharing charts.
 
+Token identities use the same credentials and the Solana on-chain multi-token endpoint, in batches of up to 30 exact mints. Native SOL and wrapped SOL retain distinct tickers. Missing metadata falls back to the hourly cached CoinGecko Solana directory, then configured Solscan or Helius, the bundled token list and DEX Screener. Logos are optional raster images served through Stria from restricted provider CDNs. A listing or logo does not establish authenticity. Verify the mint. Display metadata never sets decimals, historical prices or attribution.
+
 For the hosted release, configure the repository Actions secret `COINGECKO_API_KEY`. Deployment updates the server environment, checks provider access and restores the previous configuration if the release fails. An empty secret leaves the server environment unchanged.
 
 [Try a Raydium WSOL → USDC swap](https://stria.baqbaq.world/?tx=4PgXHFyKvtpNKBf3TqTnjQiAfusji2yZS7FXuwTJbd8WkkLoQm2vp2dQKT1Zf6iMJCXQsJ3ssg39gyiXNwsEAbkA). Start the investigation and choose **Check later transfers**. Each page extends the same map. A page can end inside the payment slot, so check the next page to verify that interval. LIFO, FIFO and Haircut estimate the share of this particular pool output in each subsequent payment. A router or intermediary can receive the pool output.

@@ -18,6 +18,13 @@ export interface Asset {
   symbol: string;
   name?: string;
   symbolSource?: string;
+  gecko?: {
+    source: 'CoinGecko' | 'GeckoTerminal';
+    coinId?: string;
+    image?: string;
+    symbol: string;
+    name?: string;
+  };
 }
 export interface Event {
   /** Instruction evidence for this individual movement. Never inferred from the signer count. */

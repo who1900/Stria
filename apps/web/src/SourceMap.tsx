@@ -1,3 +1,4 @@
+import { TokenIcon } from './TokenIcon';
 import { useMemo } from 'react';
 import {
   sourceBalance,
@@ -216,7 +217,10 @@ export function SourceMap({
                   {caption(e)} · {e.signature.slice(0, 6)}
                 </small>
               )}
-              <strong>{amount(e)}</strong>
+              <strong>
+                <TokenIcon asset={e.asset} />
+                {amount(e)}
+              </strong>
               {depth ? (
                 <span>
                   {labels

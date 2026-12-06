@@ -1,3 +1,4 @@
+import { TokenIcon } from './TokenIcon';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, ExternalLink } from 'lucide-react';
 import { marketMint, type MarketReplay as Series } from '../../../packages/core/market-replay';
@@ -1283,7 +1284,9 @@ export function MarketReplay({
                 <span>
                   <strong>{venueName(a)}</strong>
                   <small>
-                    {input.asset.symbol} → {output.asset.symbol}
+                    <TokenIcon asset={input.asset} />
+                    {input.asset.symbol} → <TokenIcon asset={output.asset} />
+                    {output.asset.symbol}
                     {a.poolSwap.inferred ? ' · Inferred' : ''}
                   </small>
                 </span>

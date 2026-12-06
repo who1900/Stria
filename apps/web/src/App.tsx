@@ -1,3 +1,4 @@
+import { TokenIcon, TokenSource } from './TokenIcon';
 import type { ReverseOptions } from '../../../packages/core/reverse-trace';
 import { SourceBalance, SourceMap } from './SourceMap';
 import type { ReverseControls } from './ReverseTrace';
@@ -305,13 +306,14 @@ function Inspector({
   const swapAmount = (ids: string[]) =>
     tx?.events
       .filter((event) => ids.includes(event.id))
-      .map(
-        (event) =>
-          formatAmount(event.amount, event.asset.decimals, event.asset.decimals) +
-          ' ' +
-          event.asset.symbol,
-      )
-      .join(' + ');
+      .map((event, i) => (
+        <span key={event.id}>
+          {i > 0 ? ' + ' : null}
+          <TokenIcon asset={event.asset} />
+          {formatAmount(event.amount, event.asset.decimals, event.asset.decimals)}{' '}
+          {event.asset.symbol}
+        </span>
+      ));
   const result = useMemo(
     () => (e ? fullResult(s) : calculate(s, events[Math.min(step, events.length - 1)]?.id)),
     [s, step, e],
@@ -443,7 +445,10 @@ function Inspector({
                 <div className="movement-title">
                   <div className="inspector-amount">
                     {formatAmount(e.amount, e.asset.decimals, e.asset.decimals)}{' '}
-                    <small>{e.asset.symbol}</small>
+                    <small>
+                      <TokenIcon asset={e.asset} size={20} />
+                      {e.asset.symbol}
+                    </small>
                   </div>
                   <button onClick={() => showMovement(e)}>
                     <LocateFixed size={14} />{' '}
@@ -460,6 +465,21 @@ function Inspector({
                   </small>
                   {usdValue(s, e) !== null && <small>{money(s, e)} at observation</small>}
                 </div>
+                <section className="mint-identity">
+                  <TokenSource asset={e.asset} />
+                  {e.asset.mint !== 'SOL' && (
+                    <>
+                      <CopyValue full value={e.asset.mint} />
+                      <a
+                        href={'https://solscan.io/token/' + e.asset.mint}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Solscan ↗
+                      </a>
+                    </>
+                  )}
+                </section>
                 {e.warning && <p className="notice">{e.warning}</p>}
                 <AssetSources
                   key={e.id}
@@ -474,22 +494,6 @@ function Inspector({
                 <MovementEvidence signals={signals} />
                 <TransferResult s={s} event={e} {...historyControls} />
                 {tx && <NoncePanel tx={tx} selectedPath={e.path} />}
-                {e.asset.mint !== 'SOL' && (
-                  <section className="mint-identity">
-                    <div>
-                      <span>{e.asset.name || 'Solana token'} · Mint address</span>
-                      <a
-                        href={'https://solscan.io/token/' + e.asset.mint}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        Solscan ↗
-                      </a>
-                    </div>
-                    <CopyValue full value={e.asset.mint} />
-                    {e.asset.symbolSource && <small>Ticker source · {e.asset.symbolSource}</small>}
-                  </section>
-                )}
                 <div className="flow-participants">
                   <label>FROM</label>
                   <CopyValue value={e.sourceOwner ?? e.source} />
@@ -970,6 +974,8 @@ export function App() {
         source: string;
         target: string;
         amount: string;
+        mint: string;
+        gecko?: import('../../../packages/core/types').Asset['gecko'];
         symbol: string;
         decimals: number;
       }[];
@@ -3012,6 +3018,7 @@ export function App() {
                           <small>
                             {caption.kind === 'transfer' ? 'Total transferred' : caption.kind}
                           </small>{' '}
+                          <TokenIcon asset={caption.asset} />
                           {formatAmount(
                             caption.amount,
                             caption.asset.decimals,
@@ -3556,6 +3563,7 @@ export function App() {
                     return (
                       <span className="wallet-movement">
                         <b>
+                          <TokenIcon asset={m} />
                           {formatAmount(m.amount, m.decimals, m.decimals)} {m.symbol}
                         </b>
                         <span title={m.source + ' → ' + m.target}>

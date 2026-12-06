@@ -7,3 +7,8 @@ const known = new Map([
 ]);
 export const canonicalSymbol = (mint: string) => known.get(mint);
 export const missingSymbol = (mint: string) => 'Token · ' + mint.slice(0, 4) + '…' + mint.slice(-4);
+
+export const conflictingTicker = (mint: string, symbol: string) => {
+  const ticker = symbol.toUpperCase();
+  return Array.from(known).some(([address, name]) => name === ticker && mint !== address);
+};

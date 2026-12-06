@@ -3298,3 +3298,31 @@ dialog:has(.fund-outcome) {
   font-variant-numeric: tabular-nums;
   font-weight: 600;
 }
+.token-icon {
+  border-radius: 50%;
+  object-fit: contain;
+  vertical-align: -0.19em;
+  margin-right: 0.36em;
+  flex: none;
+}
+.token-identity {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.token-identity > div {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.token-identity a {
+  margin-left: auto;
+  font-size: 12px;
+}
+
+.ticker-warning {
+  color: var(--warning, #b77a28);
+  font-weight: 600;
+}
