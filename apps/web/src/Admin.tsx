@@ -1,3 +1,4 @@
+import { ChevronRight, Sun, Moon, LogOut } from 'lucide-react';
 import { Logo } from './Logo';
 import { useState, useEffect, useRef } from 'react';
 import './admin.css';
@@ -25,61 +26,144 @@ type Report = {
   hidden: { visitor: string }[];
 };
 const names: Record<string, string> = {
-  create: 'Новая карта',
-  import: 'Импорт',
-  open: 'Загрузка карты',
-  trace: 'Автотрейсинг',
-  resume: 'Продолжение задачи',
-  reverse: 'Обратный поиск',
-  funding: 'Источник средств',
-  connect: 'Найти связь',
-  note: 'Новая заметка',
-  export: 'Запрос экспорта',
-  share: 'Создание ссылки',
-  market: 'Рыночные данные',
-  save: 'Сохранение',
-  history: 'Догрузка истории',
-  client: 'Ошибка интерфейса',
-  network: 'Запрос API',
-  job: 'Фоновая задача',
-  direct: 'Прямой / неизвестно',
-  internal: 'Внутри Stria',
-  mobile: 'Телефон / планшет',
-  desktop: 'Компьютер',
-  test: 'Автоматизация',
-  bot: 'Боты',
-  owner: 'Владелец',
-  manual: 'Исключены вручную',
+  create: 'Create map',
+  import: 'Import',
+  open: 'Load map',
+  trace: 'Auto-trace',
+  resume: 'Resume task',
+  reverse: 'Trace sources',
+  funding: 'Look up funding',
+  connect: 'Find connections',
+  note: 'Add note',
+  export: 'Request export',
+  share: 'Create link',
+  market: 'Load market data',
+  save: 'Save changes',
+  history: 'Load older activity',
+  client: 'Interface error',
+  network: 'API request',
+  job: 'Background task',
+  direct: 'Direct or unknown',
+  internal: 'Within Stria',
+  mobile: 'Mobile or tablet',
+  desktop: 'Desktop',
+  test: 'Automated tests',
+  bot: 'Known bots',
+  owner: 'Owner',
+  manual: 'Manually excluded',
 };
 const label = (s: string) => (Object.hasOwn(names, s) ? names[s] : s);
 const date = (s: string) =>
-  new Date(s).toLocaleString('ru-RU', {
+  new Date(s).toLocaleString('en-GB', {
     timeZone: 'Asia/Qyzylorda',
     day: '2-digit',
-    month: '2-digit',
+    month: 'short',
+    hourCycle: 'h23',
     hour: '2-digit',
     minute: '2-digit',
   });
-const duration = (n: number) => Math.floor(n / 60) + ' мин ' + (n % 60) + ' с';
+const duration = (n: number) => (n < 60 ? n + 's' : Math.floor(n / 60) + 'm ' + (n % 60) + 's');
 const unique = (v: Visit[]) => new Set(v.map((x) => x.visitor)).size;
 function counts(values: string[]) {
   const m = new Map<string, number>();
   for (const v of values) m.set(v, (m.get(v) ?? 0) + 1);
   return [...m].sort((a, b) => b[1] - a[1]);
 }
+const dayLabel = (d: string) =>
+  new Date(d).toLocaleDateString('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'short' });
+const eventLabel = ([a, status]: [string, number]) =>
+  label(a) + (status > 1 ? ' · HTTP ' + status : status ? ' · failed' : '');
 function Bars({ title, values }: { title: string; values: string[] }) {
   const rows = counts(values);
+  const row = ([k, n]: [string, number]) => (
+    <div className="adRow" key={k}>
+      <span>{k}</span>
+      <i aria-hidden="true">
+        <i style={{ width: (100 * n) / rows[0][1] + '%' }} />
+      </i>
+      <b>{n}</b>
+    </div>
+  );
   return (
-    <div className="adPanel">
+    <div>
       <h2>{title}</h2>
-      {!rows.length && <small>Нет данных за период</small>}
-      {rows.map(([k, n]) => (
-        <div className="adRow" key={k}>
-          <span>{label(k)}</span>
-          <b>{n}</b>
-          <i style={{ width: (100 * n) / rows[0][1] + '%' }} />
-        </div>
-      ))}
+      {rows.length ? rows.slice(0, 5).map(row) : <small>No events</small>}
+      {rows.length > 5 && (
+        <details>
+          <summary>More ({rows.length - 5})</summary>
+          {rows.slice(5).map(row)}
+        </details>
+      )}
+    </div>
+  );
+}
+function Trend({ daily }: { daily: [string, number][] }) {
+  const [selected, pick] = useState<string>();
+  const match = daily.findIndex(([d]) => d === selected);
+  const index = match < 0 ? daily.length - 1 : match;
+  const [day, n] = daily[index],
+    max = Math.max(1, ...daily.map((x) => x[1]));
+  const inspect = (e: React.PointerEvent<HTMLDivElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    pick(
+      daily[
+        Math.max(
+          0,
+          Math.min(daily.length - 1, Math.floor(((e.clientX - r.left) / r.width) * daily.length)),
+        )
+      ][0],
+    );
+  };
+  return (
+    <div className="adTrend">
+      <div className="adTop">
+        <h2>Daily active browsers</h2>
+        <output>
+          {dayLabel(day)} · {n}
+        </output>
+      </div>
+      <div
+        className="adPlot"
+        onPointerMove={inspect}
+        onPointerDown={inspect}
+        onPointerLeave={(e) => {
+          if (e.pointerType === 'mouse') pick(undefined);
+        }}
+      >
+        {daily.map(([d, count], i) => (
+          <div key={d} className={i === index ? 'chosen' : ''}>
+            <i style={{ height: (count / max) * 100 + '%' }} />
+            {daily.length <= 10 && count > 0 && (
+              <span style={{ bottom: (count / max) * 100 + '%' }}>{count}</span>
+            )}
+          </div>
+        ))}
+        <input
+          type="range"
+          aria-label="Inspect daily active browsers"
+          min={0}
+          max={daily.length - 1}
+          value={index}
+          aria-valuetext={dayLabel(day) + ', ' + n + ' active browsers'}
+          onChange={(e) => pick(daily[Number(e.target.value)][0])}
+        />
+      </div>
+      <div className="adTop">
+        <small>{dayLabel(daily[0][0])}</small>
+        {daily.length > 1 && <small>{dayLabel(daily.at(-1)![0])}</small>}
+      </div>
+      <details>
+        <summary>Daily totals</summary>
+        {daily
+          .slice()
+          .reverse()
+          .map(([d, count]) => (
+            <div className="adPair" key={d}>
+              {d}
+              <b>{count}</b>
+            </div>
+          ))}
+      </details>
     </div>
   );
 }
@@ -103,6 +187,14 @@ export function Admin() {
     [busy, submitting] = useState(false),
     [error, warn] = useState(''),
     [limit, more] = useState(20);
+  const [theme, setTheme] = useState(
+    () =>
+      localStorage.getItem('stria-theme') ||
+      (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'),
+  );
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
   const seq = useRef(0);
   function fail(e: unknown) {
     const code = (e as Error).message;
@@ -111,18 +203,10 @@ export function Admin() {
       warn('');
       return;
     }
-    if (!data) {
-      warn(
-        code === '429'
-          ? 'Too many attempts. Try again in a minute.'
-          : 'Could not connect to Stria. Please try again.',
-      );
-      return;
-    }
     warn(
       code === '429'
-        ? 'Слишком много запросов. Повторите через минуту.'
-        : 'Не удалось обновить данные. Проверьте соединение.',
+        ? 'Too many requests. Try again in a minute.'
+        : 'Could not connect to Stria. Please try again.',
     );
   }
   async function load() {
@@ -138,8 +222,8 @@ export function Admin() {
     }
   }
   useEffect(() => {
-    document.title = data ? 'Stria · Аналитика' : 'Sign in · Stria';
-    document.documentElement.lang = data ? 'ru' : 'en';
+    document.title = data ? 'Analytics · Stria' : 'Sign in · Stria';
+    document.documentElement.lang = 'en';
     void load();
     const t = setInterval(() => {
       if (!document.hidden && data) void load();
@@ -208,17 +292,43 @@ export function Admin() {
     good = events.filter((e) => !e[1]).map((e) => e[0]),
     errors = events.filter((e) => e[1]).map(([a, s]) => label(a) + (s > 1 ? ' · HTTP ' + s : ''));
   const ended = v.filter((x) => Date.parse(data.now) - Date.parse(x.ended) > 1800000);
-  const daily = Array.from({ length: data.days }, (_, i) => {
-    const day = new Date(Date.parse(data.today) - (data.days - 1 - i) * 86400000)
-      .toISOString()
-      .slice(0, 10);
-    return [day, unique(v.filter((x) => x.day === day))] as const;
-  });
-  const max = Math.max(1, ...daily.map((x) => x[1]));
+  const first = Math.max(
+    Date.parse(data.today) - (data.days - 1) * 86400000,
+    Date.parse(new Date(Date.parse(data.start) + 18000000).toISOString().slice(0, 10)),
+  );
+  const byDay = new Map<string, Set<string>>();
+  for (const x of v) {
+    if (!byDay.has(x.day)) byDay.set(x.day, new Set());
+    byDay.get(x.day)!.add(x.visitor);
+  }
+  const daily = Array.from(
+    { length: 1 + (Date.parse(data.today) - first) / 86400000 },
+    (_, i): [string, number] => {
+      const d = new Date(first + i * 86400000).toISOString().slice(0, 10);
+      return [d, byDay.get(d)?.size ?? 0];
+    },
+  );
+  const toggle = theme === 'dark' ? 'light' : 'dark';
   return (
-    <div className="ad">
-      <div className="adTop">
-        <strong>Stria / Аналитика</strong>
+    <div className="ad adReport">
+      <div className="adBar">
+        <a className="brand" href="/" aria-label="Stria home">
+          <Logo />
+          Stria
+        </a>
+        <span className="top-divider" />
+        <span className="product-name">Analytics</span>
+        <button
+          className="adTheme"
+          aria-label={'Switch to ' + toggle + ' mode'}
+          title={'Switch to ' + toggle + ' mode'}
+          onClick={() => {
+            localStorage.setItem('stria-theme', toggle);
+            setTheme(toggle);
+          }}
+        >
+          {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+        </button>
         <button
           onClick={async () => {
             try {
@@ -231,167 +341,171 @@ export function Admin() {
             }
           }}
         >
-          Выйти
+          <LogOut size={16} />
+          Sign out
         </button>
       </div>
-      <div className="adTop">
-        <h1>Активность</h1>
-        <select aria-label="Период" value={days} onChange={(e) => period(Number(e.target.value))}>
-          {[1, 7, 30, 90, 180].map((n) => (
-            <option key={n} value={n}>
-              {n === 1 ? 'Сегодня' : n + ' дней'}
-            </option>
-          ))}
-        </select>
-      </div>
-      <small>
-        UTC+5 · Обновлено {date(data.now)} · Сбор с {date(data.start)} · Обновление каждые 30 с
-      </small>
-      {error && <p role="alert">{error}</p>}
-      <div className="adStats">
-        {[
-          ['Активные браузеры', unique(v)],
-          ['Вернувшиеся', unique(v.filter((x) => x.returning))],
-          ['Визиты', v.length],
-          ['Новые карты', good.filter((x) => x === 'create').length],
-          [
-            'В среднем за визит',
-            v.length ? duration(Math.round(v.reduce((a, x) => a + x.seconds, 0) / v.length)) : '—',
-          ],
-          ['Ошибки', errors.length],
-        ].map(([name, n]) => (
-          <div key={name}>
-            <small>{name}</small>
-            <b>{n}</b>
-          </div>
-        ))}
-      </div>
-      <div className="adPanel">
-        <h2>Активные браузеры по дням</h2>
-        {v.length ? (
-          <>
-            <div className="adDays">
-              {daily.map(([d, n]) => (
-                <div
-                  key={d}
-                  title={d + ' · ' + n}
-                  style={{ height: Math.max(1, (n / max) * 100) + '%', opacity: n ? 1 : 0.25 }}
-                >
-                  <span>{data.days <= 14 && n > 0 ? n : ''}</span>
-                </div>
-              ))}
+      <div className="adBody">
+        <div className="adTop">
+          <h1>Activity</h1>
+          <select
+            aria-label="Date range"
+            value={days}
+            onChange={(e) => {
+              period(Number(e.target.value));
+              more(20);
+            }}
+          >
+            {[1, 7, 30, 90, 180].map((n) => (
+              <option key={n} value={n}>
+                {n === 1 ? 'Today' : 'Last ' + n + ' days'}
+              </option>
+            ))}
+          </select>
+        </div>
+        <small>Updated {date(data.now)} · UTC+5</small>
+        {error && <p role="alert">{error}</p>}
+        <div className="adStats">
+          {[
+            ['Active browsers', unique(v)],
+            ['Returning', unique(v.filter((x) => x.returning))],
+            ['Visits', v.length],
+            ['New maps', good.filter((x) => x === 'create').length],
+            [
+              'Avg. active time',
+              v.length
+                ? duration(Math.round(v.reduce((a, x) => a + x.seconds, 0) / v.length))
+                : '—',
+            ],
+            ['Errors', errors.length],
+          ].map(([name, n]) => (
+            <div key={name}>
+              <small>{name}</small>
+              <b>{n}</b>
             </div>
-            <div className="adTop">
-              <small>{daily[0][0]}</small>
-              <small>{data.today}</small>
-            </div>
-            <details>
-              <summary>По дням</summary>
-              {daily
-                .filter((x) => x[1])
-                .map(([d, n]) => (
-                  <p key={d}>
-                    {d} · {n}
-                  </p>
-                ))}
-            </details>
-          </>
-        ) : (
-          <p>Пока нет активных визитов за этот период.</p>
-        )}
-      </div>
-      <div className="adGrid">
-        <Bars title="Действия и запросы" values={good} />
-        <Bars title="Источники визитов" values={v.map((x) => x.source)} />
-        <Bars
-          title="Последнее действие до ухода"
-          values={ended.map((x) => {
-            const last = x.events?.at(-1);
-            return last
-              ? label(last[0]) + (last[1] > 1 ? ' · HTTP ' + last[1] : '')
-              : 'Без действий с картой';
-          })}
-        />
-        <Bars title="Ошибки по операциям" values={errors} />
-        <Bars title="Устройства по визитам" values={v.map((x) => x.device)} />
-        <div className="adPanel">
-          <h2>Вне основной статистики</h2>
-          <small>Исключённые браузеры и пассивные визиты</small>
-          <p>Визиты без взаимодействия · {data.visits.length - v.length}</p>
-          {['test', 'bot', 'owner', 'manual'].map((k) => (
-            <p key={k}>
-              {label(k)} · {data.excluded.find((x) => x.reason === k)?.n ?? 0}
-            </p>
-          ))}
-          {data.hidden.map((x) => (
-            <button key={x.visitor} onClick={() => exclude(x.visitor, false)}>
-              Вернуть {x.visitor.slice(0, 8)}
-            </button>
           ))}
         </div>
-      </div>
-      <div className="adPanel">
-        <h2>Последние визиты</h2>
-        {v.slice(0, limit).map((x) => (
-          <details key={x.visitor + x.visit}>
-            <summary>
-              {date(x.started)} · {x.visitor.slice(0, 8)} · {label(x.device)} ·{' '}
-              {duration(x.seconds)}
-            </summary>
-            <p>
-              {label(x.source)} · {x.returning ? 'Повторный' : 'Первый'} · Последняя активность{' '}
-              {date(x.ended)}
-            </p>
-            <p>
-              {x.events
-                ?.map(([a, s]) => label(a) + (s > 1 ? ' (HTTP ' + s + ')' : s ? ' (сбой)' : ''))
-                .join(' → ') || 'Без действий с картой'}
-            </p>
-            <button onClick={() => exclude(x.visitor, true)}>
-              Исключить этот браузер за всё время
-            </button>
+        {v.length ? (
+          <>
+            {daily.length > 1 && <Trend daily={daily} />}
+            <div className="adGrid">
+              <Bars title="Actions" values={good.map(label)} />
+              <Bars title="Traffic sources" values={v.map((x) => label(x.source))} />
+              <Bars title="Devices" values={v.map((x) => label(x.device))} />
+              <Bars
+                title="Last action in completed visits"
+                values={ended.map((x) => {
+                  const last = x.events?.at(-1);
+                  return last ? eventLabel(last) : 'No recorded action';
+                })}
+              />
+              {errors.length > 0 && <Bars title="Errors" values={errors} />}
+            </div>
+            <h2>Recent visits</h2>
+            {v.slice(0, limit).map((x) => (
+              <details className="adVisit" key={x.visitor + x.visit}>
+                <summary>
+                  <ChevronRight size={15} />
+                  <span>{date(x.started)}</span>
+                  <code>{x.visitor.slice(0, 8)}</code>
+                  <span>{label(x.device)}</span>
+                  <b>{duration(x.seconds)}</b>
+                </summary>
+                <p>
+                  {x.returning ? 'Returning' : 'First visit'} · {label(x.source)} · Last active{' '}
+                  {date(x.ended)}
+                </p>
+                {x.events?.length ? (
+                  <ol>
+                    {x.events.map((e, i) => (
+                      <li key={i}>{eventLabel(e)}</li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p>No recorded actions.</p>
+                )}
+                <button onClick={() => exclude(x.visitor, true)}>
+                  Exclude this browser for all dates
+                </button>
+              </details>
+            ))}
+            {v.length > limit && <button onClick={() => more(limit + 20)}>Show more visits</button>}
+          </>
+        ) : (
+          <div className="adEmpty">
+            <h2>No active visits in this period</h2>
+            <small>
+              Visits appear after someone interacts with Stria. Collection started{' '}
+              {date(data.start)}.
+            </small>
+          </div>
+        )}
+        <div className="adFoot">
+          <details>
+            <summary>Excluded traffic</summary>
+            <div className="adPair">
+              Visits without interaction<b>{data.visits.length - v.length}</b>
+            </div>
+            <small>Excluded browsers by reason</small>
+            {['test', 'bot', 'owner', 'manual'].map((k) => (
+              <div className="adPair" key={k}>
+                {label(k)}
+                <b>{data.excluded.find((x) => x.reason === k)?.n ?? 0}</b>
+              </div>
+            ))}
+            {data.hidden.map((x) => (
+              <button key={x.visitor} onClick={() => exclude(x.visitor, false)}>
+                Restore {x.visitor.slice(0, 8)}
+              </button>
+            ))}
           </details>
-        ))}
-        {v.length > limit && <button onClick={() => more(limit + 20)}>Ещё визиты</button>}
-      </div>
-      {data.archive.length > 0 && (
-        <details>
-          <summary>До запуска аналитики · архив журналов</summary>
-          <p>
-            Дни с созданием карт в обычных браузерах по доступным журналам сервера. Владелец мог
-            попасть в эту выборку. Эти цифры не входят в показатели выше.
-          </p>
-          {data.archive.map((x) => (
-            <p key={x.day}>
-              {x.day} · Карт создано {x.maps} · Рабочих пространств {x.workspaces}
+          {data.archive.length > 0 && (
+            <details>
+              <summary>Historical activity</summary>
+              <p>
+                Server logs before analytics began. These counts may include the owner and are
+                excluded from the report.
+              </p>
+              {data.archive.map((x) => (
+                <div className="adPair" key={x.day}>
+                  {x.day}
+                  <span>
+                    {x.maps} {x.maps === 1 ? 'map' : 'maps'} · {x.workspaces}{' '}
+                    {x.workspaces === 1 ? 'workspace' : 'workspaces'}
+                  </span>
+                </div>
+              ))}
+            </details>
+          )}
+          <details>
+            <summary>How metrics work</summary>
+            <p>
+              Collection started {date(data.start)} (UTC+5). The report refreshes every 30 seconds.
+              The chart starts on the first measured day in the selected period.
             </p>
-          ))}
-        </details>
-      )}
-      <details>
-        <summary>Как считаются показатели</summary>
-        <p>
-          Один браузер определяется случайной cookie. У человека может быть несколько браузеров.
-          Учитывается ввод, касание или прокрутка. Известные боты, автоматизированные тесты и
-          владелец исключены. Маскирующиеся боты возможны.
-        </p>
-        <p>
-          После 30 минут без событий начинается новый визит. Визит относится к дню начала. Возврат
-          означает ещё один активный визит в пределах сохранённой истории. Время учитывается в
-          видимой вкладке до минуты после ввода. Последнее действие завершённого визита не объясняет
-          причину ухода.
-        </p>
-        <p>
-          Считаются успешные запросы интерфейса, включая повторные загрузки и отдельные шаги поиска.
-          Запуск задачи не гарантирует завершения. Импорт учитывается отдельно. Ошибки отражают
-          наблюдения браузера. Блокировщики и закрытие вкладки могут приводить к пропускам.
-        </p>
-        <p>
-          Храним события 180 дней без адресов кошельков, содержимого карт, текста заметок и полных
-          URL. Источник — домен перехода, если браузер его передал. До начала сбора сопоставимых
-          данных нет.
-        </p>
-      </details>
+            <p>
+              A random cookie identifies each browser. One person may use several browsers. Active
+              visits require a tap, click, keystroke or scroll. We exclude known bots, automated
+              tests and owner browsers. Some automation may go undetected.
+            </p>
+            <p>
+              A visit ends after 30 minutes without events and counts toward its start date.
+              Returning browsers had an earlier active visit in the retained history. Active time
+              counts up to one minute after input in a visible tab. The last recorded action cannot
+              explain why someone left.
+            </p>
+            <p>
+              Actions include successful requests, repeated loads and individual search steps. A
+              submitted job may still fail. Imports are separate from new maps. Errors reflect what
+              the browser observed. Blockers and closed tabs can leave gaps.
+            </p>
+            <p>
+              We keep events for 180 days. Analytics omits wallet addresses, map contents, notes and
+              full URLs. Traffic sources use the referring domain when available.
+            </p>
+          </details>
+        </div>
+      </div>
     </div>
   );
 }

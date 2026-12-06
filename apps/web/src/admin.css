@@ -1,29 +1,28 @@
 .ad {
-  width: min(1080px, 100%);
-  margin: auto;
-  padding: 26px clamp(16px, 4vw, 48px) 80px;
   font-size: 14px;
   line-height: 1.55;
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
+.ad h1,
+.ad h2 {
+  margin: 0;
+  letter-spacing: -0.035em;
+  font: 600 32px/1.25 var(--display);
+}
 .ad h1 {
-  font:
-    600 clamp(25px, 4vw, 36px)/1.2 Inter,
-    sans-serif;
   letter-spacing: -0.045em;
-  margin: 24px 0 12px;
 }
 .ad h2 {
-  font:
-    600 16px/1.4 Inter,
-    sans-serif;
+  font-size: 16px;
   letter-spacing: -0.02em;
-  margin: 0 0 16px;
+  margin-bottom: 14px;
 }
-.ad small {
+.ad small,
+.ad p,
+.ad output {
+  font-size: 13px;
   color: var(--muted);
-  font-size: 12px;
 }
 .ad button,
 .ad select,
@@ -37,134 +36,26 @@
   max-width: 100%;
   white-space: normal;
 }
-.ad button:hover {
+.ad button:hover,
+.ad select:hover {
   border-color: var(--accent);
 }
-.adTop,
-.adRow {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-.adTop:first-child {
-  padding-bottom: 16px;
-  border-bottom: 1px solid var(--border);
-}
-.adStats,
-.adGrid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-  margin: 16px 0;
-}
-.adStats {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  margin: 28px 0;
-}
-.adStats b {
-  display: block;
-  font-size: clamp(18px, 3vw, 27px);
-  letter-spacing: -0.035em;
-}
-.adPanel,
-.adLogin form {
-  padding: 20px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  min-width: 0;
-}
-.adRow {
-  position: relative;
-  padding: 9px 0;
-  border-bottom: 1px solid var(--border);
-}
-.adRow i {
-  position: absolute;
-  height: 2px;
-  bottom: -1px;
-  left: 0;
-  background: #79bba9;
-}
-.adDays {
-  display: flex;
-  gap: 2px;
-  height: 120px;
-  align-items: end;
-  margin: 42px 0 8px;
-}
-.adDays div {
-  flex: 1;
-  min-width: 0;
-  background: #79bba9;
-  border-radius: 3px;
-  text-align: center;
-  line-height: 0;
-  color: var(--text);
-  font-size: 11px;
-  position: relative;
-}
-.adDays div span {
-  position: absolute;
-  top: -10px;
-  left: 50%;
-  transform: translateX(-50%);
-}
-.ad details {
-  padding: 12px 0;
-  border-bottom: 1px solid var(--border);
-}
-.ad summary {
-  cursor: pointer;
-  line-height: 1.8;
+.ad [role='alert'] {
+  color: var(--red);
 }
 .adLogin {
   min-height: 95dvh;
   display: grid;
   place-items: center;
+  padding: 16px;
 }
 .adLogin form {
   width: min(100%, 380px);
   padding: 28px;
-}
-.adLogin input,
-.adLogin button {
-  display: block;
-  width: 100%;
-  margin: 10px 0 18px;
-  font-size: 16px;
-}
-.adLogin button {
-  background: var(--text);
-  color: var(--bg);
-  font-weight: 600;
-}
-.ad [role='alert'] {
-  color: var(--red);
-}
-@media (max-width: 650px) {
-  .adGrid {
-    grid-template-columns: 1fr;
-  }
-  .adStats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .adPanel {
-    padding: 16px;
-  }
-}
-.ad .adTop select {
-  width: auto;
-  flex: none;
-}
-.ad .adTop h1 {
-  overflow-wrap: normal;
-}
-@media (max-width: 360px) {
-  .adTop {
-    flex-wrap: wrap;
-  }
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  min-width: 0;
 }
 .adLogin h1 {
   display: flex;
@@ -173,9 +64,282 @@
   margin: 0 0 28px;
   font-size: 28px;
 }
+.adLogin input,
+.adLogin button {
+  display: block;
+  width: 100%;
+  margin: 10px 0 18px;
+  font-size: 16px;
+}
 .adLogin input {
   background: var(--bg);
 }
 .adLogin button {
+  background: var(--text);
+  color: var(--bg);
+  font-weight: 600;
   margin-bottom: 0;
+}
+.adBar,
+.adTop,
+.adPair,
+.adBar button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.adBar {
+  border-bottom: 1px solid var(--border);
+  padding: 7px clamp(14px, 3vw, 36px);
+}
+.adBar .brand {
+  text-decoration: none;
+}
+.adBar button {
+  background: none;
+  border-color: transparent;
+  gap: 8px;
+  padding: 9px;
+}
+.adBar .adTheme {
+  margin-left: auto;
+  width: 42px;
+  justify-content: center;
+  color: var(--muted);
+}
+.adBody {
+  max-width: 1112px;
+  margin: auto;
+  padding: 44px 32px 70px;
+}
+.adTop,
+.adPair {
+  justify-content: space-between;
+}
+.adTop select {
+  width: auto;
+}
+.adStats,
+.adGrid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 18px;
+  margin: 32px 0;
+}
+.adStats b {
+  display: block;
+  font-size: clamp(21px, 2.4vw, 30px);
+  letter-spacing: -0.04em;
+  font-weight: 500;
+}
+.adTrend,
+.adEmpty {
+  border-block: 1px solid var(--border);
+  padding: 24px 0;
+}
+.adEmpty {
+  text-align: center;
+  padding: 54px 12px;
+}
+.adEmpty h2,
+.adTrend h2 {
+  margin: 0;
+}
+.adPlot {
+  cursor: crosshair;
+  display: flex;
+  position: relative;
+  height: 146px;
+  margin: 42px 0 8px;
+  border-bottom: 1px solid var(--border);
+  background: linear-gradient(var(--border) 1px, transparent 1px) 0 0/100% 50%;
+  touch-action: pan-y;
+}
+.adPlot > div {
+  flex: 1;
+  position: relative;
+  min-width: 0;
+  display: flex;
+  align-items: end;
+  justify-content: center;
+}
+.adPlot i {
+  width: min(78%, 48px);
+  background: var(--accent);
+  opacity: 0.55;
+  border-radius: 3px 3px 0 0;
+}
+.adPlot .chosen i {
+  opacity: 1;
+}
+.adPlot span {
+  position: absolute;
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+.ad .adPlot input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  pointer-events: none;
+  touch-action: pan-y;
+}
+.adPlot:focus-within {
+  outline: 1px solid var(--accent);
+  outline-offset: 4px;
+}
+.adGrid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 32px 64px;
+  padding-bottom: 32px;
+  border-bottom: 1px solid var(--border);
+}
+.adRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) 36px;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 0;
+}
+.adRow i {
+  display: block;
+  height: 3px;
+  background: var(--border);
+  border-radius: 4px;
+}
+.adRow i i {
+  background: var(--accent);
+}
+.adRow b {
+  text-align: right;
+}
+.ad details {
+  margin: 0;
+  padding: 0;
+  border-bottom: 1px solid var(--border);
+}
+.ad summary {
+  cursor: pointer;
+  color: var(--text);
+  padding: 13px 0;
+}
+.ad summary:hover {
+  color: var(--accent);
+}
+.ad details p {
+  max-width: 72ch;
+  margin: 0 0 16px;
+}
+.ad details button {
+  margin: 4px 8px 14px 0;
+}
+.adTrend details,
+.adGrid details {
+  border: 0;
+}
+.adTrend summary,
+.adGrid summary {
+  color: var(--muted);
+  font-size: 13px;
+  padding-bottom: 0;
+}
+.adPair {
+  padding: 8px 0;
+  max-width: 640px;
+}
+.adVisit summary {
+  display: grid;
+  grid-template-columns: 16px 1fr 1fr 1fr auto;
+  align-items: center;
+  gap: 12px;
+}
+.adVisit summary::-webkit-details-marker {
+  display: none;
+}
+.adVisit[open] svg {
+  transform: rotate(90deg);
+}
+.adVisit code {
+  color: var(--muted);
+  font:
+    13px 'IBM Plex Mono',
+    monospace;
+}
+.adVisit ol {
+  max-height: 240px;
+  overflow: auto;
+  padding-left: 36px;
+}
+.adFoot {
+  margin-top: 32px;
+}
+.adFoot summary {
+  color: var(--muted);
+}
+@media (max-width: 800px) {
+  .adStats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .adGrid {
+    gap: 28px;
+  }
+}
+@media (max-width: 600px) {
+  .adBody {
+    padding: 26px 18px 50px;
+  }
+  .adBar {
+    gap: 6px;
+  }
+  .adBar .top-divider,
+  .adBar .product-name {
+    display: none;
+  }
+  .adGrid {
+    grid-template-columns: 1fr;
+  }
+  .adStats {
+    margin: 24px 0;
+    gap: 14px 6px;
+  }
+  .adStats small {
+    font-size: 11px;
+  }
+  .adReport h1 {
+    font-size: 26px;
+  }
+  .adVisit summary {
+    grid-template-columns: 16px 1fr auto;
+    gap: 4px 10px;
+  }
+  .adVisit svg {
+    grid-row: 1/3;
+  }
+  .adVisit b {
+    grid-column: 3;
+    grid-row: 1;
+  }
+  .adVisit code {
+    grid-row: 2;
+    grid-column: 2;
+  }
+  .adVisit summary span:last-of-type {
+    font-size: 12px;
+    color: var(--muted);
+    text-align: right;
+  }
+  .adTrend .adTop {
+    flex-wrap: wrap;
+  }
+  .adPlot {
+    height: 108px;
+  }
+}
+@media (max-width: 365px) {
+  .adStats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
