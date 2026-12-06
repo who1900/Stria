@@ -1,3 +1,4 @@
+import { track } from './activity';
 import { TokenMarkets } from './TokenMarket';
 import { TokenIcon, TokenSource } from './TokenIcon';
 import type { ReverseOptions } from '../../../packages/core/reverse-trace';
@@ -1190,6 +1191,9 @@ export function App() {
       try {
         const data = await api('/traces/' + traceId + '/jobs');
         if (closed) return;
+        for (const j of data)
+          if (j.state === 'failed' && seen.has(j.id) && seen.get(j.id) !== 'failed')
+            track('job', 1);
         const changed = data.filter(
           (j: any) =>
             j.kind === 'trace' &&
@@ -4376,6 +4380,7 @@ export function App() {
                         ? `stria-${saved.id}-r${saved.revision}-${format === 'path-html' ? 'path-' : ''}${reportEvent!.signature.slice(0, 8)}.html`
                         : `stria-${saved.id}.json`;
                       a.click();
+                      track('export');
                       URL.revokeObjectURL(url);
                     } else {
                       const submitted = await post('/traces/' + s.id + '/export', {
@@ -4675,6 +4680,26 @@ export function App() {
                   <b>Read-only</b>
                 </div>
               </div>
+              <details>
+                <summary>Usage privacy</summary>
+                <p>
+                  Stria uses a random browser cookie to count visits, active time, referring
+                  domains, feature use and errors for 180 days. Analytics excludes wallet addresses,
+                  case contents and note text. Global Privacy Control disables collection.
+                </p>
+                <label>
+                  <input
+                    type="checkbox"
+                    defaultChecked={document.cookie.split('; ').includes('stria_no_stats=1')}
+                    onChange={(e) => {
+                      document.cookie =
+                        'stria_no_stats=1; Path=/; SameSite=Strict; Max-Age=' +
+                        (e.target.checked ? 31536000 : 0);
+                    }}
+                  />{' '}
+                  Exclude this browser from usage analytics
+                </label>
+              </details>
               {health?.reputation && (
                 <details>
                   <summary>Reputation sources</summary>

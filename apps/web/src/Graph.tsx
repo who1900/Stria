@@ -1,3 +1,4 @@
+import { track } from './activity';
 import { TokenIcon } from './TokenIcon';
 import { contributions } from '../../../packages/core/reverse-amounts';
 import { ChevronLeft, ChevronRight, Map as MapIcon, MessageSquare, Scan } from 'lucide-react';
@@ -846,6 +847,7 @@ function Canvas({
   const updateNote = (n: CanvasNote) => {
     if (readonly || !change) return;
     const found = notes.some((old) => old.id === n.id);
+    if (!found) track('note');
     change({
       canvasNotes: found ? notes.map((old) => (old.id === n.id ? n : old)) : [...notes, n],
     });

@@ -1,3 +1,4 @@
+import { track } from './activity';
 import { swapLegs } from './swap-legs';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { PathAmounts } from './PathAmounts';
@@ -164,7 +165,7 @@ export function Connections({
         });
         if (!active.current) return;
         loaded(next);
-      }
+      } else track('connect');
       setQuery(a);
       setExpandedRoute(null);
       setVariantLimits({});

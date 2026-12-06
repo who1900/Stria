@@ -27,6 +27,7 @@ import { replayEvidence } from '../../packages/core/evidence-steps.js';
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
+import { installActivity } from './activity.js';
 import staticFiles from '@fastify/static';
 import { randomBytes, timingSafeEqual, createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
@@ -263,6 +264,8 @@ app.addHook('onRequest', async (req, reply) => {
   const path = req.routeOptions.url ?? req.url.split('?')[0];
   if (
     !path.startsWith('/api/') ||
+    path === '/api/activity' ||
+    path.startsWith('/api/admin/') ||
     path === '/api/session' ||
     path === '/api/health' ||
     path.startsWith('/api/public/') ||
@@ -296,6 +299,7 @@ app.addHook('onRequest', async (req, reply) => {
   )
     throw fail('Investigation not found', 404);
 });
+await installActivity(app, db, config.publicUrl.startsWith('https:'));
 app.get('/api/address-catalog/:address', async (req) => {
   const { address } = z.object({ address: pubkey }).parse(req.params);
   return {
