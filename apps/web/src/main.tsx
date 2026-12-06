@@ -8,8 +8,11 @@ import '@fontsource/inter/600.css';
 import '@fontsource/inter/700.css';
 import '@fontsource/ibm-plex-mono/400.css';
 import './style.css';
+import { TokenMarkets } from './TokenMarket';
 createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <App />
+    <TokenMarkets>
+      <App />
+    </TokenMarkets>
   </React.StrictMode>,
 );

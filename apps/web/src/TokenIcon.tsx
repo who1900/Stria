@@ -1,39 +1,73 @@
 import { conflictingTicker } from '../../../packages/core/token-symbol';
 import type { Asset } from '../../../packages/core/types';
-type Identity = Pick<Asset, 'mint' | 'symbol' | 'gecko' | 'name'>;
-export function TokenIcon({ asset, size = 16 }: { asset: Identity; size?: number }) {
-  if (conflictingTicker(asset.mint, asset.symbol))
-    return (
-      <span
-        className="ticker-warning"
-        title={'Different mint from canonical ' + asset.symbol.toUpperCase() + ' · ' + asset.mint}
-      >
-        ⚠ {asset.mint.slice(0, 4)}…{' '}
-      </span>
-    );
-  const image =
-    asset.mint === 'SOL'
-      ? 'https://coin-images.coingecko.com/coins/images/4128/small/solana.png?1718769756'
-      : asset.gecko?.image;
-  if (!image) return null;
+import { useState } from 'react';
+import { useTokenMarket, tokenLogo, type Identity } from './TokenMarket';
+export function TokenIcon({
+  asset,
+  size = 16,
+  time,
+  group = false,
+  fallback = false,
+}: {
+  asset: Identity;
+  size?: number;
+  time?: number | null;
+  group?: boolean;
+  fallback?: boolean;
+}) {
+  const open = useTokenMarket();
+  const [failed, setFailed] = useState('');
+  const warning = conflictingTicker(asset.mint, asset.symbol);
+  const image = tokenLogo(asset);
+  const show = image && failed !== image;
+  if (!warning && !show && !fallback) return null;
+  const activate = () => open({ asset, time, group });
   return (
-    <img
-      key={image}
-      className="token-icon"
-      alt=""
-      title={
-        asset.mint === 'SOL' ? 'Solana · SOL' : (asset.name || asset.symbol) + ' · ' + asset.mint
-      }
-      width={size}
-      height={size}
-      loading="lazy"
-      decoding="async"
-      draggable={false}
-      src={'/api/public/token-image?url=' + encodeURIComponent(image)}
-      onError={(e) => {
-        e.currentTarget.hidden = true;
+    <span
+      className="token-trigger nodrag nopan"
+      role="button"
+      tabIndex={0}
+      aria-label={'View ' + asset.symbol + ' market'}
+      title={'View market · ' + (asset.name || asset.symbol) + ' · ' + asset.mint}
+      onPointerDown={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        activate();
       }}
-    />
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          e.stopPropagation();
+          activate();
+        }
+      }}
+      onKeyUp={(e) => {
+        if (e.key === ' ' || e.key === 'Enter') {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }}
+    >
+      {warning ? (
+        <span className="ticker-warning">⚠ {asset.mint.slice(0, 4)}… </span>
+      ) : show ? (
+        <img
+          className="token-icon"
+          alt=""
+          width={size}
+          height={size}
+          loading="lazy"
+          decoding="async"
+          draggable={false}
+          src={image}
+          onError={() => setFailed(image)}
+        />
+      ) : (
+        <span aria-hidden="true">◈</span>
+      )}
+    </span>
   );
 }
 export function TokenSource({ asset: a }: { asset: Asset }) {

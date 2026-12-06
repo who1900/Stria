@@ -309,7 +309,7 @@ function Inspector({
       .map((event, i) => (
         <span key={event.id}>
           {i > 0 ? ' + ' : null}
-          <TokenIcon asset={event.asset} />
+          <TokenIcon time={event.time} asset={event.asset} />
           {formatAmount(event.amount, event.asset.decimals, event.asset.decimals)}{' '}
           {event.asset.symbol}
         </span>
@@ -446,7 +446,7 @@ function Inspector({
                   <div className="inspector-amount">
                     {formatAmount(e.amount, e.asset.decimals, e.asset.decimals)}{' '}
                     <small>
-                      <TokenIcon asset={e.asset} size={20} />
+                      <TokenIcon time={e.time} fallback asset={e.asset} size={20} />
                       {e.asset.symbol}
                     </small>
                   </div>
@@ -3018,7 +3018,7 @@ export function App() {
                           <small>
                             {caption.kind === 'transfer' ? 'Total transferred' : caption.kind}
                           </small>{' '}
-                          <TokenIcon asset={caption.asset} />
+                          <TokenIcon time={caption.time} asset={caption.asset} />
                           {formatAmount(
                             caption.amount,
                             caption.asset.decimals,
@@ -3563,7 +3563,7 @@ export function App() {
                     return (
                       <span className="wallet-movement">
                         <b>
-                          <TokenIcon asset={m} />
+                          <TokenIcon time={tx.time} asset={m} />
                           {formatAmount(m.amount, m.decimals, m.decimals)} {m.symbol}
                         </b>
                         <span title={m.source + ' → ' + m.target}>

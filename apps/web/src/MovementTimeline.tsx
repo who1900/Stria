@@ -95,7 +95,7 @@ export function MovementTimeline({
           <span className="timeline-dot" />
           <div>
             <b>
-              <TokenIcon asset={event.asset} />
+              <TokenIcon time={event.time} asset={event.asset} />
               {formatAmount(event.amount, event.asset.decimals, event.asset.decimals)}{' '}
               {event.asset.symbol}
             </b>

@@ -402,7 +402,12 @@ function TraceEdge(props: EdgeProps) {
               </span>
             )}
             {(d.active || d.pathStep || summary.amounts.length === 1) && (
-              <TokenIcon asset={d.event.asset} size={14} />
+              <TokenIcon
+                group={d.count > 1 && !d.active && !d.pathStep}
+                time={d.count === 1 || d.active || d.pathStep ? d.event.time : null}
+                asset={d.event.asset}
+                size={14}
+              />
             )}
             {(d.active || d.pathStep) && d.event.kind === 'transfer' ? (
               <>

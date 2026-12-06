@@ -6,6 +6,7 @@ import {
   defaultConnectionIntermediaries,
 } from '../../packages/core/connections.js';
 import { historyCandidates } from './connection-history.js';
+import { tokenMarket } from './token-market.js';
 import { tokenImage } from './token-image.js';
 import { resolveTokenSymbols } from './token-metadata.js';
 import {
@@ -1983,6 +1984,24 @@ const marketQuery = z.object({ revision: z.coerce.number().int().positive(), sig
 // A single split route may open many different charts. Upstream requests are
 // independently bounded and deduplicated by exact pool and execution minute.
 const marketBudget = { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } };
+for (const route of ['/api/token-market', '/api/public/:token/token-market']) {
+  app.get(route, { config: { rateLimit: { max: 24, timeWindow: '1 minute' } } }, async (req) => {
+    const { token } = req.params as { token?: string };
+    if (token) await sharedRevision(token);
+    const { mint, at } = z
+      .object({
+        mint: z.union([z.literal('SOL'), pubkey]),
+        at: z.coerce
+          .number()
+          .int()
+          .min(1580000000)
+          .max(Math.floor(Date.now() / 1000) + 60)
+          .optional(),
+      })
+      .parse(req.query);
+    return tokenMarket(mint, at);
+  });
+}
 async function marketTransaction(req: FastifyRequest, includeFailed = false) {
   const { revision, signature } = marketQuery.parse(req.query);
   const params = req.params as { id: string } | { token: string };

@@ -1284,8 +1284,8 @@ export function MarketReplay({
                 <span>
                   <strong>{venueName(a)}</strong>
                   <small>
-                    <TokenIcon asset={input.asset} />
-                    {input.asset.symbol} → <TokenIcon asset={output.asset} />
+                    <TokenIcon time={input.time} asset={input.asset} />
+                    {input.asset.symbol} → <TokenIcon time={output.time} asset={output.asset} />
                     {output.asset.symbol}
                     {a.poolSwap.inferred ? ' · Inferred' : ''}
                   </small>
