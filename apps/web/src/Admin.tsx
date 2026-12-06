@@ -1,3 +1,4 @@
+import { Logo } from './Logo';
 import { useState, useEffect, useRef } from 'react';
 import './admin.css';
 type Visit = {
@@ -99,18 +100,29 @@ async function request(path: string, body?: unknown) {
 export function Admin() {
   const [data, set] = useState<Report | null>(),
     [days, period] = useState(7),
+    [busy, submitting] = useState(false),
     [error, warn] = useState(''),
     [limit, more] = useState(20);
   const seq = useRef(0);
   function fail(e: unknown) {
     const code = (e as Error).message;
-    if (code === '401') set(null);
+    if (code === '401') {
+      set(null);
+      warn('');
+      return;
+    }
+    if (!data) {
+      warn(
+        code === '429'
+          ? 'Too many attempts. Try again in a minute.'
+          : 'Could not connect to Stria. Please try again.',
+      );
+      return;
+    }
     warn(
       code === '429'
         ? 'Слишком много запросов. Повторите через минуту.'
-        : code === '401'
-          ? 'Требуется вход.'
-          : 'Не удалось обновить данные. Проверьте соединение.',
+        : 'Не удалось обновить данные. Проверьте соединение.',
     );
   }
   async function load() {
@@ -126,8 +138,8 @@ export function Admin() {
     }
   }
   useEffect(() => {
-    document.title = 'Stria · Аналитика';
-    document.documentElement.lang = 'ru';
+    document.title = data ? 'Stria · Аналитика' : 'Sign in · Stria';
+    document.documentElement.lang = data ? 'ru' : 'en';
     void load();
     const t = setInterval(() => {
       if (!document.hidden && data) void load();
@@ -149,27 +161,45 @@ export function Admin() {
     return (
       <div className="ad adLogin">
         <form
+          noValidate
           onSubmit={async (e) => {
             e.preventDefault();
+            if (busy) return;
             const password = new FormData(e.currentTarget).get('password');
+            if (!password) {
+              warn('Enter your password.');
+              return;
+            }
+            seq.current++;
+            submitting(true);
+            warn('');
             try {
               await request('login', { password });
               await load();
             } catch (e) {
               fail(e);
-              if ((e as Error).message === '401') warn('Неверный пароль.');
+              if ((e as Error).message === '401') warn('Incorrect password.');
+            } finally {
+              submitting(false);
             }
           }}
         >
-          <small>Stria / Только для владельца</small>
-          <h1>Аналитика</h1>
+          <h1>
+            <Logo />
+            Stria
+          </h1>
           <label>
-            Пароль администратора
-            <input autoComplete="current-password" name="password" type="password" required />
+            Password
+            <input
+              autoComplete="current-password"
+              name="password"
+              type="password"
+              required
+              onChange={() => warn('')}
+            />
           </label>
-          <button>Войти</button>
-          {error !== 'Требуется вход.' && <p role="alert">{error}</p>}
-          <small>После входа этот браузер исключается из статистики, включая прошлые визиты.</small>
+          {error && <p role="alert">{error}</p>}
+          <button disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
         </form>
       </div>
     );
@@ -194,6 +224,7 @@ export function Admin() {
             try {
               await request('logout', {});
               seq.current++;
+              warn('');
               set(null);
             } catch (e) {
               fail(e);

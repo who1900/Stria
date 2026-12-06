@@ -166,3 +166,16 @@
     flex-wrap: wrap;
   }
 }
+.adLogin h1 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 28px;
+  font-size: 28px;
+}
+.adLogin input {
+  background: var(--bg);
+}
+.adLogin button {
+  margin-bottom: 0;
+}
