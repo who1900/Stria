@@ -6,6 +6,7 @@ export type Fill = {
   output: Side;
   signature: string;
   venue: string;
+  path: string;
   stage: boolean;
   inferred?: boolean;
 };
@@ -74,6 +75,7 @@ export function execution(tx: NormalizedTransaction, event: Event): Fill | undef
     output,
     signature: tx.signature,
     venue: action.protocol || 'Swap',
+    path: action.path,
     stage: !swap,
     inferred: !swap && action.poolSwap?.inferred,
   };

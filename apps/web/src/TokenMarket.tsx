@@ -169,7 +169,13 @@ function Card({ asset: a, time, group, fill, close }: Selection & { close: () =>
           <>
             {time && data && <ExecutionChart asset={a} time={time} fill={fill} data={data} />}
             <section className="tm-history">
-              <h3>{group ? 'Transfer price' : 'USD reference at transfer'}</h3>
+              <h3>
+                {group
+                  ? 'Transfer price'
+                  : fill
+                    ? 'Broader USD market · separate reference'
+                    : 'USD reference at transfer'}
+              </h3>
               {time ? (
                 <>
                   <small>{utc(time)}</small>

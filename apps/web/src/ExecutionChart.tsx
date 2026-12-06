@@ -1,3 +1,4 @@
+import { PoolPanel, usePools, covers } from './PoolPanel';
 import { useEffect, useState } from 'react';
 import type { Asset } from '../../../packages/core/types';
 import { prices, rate, units, type Fill } from '../../../packages/core/execution-price';
@@ -23,6 +24,9 @@ export function ExecutionChart({
   fill?: Fill;
   data: Data;
 }) {
+  const pools = usePools(fill);
+  const [general, showGeneral] = useState(false);
+  const exact = fill && pools && covers(fill, pools);
   const trade = fill && rate(fill, asset.mint);
   const mint = trade?.other.mint;
   const [counter, setCounter] = useState<Data | null>(),
@@ -100,19 +104,43 @@ export function ExecutionChart({
             {[false, true].map((v) => (
               <button
                 key={String(v)}
-                aria-pressed={usd === v}
+                aria-pressed={usd === v && (v || !general)}
                 onClick={() => {
+                  showGeneral(false);
                   setUsd(v);
                   select(undefined);
                 }}
               >
-                {v ? 'USD' : 'Pair'}
+                {v ? 'USD' : exact ? 'Pools' : 'Pair'}
               </button>
             ))}
+            {exact && (
+              <button
+                aria-pressed={general && !usd}
+                onClick={() => {
+                  setUsd(false);
+                  showGeneral(true);
+                  select(undefined);
+                }}
+              >
+                Market
+              </button>
+            )}
           </div>
         )}
       </div>
-      {loading ? (
+      {pair && !exact && (
+        <small>
+          {pools === undefined
+            ? 'Checking exact pools…'
+            : pools.length
+              ? 'Route cannot be combined directly. Open individual swap stages for pool prices.'
+              : 'No exact pool match. Showing the broader token market.'}
+        </small>
+      )}
+      {pair && pools === undefined ? null : pair && exact && !general ? (
+        <PoolPanel rows={pools!} fill={fill!} mint={asset.mint} time={time} />
+      ) : loading ? (
         <small>Matching market timestamps…</small>
       ) : !points.length ? (
         <small>

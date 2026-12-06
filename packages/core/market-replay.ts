@@ -18,7 +18,7 @@ export interface MarketReplay {
   pool: string;
   baseMint: string;
   quoteMint: string;
-  source: 'CoinGecko' | 'GeckoTerminal';
+  source: 'CoinGecko' | 'GeckoTerminal' | 'Solana · Helius';
   sourceUrl: string;
   intervalSeconds: number;
   candles: MarketCandle[];

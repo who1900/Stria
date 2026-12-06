@@ -1,3 +1,4 @@
+import { poolReference, replayWithHistory } from './pool-reference.js';
 import { execution } from '../../packages/core/execution-price.js';
 import { extendLedgers } from './reverse-amounts.js';
 import { ledgersSchema } from '../../packages/core/reverse-amounts.js';
@@ -20,7 +21,6 @@ import { matchedWarnings, reputationInfo, scheduleReputationRefresh } from './re
 import { transactionAddresses } from './address-catalog.js';
 import { catalogLabels, catalogSize, transactionLabels } from './address-catalog.js';
 import { receipt } from './bridge-receipt.js';
-import { marketReplay } from './market-replay.js';
 import { checkNonce } from './nonce-check.js';
 import { knownAccounts } from '../../packages/core/entities.js';
 import { replayEvidence } from '../../packages/core/evidence-steps.js';
@@ -2004,6 +2004,23 @@ for (const route of ['/api/token-market', '/api/public/:token/token-market']) {
     return tokenMarket(mint, at);
   });
 }
+for (const route of ['/api/pool-reference', '/api/public/:token/pool-reference']) {
+  app.get(route, { config: { rateLimit: { max: 12, timeWindow: '1 minute' } } }, async (req) => {
+    const { token } = req.params as { token?: string };
+    if (token) await sharedRevision(token);
+    const q = z
+      .object({
+        signature,
+        path: z
+          .string()
+          .max(80)
+          .regex(/^\d+(?:\.\d+)*$/),
+        stage: z.enum(['0', '1']),
+      })
+      .parse(req.query);
+    return poolReference(q.signature, q.path, q.stage === '1');
+  });
+}
 async function marketTransaction(req: FastifyRequest, includeFailed = false) {
   const { revision, signature } = marketQuery.parse(req.query);
   const params = req.params as { id: string } | { token: string };
@@ -2030,7 +2047,7 @@ for (const path of ['/api/traces/:id', '/api/public/:token']) {
   });
   app.get(path + '/market-replay', marketBudget, async (req) => {
     const { actionId } = z.object({ actionId: z.string().min(1).max(300) }).parse(req.query);
-    return marketReplay(await marketTransaction(req), actionId);
+    return replayWithHistory(await marketTransaction(req), actionId);
   });
 }
 const stepQuery = z.object({

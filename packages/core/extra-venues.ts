@@ -4,6 +4,8 @@ import { SYSTEM, TOKEN, TOKEN22, WSOL, type Event } from './types.js';
 import { VAULT_LIQUID, vaultBuy, vaultIdl } from './vault-liquid.js';
 import { NUMERAIRE, numeraireLayout } from './numeraire.js';
 
+const solfi = 'SoLFiHG9TfgtdUXUjWAxi3LtvYuFyDLVhBWxdMZxyCe';
+const lifinity = '2wT8Yq49kHgDzXuPxZSaeLaH1qbmGXtEyPy64bL7aD3c';
 const spl = 'SwaPpA9LAaLfeLi3a68M4DjnLqgtticKg6CnyNwgAC8';
 const orca = 'DjVE6JNiYqPL2QXyCUUh8rNjHrbz9hXHNYt99MQ59qw1';
 export const orcaV2 = '9W959DqEETiGZocYWCQPaJ6sBmUzgfxXfqGeTEdp3aQP';
@@ -53,6 +55,8 @@ export const extraVenues = new Map<string, [string, string]>([
   [VAULT_LIQUID, ['The Vault', vaultIdl]],
   [peg, ['Sanctum Prop S', '']],
   [binary, ['BinaryFi', '']],
+  [solfi, ['SolFi', '']],
+  [lifinity, ['Lifinity V2', '']],
   [obsidian, ['Obsidian', '']],
   [NUMERAIRE, ['Perena Numeraire', 'https://idl.solana.com/api/idl?programId=' + NUMERAIRE]],
 ]);
@@ -67,6 +71,39 @@ export function extraLayout(program: string, b: Uint8Array, a: string[]): Layout
   const u64 = (i: number) => v.getBigUint64(i, true);
   const swap = v.getBigUint64(0) === 0xf8c69e91e17587c8n;
   const leg = bindAccounts(a);
+  // Legacy SolFi swap v1. The direction byte selects both user accounts and
+  // vaults. Require the actual transfers and the pool's vault authority.
+  if (
+    program === solfi &&
+    b.length === 18 &&
+    b[0] === 7 &&
+    b[17] <= 1 &&
+    a.length === 8 &&
+    a[6] === TOKEN &&
+    a[7] === instructions
+  ) {
+    return {
+      instruction: 'swap',
+      user: a[0],
+      legs: [[b[17] ? leg(1, 5, 3, 2, 4) : leg(1, 4, 2, 3, 5)]],
+      validate: (input, output) =>
+        BigInt(input.amount) === u64(1) &&
+        input.targetOwner === a[1] &&
+        output.sourceOwner === a[1],
+    };
+  }
+  // Lifinity's authority PDA is account zero, distinct from the pool state.
+  if (program === lifinity && swap && b.length === 24 && a.length === 13 && a[9] === TOKEN) {
+    return {
+      instruction: 'swap',
+      user: a[2],
+      legs: [[leg(1, 3, 5, 6, 4)]],
+      validate: (input, output) =>
+        BigInt(input.amount) === u64(8) &&
+        input.targetOwner === a[0] &&
+        output.sourceOwner === a[0],
+    };
+  }
   if (program === NUMERAIRE) return numeraireLayout(b, a);
   if (program === VAULT_LIQUID) {
     const buy = vaultBuy(program, b, a);

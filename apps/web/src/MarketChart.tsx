@@ -21,8 +21,10 @@ export function MarketChart({
 }) {
   const { candles, reference, intervalSeconds: interval } = market;
   const [hover, setHover] = useState<number>();
-  const start = Math.floor(time / interval) * interval - 30 * interval,
-    end = start + 61 * interval;
+  const reconstructed = market.source === 'Solana · Helius';
+  const center = Math.floor(time / interval) * interval;
+  const start = center - (reconstructed ? 3 : 30) * interval,
+    end = center + (reconstructed ? 1 : 31) * interval;
   const low = Math.min(fill, ...candles.map((c) => c.low)),
     high = Math.max(fill, ...candles.map((c) => c.high));
   const range = high - low || high * 0.002,
@@ -30,9 +32,9 @@ export function MarketChart({
   const maxVolume = Math.max(0, ...candles.map((c) => c.volumeQuote));
   const x = (t: number) => 8 + ((t - start) / (end - start)) * 246;
   const y = (p: number) => 74 - ((p - mid) / range) * 98;
-  const width = 2.8;
+  const width = reconstructed ? 18 : 2.8;
   const atTrade = candles.findIndex((c) => c.time <= time && c.time + interval > time);
-  const active = hover ?? atTrade,
+  const active = hover ?? (reconstructed ? candles.length - 1 : atTrade),
     candle = candles[active];
   const delta = reference ? (fill / reference.close - 1) * 100 : null;
   return (
@@ -105,7 +107,7 @@ export function MarketChart({
           strokeWidth="2"
           data-execution-price={fill}
         />
-        {[start, start + 30 * interval, end].map((t) => (
+        {[start, center, end].map((t) => (
           <text
             key={t}
             x={x(t)}
@@ -192,10 +194,15 @@ export function MarketChart({
         <p>No earlier closed candle in this window.</p>
       )}
       <div className="mr-credit">
-        Data provided by{' '}
-        <a href="https://www.coingecko.com/en/api" target="_blank" rel="noreferrer">
-          CoinGecko
-        </a>{' '}
+        {reconstructed ? (
+          'Rebuilt from Solana swaps via Helius'
+        ) : (
+          <>
+            <a href="https://www.coingecko.com/en/api" target="_blank" rel="noreferrer">
+              CoinGecko
+            </a>
+          </>
+        )}{' '}
         ·{' '}
         <a target="_blank" rel="noreferrer" href={market.sourceUrl}>
           {market.source === 'GeckoTerminal' ? 'GeckoTerminal' : 'View pool'} ↗

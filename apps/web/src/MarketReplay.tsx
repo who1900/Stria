@@ -1290,6 +1290,7 @@ export function MarketReplay({
                         output,
                         signature: tx.signature,
                         venue: venueName(a),
+                        path: a.path,
                         stage: true,
                         inferred: a.poolSwap.inferred,
                       }}
@@ -1303,6 +1304,7 @@ export function MarketReplay({
                         output,
                         signature: tx.signature,
                         venue: venueName(a),
+                        path: a.path,
                         stage: true,
                         inferred: a.poolSwap.inferred,
                       }}
