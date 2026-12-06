@@ -1,3 +1,4 @@
+import { ReverseTrace, type ReverseControls } from './ReverseTrace';
 import { useMemo, useState } from 'react';
 import { formatAmount, short, type Event, type Snapshot } from '../../../packages/core/types';
 import {
@@ -58,19 +59,21 @@ export function AssetSources({
   s,
   event,
   search,
+  reverse,
   reveal,
   add,
   disabled,
 }: {
   s: Snapshot;
   event: Event;
+  reverse?: ReverseControls;
   search: ReturnType<typeof useSourceSearch>;
   reveal: (event: Event, relatedIds: string[]) => void;
   add?: (anchor: Event, credit: Event) => void;
   disabled: boolean;
 }) {
   const state = search(s, event);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(s.view.reverseTrace?.start === event.id);
   const [limit, setLimit] = useState(5);
   const [query, setQuery] = useState('');
   const [largest, setLargest] = useState(false);
@@ -111,10 +114,11 @@ export function AssetSources({
   const amount = (value: string) =>
     formatAmount(value, event.asset.decimals, event.asset.decimals) + ' ' + symbol;
   return (
-    <details className="asset-sources" onToggle={(e) => setOpen(e.currentTarget.open)}>
+    <details open={open} className="asset-sources" onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>Trace {symbol} back</summary>
       {data && (
         <div className="source-body">
+          <ReverseTrace s={s} event={event} controls={reverse} reveal={reveal} />
           <div>
             Debited account{' '}
             <a

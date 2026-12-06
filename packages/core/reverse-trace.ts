@@ -1,0 +1,221 @@
+import { z } from 'zod';
+import {
+  maxTraceDepth,
+  parseAmount,
+  type Snapshot,
+  type Event,
+  type NormalizedTransaction,
+} from './types.js';
+import { priorCredits, newestCredits, debitMint } from './asset-sources.js';
+import { serviceBoundary } from './entities.js';
+
+const id = z.string().min(1).max(256);
+const level = z.number().int().min(1).max(maxTraceDepth);
+export const reverseOptions = z.object({
+  start: id,
+  minimum: z
+    .string()
+    .max(48)
+    .regex(/^\d+(\.\d+)?$/)
+    .optional(),
+  depth: level,
+  width: z.number().int().min(1).max(4),
+  order: z.enum(['recent', 'largest']),
+});
+const task = z.object({
+  id,
+  level,
+  cursor: z.string().max(1024).optional(),
+  older: z.boolean().optional(),
+  pages: z.number().int().min(0).max(12),
+});
+export const reverseSchema = reverseOptions.extend({
+  pending: z.array(task).max(400),
+  steps: z
+    .array(
+      z.object({
+        id,
+        level,
+        credits: z.array(id).max(4),
+        cursor: z.string().max(1024).optional(),
+        reason: z.string().max(500),
+      }),
+    )
+    .max(400),
+  scanned: z.number().int().nonnegative(),
+});
+export type ReverseRun = z.infer<typeof reverseSchema>;
+export type ReverseOptions = z.infer<typeof reverseOptions>;
+export function beginReverse(options: ReverseOptions): ReverseRun {
+  return {
+    ...options,
+    pending: [{ id: options.start, level: 1, pages: 0 }],
+    steps: [],
+    scanned: 0,
+  };
+}
+export function boundary(s: Snapshot, tx: NormalizedTransaction, e: Event) {
+  if (e.kind === 'mint') return 'Token issuance';
+  if (tx.actions.some((a) => a.swap?.output.includes(e.id)))
+    return 'Swap output. Inspect the swap input separately.';
+  for (const address of [e.source, e.sourceOwner]) {
+    if (!address) continue;
+    const service = serviceBoundary(s, address);
+    if (service) return 'Service boundary · ' + service.label;
+  }
+  return undefined;
+}
+// One durable checkpoint per page. The journal receives selected evidence only.
+// Repeated payments from one sender must not use every branch slot.
+export function advanceReverse(
+  s: Snapshot,
+  run: ReverseRun,
+  anchor: Event,
+  page: NormalizedTransaction[],
+  cursor?: string,
+  stop?: string,
+  records = page.length,
+  indexed = false,
+) {
+  const [current, ...pending] = run.pending;
+  if (!current || current.id !== anchor.id || current.level > run.depth)
+    throw Error('Invalid reverse trace checkpoint');
+  if (cursor && cursor === current.cursor) throw Error('History cursor did not advance');
+  const known = new Map(s.transactions.map((t) => [t.signature, t]));
+  for (const t of page) if (!known.has(t.signature)) known.set(t.signature, t);
+  const { credits, unordered } = stop
+    ? { credits: [], unordered: 0 }
+    : priorCredits(anchor, current.older ? page : [...known.values()]);
+  const hidden = new Set(s.view.hidden),
+    excluded = new Set(s.view.hiddenTransactions);
+  const minimum = BigInt(parseAmount(run.minimum ?? '0', anchor.asset.decimals));
+  // A recorded zero breaks continuity even if history between observations is sparse.
+  // Within a slot with unknown ordering, never infer which transaction came first.
+  const mint = debitMint(anchor);
+  const zeros: { slot: number; index: number | null; signature: string; after: boolean }[] = [];
+  for (const t of known.values()) {
+    const same = t.signature === anchor.signature;
+    if (
+      !same &&
+      !(
+        t.slot < anchor.slot ||
+        (t.slot === anchor.slot &&
+          t.index != null &&
+          anchor.transactionIndex != null &&
+          t.index < anchor.transactionIndex)
+      )
+    )
+      continue;
+    const b = t.balances.find((b) => b.account === anchor.source && b.asset.mint === mint);
+    if (!b) continue;
+    const after = !same && b.post === '0';
+    if (after || b.pre === '0')
+      zeros.push({ slot: t.slot, index: t.index, signature: t.signature, after });
+  }
+  const available = credits.filter(
+    (e) =>
+      !zeros.some((z) =>
+        z.signature === e.signature
+          ? z.after
+          : z.slot > e.slot ||
+            (z.slot === e.slot &&
+              z.index != null &&
+              e.transactionIndex != null &&
+              z.index > e.transactionIndex),
+      ),
+  );
+  const eligible = available.filter(
+    (e) =>
+      BigInt(e.amount) >= minimum &&
+      !excluded.has(e.signature) &&
+      ![e.source, e.target, e.sourceOwner, e.targetOwner].some((x) => x && hidden.has(x)),
+  );
+  if (run.order === 'largest')
+    eligible.sort((a, b) =>
+      a.amount === b.amount ? newestCredits(a, b) : BigInt(a.amount) > BigInt(b.amount) ? -1 : 1,
+    );
+  const senders = new Set<string>(),
+    chosen: Event[] = [];
+  for (const e of eligible) {
+    const sender = e.sourceOwner ?? e.source;
+    if (senders.has(sender)) continue;
+    senders.add(sender);
+    chosen.push(e);
+    if (chosen.length === run.width) break;
+  }
+  const scanned = run.scanned + records;
+  if (!stop && !chosen.length && cursor && current.pages < 11) {
+    return {
+      run: {
+        ...run,
+        scanned,
+        pending: [{ ...current, cursor, pages: current.pages + 1 }, ...pending],
+      },
+      chosen,
+      added: [],
+    };
+  }
+  const seen = new Set([
+    run.start,
+    ...run.steps.flatMap((x) => x.credits),
+    ...pending.map((x) => x.id),
+  ]);
+  const added: NormalizedTransaction[] = [];
+  const saved = new Set(s.transactions.map((t) => t.signature));
+  for (const e of chosen) {
+    if (!saved.has(e.signature)) {
+      added.push(known.get(e.signature)!);
+      saved.add(e.signature);
+    }
+    if (current.level < run.depth && !seen.has(e.id)) {
+      pending.push({ id: e.id, level: current.level + 1, pages: 0 });
+      seen.add(e.id);
+    }
+  }
+  const reason =
+    stop ??
+    [
+      chosen.length
+        ? chosen.length + ' earlier credits selected'
+        : 'No eligible earlier credits found',
+      indexed ? 'Incoming index · checked against instructions' : 'Account history',
+      cursor ? 'Older pages remain' : 'Last available page',
+      unordered ? unordered + ' unordered in same slot excluded' : '',
+      credits.length > available.length ? 'Excluded credits before a recorded zero balance' : '',
+      available.length > eligible.length ? 'Filters applied' : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  const steps = [
+    ...run.steps,
+    {
+      id: anchor.id,
+      level: current.level,
+      credits: chosen.map((e) => e.id),
+      cursor,
+      reason: reason.slice(0, 500),
+    },
+  ];
+  return { run: { ...run, scanned, pending, steps }, chosen, added };
+}
+
+export function resumeOlder(run: ReverseRun, index: number): ReverseRun {
+  const step = run.steps[index];
+  if (!step?.cursor) throw Error('No earlier page for this branch');
+  return {
+    ...run,
+    steps: run.steps.map((v, i) =>
+      i === index
+        ? {
+            ...v,
+            cursor: undefined,
+            reason: v.reason.replace('Older pages remain', 'Continued below'),
+          }
+        : v,
+    ),
+    pending: [
+      { id: step.id, level: step.level, cursor: step.cursor, pages: 0, older: true },
+      ...run.pending,
+    ],
+  };
+}

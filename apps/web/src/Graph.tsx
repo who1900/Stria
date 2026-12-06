@@ -510,7 +510,7 @@ function ReadableCaptions() {
         a.bottom + 2 > b.top;
       const distant = zoom < 0.68;
       const fixed = distant
-        ? '.paper-note,.reader-more'
+        ? '.station,.paper-note,.reader-more'
         : '.station,.station-name,.paper-note,.reader-more';
       for (const el of graph.querySelectorAll(fixed)) {
         const box = el.getBoundingClientRect();
@@ -519,17 +519,40 @@ function ReadableCaptions() {
       }
       const labels = [
         ...graph.querySelectorAll<HTMLElement>(
-          distant
-            ? '[data-route-label],.wallet-node.is-active > .station-name,.wallet-node.is-origin > .station-name'
-            : '[data-route-label]',
+          distant ? '[data-route-label],.wallet-node > .station-name' : '[data-route-label]',
         ),
       ].sort(
         (a, b) => Number(b.dataset.labelPriority ?? 3.5) - Number(a.dataset.labelPriority ?? 3.5),
       );
+      const blocked = (box: DOMRect) =>
+        !inside(box) || slots(box).some((key) => occupied.get(key)?.some((r) => touches(r, box)));
       for (const el of labels) {
-        const box = el.getBoundingClientRect();
-        const hide =
-          !inside(box) || slots(box).some((key) => occupied.get(key)?.some((r) => touches(r, box)));
+        el.style.translate = '';
+        let box = el.getBoundingClientRect();
+        // Keep amounts close to the edge when a wallet occupies the nominal label position.
+        if (distant && el.hasAttribute('data-route-label') && inside(box) && blocked(box)) {
+          for (const [dx, dy] of [
+            [0, -14],
+            [0, 14],
+            [16, -12],
+            [-16, -12],
+            [16, 12],
+            [-16, 12],
+            [0, -26],
+            [0, 26],
+            [20, -24],
+            [-20, -24],
+            [20, 24],
+            [-20, 24],
+          ]) {
+            const candidate = new DOMRect(box.x + dx, box.y + dy, box.width, box.height);
+            if (blocked(candidate)) continue;
+            el.style.translate = dx / zoom + 'px ' + dy / zoom + 'px';
+            box = candidate;
+            break;
+          }
+        }
+        const hide = blocked(box);
         if (hide) el.dataset.crowded = 'true';
         else {
           delete el.dataset.crowded;
@@ -725,6 +748,7 @@ function Canvas({
   progress,
   onSelect,
   onNavigate,
+  reverseFit,
   revealMovement,
   onPreviewMovement,
   onExpand,
@@ -756,6 +780,7 @@ function Canvas({
   progress: number;
   onSelect: (id: string) => void;
   onNavigate?: (index: number) => void;
+  reverseFit?: number;
   revealMovement?: { id: string };
   onPreviewMovement?: (event: Event | null) => void;
   onExpand: (address: string) => void;
@@ -1875,6 +1900,31 @@ function Canvas({
   );
   const frameWidth = useViewportStore((store) => store.width);
   const frameHeight = useViewportStore((store) => store.height);
+  // Reserve the actual toolbar width, including the wider focus and pin buttons.
+  function fitSourceMap() {
+    const visible = rf.getNodes().filter((n) => !n.hidden);
+    if (!visible.length || !frameWidth || !frameHeight) return;
+    const bounds = rf.getNodesBounds(visible);
+    const rail = compact
+      ? 0
+      : (document.querySelector('.canvas-area .graph-toolbar')?.getBoundingClientRect().width ?? 0);
+    const left = Math.min(frameWidth * 0.32, rail + 24),
+      right = 20,
+      vertical = compact ? 18 : 68;
+    const zoom = Math.max(
+      0.015,
+      Math.min(
+        1,
+        (frameWidth - left - right) / Math.max(1, bounds.width),
+        (frameHeight - 2 * vertical) / Math.max(1, bounds.height),
+      ),
+    );
+    void rf.setViewport({
+      zoom,
+      x: (frameWidth + left - right) / 2 - (bounds.x + bounds.width / 2) * zoom,
+      y: frameHeight / 2 - (bounds.y + bounds.height / 2) * zoom,
+    });
+  }
   const frameMovement = (ends: { source: string; target: string }) => {
     if (!compact && reading && active && marketSteps?.has(active.id)) {
       void rf.fitView({ padding: 0.1, maxZoom: 1, minZoom: 0.35, duration: 0 });
@@ -1915,6 +1965,7 @@ function Canvas({
       frameMovement(current);
       return;
     }
+    if (snapshot.view.reverseTrace && !current && !focus) return fitSourceMap();
     void rf.fitView({
       nodes: current ? [{ id: current.source }, { id: current.target }] : undefined,
       padding: 0.08,
@@ -1984,6 +2035,32 @@ function Canvas({
     layoutPositions,
     focus,
     overview,
+  ]);
+  const fittedSources = useRef(reverseFit);
+  useEffect(() => {
+    if (reverseFit === fittedSources.current) return;
+    if (!overview || focus || openGroup) {
+      setFocus(null);
+      enter('');
+      chooseRoute(null);
+      setOverview(true);
+      return;
+    }
+    if (!initialized || !rf.viewportInitialized) return;
+    const handle = requestAnimationFrame(() => {
+      fittedSources.current = reverseFit;
+      fitSourceMap();
+    });
+    return () => cancelAnimationFrame(handle);
+  }, [
+    reverseFit,
+    overview,
+    focus,
+    openGroup,
+    initialized,
+    rf.viewportInitialized,
+    layoutPositions,
+    compact,
   ]);
   // Frame after the graph has measured the new note and closed the transfer popover.
   useEffect(() => {
@@ -2068,7 +2145,13 @@ function Canvas({
   const fitMap = () => {
     onManual();
     if (reading) setOverview(true);
-    else void rf.fitView({ padding: 0.1, maxZoom: 1, minZoom: 0.015 });
+    else if (snapshot.view.reverseTrace) fitSourceMap();
+    else
+      void rf.fitView({
+        padding: 0.1,
+        maxZoom: 1,
+        minZoom: 0.015,
+      });
   };
   const showPrint = async (all: boolean) => {
     const prev = rf.getViewport();
@@ -2257,7 +2340,9 @@ function Canvas({
       proOptions={{ hideAttribution: true }}
       onlyRenderVisibleElements={!readonly}
     >
-      {!!onNavigate && (hasReader || overview) && <ReadableCaptions />}
+      {!!onNavigate && (hasReader || overview || snapshot.view.reverseTrace) && (
+        <ReadableCaptions />
+      )}
       <div className="canvas-stamp">
         Stria ·{' '}
         {new Date(snapshot.savedAt ?? snapshot.createdAt)

@@ -1,3 +1,10 @@
+import {
+  advanceReverse,
+  beginReverse,
+  resumeOlder,
+  boundary,
+} from '../packages/core/reverse-trace.js';
+import { defaults, type Snapshot } from '../packages/core/types.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { earliestFunding } from '../apps/api/earliest-funding.js';
@@ -123,4 +130,90 @@ test('the SOL search resumes after 300 records without rescanning or counting fa
     earliestFunding('ata', partial, async () => ({ data: [], paginationToken: '3' }), decode),
     /cursor/,
   );
+});
+
+test('reverse traversal follows distinct earlier senders, respects hidden evidence and depth, and reuses loaded transfers', () => {
+  const a = credit('a', { source: 'one', sourceOwner: 'A', amount: '3000000' });
+  const b = credit('b', { source: 'two', sourceOwner: 'B', amount: '2000000' });
+  const s = {
+    transactions: [tx(anchor), tx(a)],
+    view: { ...defaults, hidden: ['X'] },
+    labels: [],
+  } as unknown as Snapshot;
+  const run = beginReverse({
+    start: anchor.id,
+    depth: 2,
+    width: 2,
+    order: 'largest',
+    minimum: '1',
+  });
+  const first = advanceReverse(
+    s,
+    run,
+    anchor,
+    [
+      tx(b),
+      tx(credit('hidden', { sourceOwner: 'X', amount: '9000000' })),
+      tx(credit('same', { sourceOwner: 'A', amount: '2500000' })),
+    ],
+    'more',
+  );
+  assert.deepEqual(first.chosen, [a, b]);
+  assert.deepEqual(
+    first.added.map((t) => t.signature),
+    ['b'],
+  );
+  assert.deepEqual(
+    first.run.pending.map((t) => t.id),
+    ['a', 'b'],
+  );
+  const prior = credit('prior', { slot: 198, target: 'one', amount: '1000000' });
+  const second = advanceReverse(s, first.run, a, [
+    tx(prior),
+    tx(credit('dust', { slot: 197, target: 'one', amount: '999999' })),
+  ]);
+  assert.deepEqual(second.chosen, [prior]);
+  assert.deepEqual(
+    second.run.pending.map((t) => t.id),
+    ['b'],
+  );
+  const more = resumeOlder(second.run, 0);
+  assert.equal(more.pending[0].cursor, 'more');
+  assert.deepEqual(advanceReverse(s, more, anchor, []).chosen, []);
+  assert.equal(
+    boundary(
+      {
+        ...s,
+        labels: [
+          { address: 'A', label: 'Exchange', category: 'cex', source: 'test', updatedAt: '' },
+        ],
+      },
+      tx(a),
+      a,
+    ),
+    'Service boundary · Exchange',
+  );
+});
+test('empty pages checkpoint the same branch and never manufacture complete coverage', () => {
+  const s = { transactions: [tx(anchor)], view: defaults, coverage: [] } as unknown as Snapshot;
+  const run = beginReverse({ start: anchor.id, depth: 3, width: 1, order: 'recent' });
+  const next = advanceReverse(s, run, anchor, [], 'cursor');
+  assert.equal(next.run.pending[0].level, 1);
+  assert.equal(next.run.steps.length, 0);
+  assert.throws(() => advanceReverse(s, next.run, anchor, [], 'cursor'));
+  assert.deepEqual(s.coverage, []);
+});
+
+test('an observed empty account breaks a reverse path, even across missing history', () => {
+  const empty = tx(credit('empty', { slot: 198 }));
+  empty.balances = [{ account: anchor.source, asset: anchor.asset, pre: '500', post: '0' }];
+  const s = { transactions: [tx(anchor), empty], view: defaults } as unknown as Snapshot;
+  const run = beginReverse({ start: anchor.id, depth: 3, width: 2, order: 'largest' });
+  const recent = credit('recent', { slot: 199 });
+  const result = advanceReverse(s, run, anchor, [
+    tx(credit('old', { slot: 197, amount: '9999' })),
+    tx(recent),
+  ]);
+  assert.deepEqual(result.chosen, [recent]);
+  assert.match(result.run.steps[0].reason, /zero balance/);
 });

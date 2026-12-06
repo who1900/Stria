@@ -62,7 +62,9 @@ export class Provider {
       this.credits +=
         method === 'getTransactionsForAddress'
           ? Math.max(10, Math.ceil((body.result?.data?.length ?? 0) / 100) * 10)
-          : 1;
+          : method === 'getTransfersByAddress'
+            ? 10
+            : 1;
       return body.result;
     }
     throw new Error('RPC temporarily unavailable');

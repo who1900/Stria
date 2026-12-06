@@ -212,10 +212,10 @@
 .react-flow[data-distant='true'] .edge-label {
   background: var(--bg);
 }
-.react-flow[data-distant='true']
-  .wallet-node:is(.is-active, .is-origin)
-  > .station-name:not([data-crowded]) {
+.react-flow[data-distant='true'] .wallet-node > .station-name:not([data-crowded]) {
   visibility: visible;
+}
+.react-flow[data-distant='true'] .wallet-node > .station-name {
   transform: scale(var(--edge-caption-scale)) translateY(4px);
   transform-origin: center top;
   font-size: 11px;

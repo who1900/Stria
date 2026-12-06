@@ -1,3 +1,4 @@
+import { reversePage } from './reverse-page.js';
 import {
   maxConnectionIntermediaries,
   defaultConnectionIntermediaries,
@@ -42,6 +43,14 @@ import {
   ensurePoolSwaps as upgradeMarkets,
 } from './store.js';
 import { firstOwnerHistorySlot, Provider, registry } from './provider.js';
+import {
+  advanceReverse,
+  beginReverse,
+  boundary,
+  reverseOptions,
+  reverseSchema,
+  resumeOlder,
+} from '../../packages/core/reverse-trace.js';
 import { earliestFunding } from './earliest-funding.js';
 import { priorCredits, type SourcePage } from '../../packages/core/asset-sources.js';
 import { linkedReceipts, marketRoutes } from '../../packages/core/market-route.js';
@@ -183,6 +192,7 @@ const viewSchema = z.object({
   contextEventIds: z.array(z.string().max(256)).max(100000).optional(),
   connectionPath: z.array(z.string().max(256)).max(20000).optional(),
   focusEvents: z.array(z.string().max(256)).max(20000).optional(),
+  reverseTrace: reverseSchema.optional(),
   pinnedEvents: z.array(z.string().max(256)).max(20000).optional(),
   marketEvents: z.array(z.string().max(256)).max(20000).optional(),
   comparisonInputs: z.array(z.string().max(256)).max(12).optional(),
@@ -1265,6 +1275,72 @@ app.post('/api/traces/:id/labels', async (req) => {
   s.labels.push({ ...p, updatedAt: new Date().toISOString() });
   return saveTrace(s);
 });
+app.post(
+  '/api/traces/:id/reverse-step',
+  { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } },
+  async (req) => {
+    const { revision, start, older } = z
+      .object({
+        older: z.number().int().nonnegative().optional(),
+        revision: z.number().int().positive(),
+        start: reverseOptions.optional(),
+      })
+      .parse(req.body);
+    const s = await getTrace((req.params as { id: string }).id);
+    if (s.revision !== revision) throw fail('Map changed. Reload before continuing.', 409);
+    let run = start ? beginReverse(start) : s.view.reverseTrace;
+    if (older !== undefined) {
+      if (!run?.steps[older]?.cursor) throw fail('No earlier page for this branch', 422);
+      run = resumeOlder(run, older);
+    }
+    if (!run?.pending.length) throw fail('No pending reverse trace.', 422);
+    if (run.pending.length + run.steps.length > 395)
+      throw fail('Branch limit reached. Start from a specific earlier transfer.', 422);
+    const task = run.pending[0];
+    const tx = s.transactions.find((t) => !t.failed && t.events.some((e) => e.id === task.id));
+    const anchor = tx?.events.find((e) => e.id === task.id);
+    if (!tx || !anchor) throw fail('Source movement missing from this map.', 422);
+    const stop =
+      boundary(s, tx, anchor) ??
+      (!pubkey.safeParse(anchor.source).success ? 'No on-chain debit account' : undefined);
+    const provider = new Provider(64);
+    const page = stop ? undefined : await reversePage(provider, !!config.helius, s, run, anchor);
+    const result = advanceReverse(
+      s,
+      run,
+      anchor,
+      page?.transactions ?? [],
+      page?.cursor,
+      stop,
+      page?.scanned,
+      page?.indexed,
+    );
+    if (result.added.length) {
+      await ensurePoolSwaps(result.added);
+      s.transactions.push(...result.added);
+      s.prices.push(...(await provider.priceEvidence(result.added)));
+    }
+    const pins = new Set([
+      ...(s.view.pinnedEvents ?? []),
+      anchor.id,
+      ...result.chosen.map((e) => e.id),
+    ]);
+    if (pins.size > 20000) throw fail('Unpin some movements before continuing.', 422);
+    s.view.pinnedEvents = [...pins];
+    s.view.reverseTrace = reverseSchema.parse(result.run);
+    const next = await saveTrace(s);
+    // Return only the appended evidence, avoiding a full journal download per hop.
+    const added = new Set(result.added.map((t) => t.signature));
+    return {
+      revision: next.revision,
+      savedAt: next.savedAt,
+      view: next.view,
+      labels: next.labels,
+      prices: next.prices,
+      transactions: next.transactions.filter((t) => added.has(t.signature)),
+    };
+  },
+);
 app.post(
   '/api/traces/:id/asset-sources',
   { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } },

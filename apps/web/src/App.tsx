@@ -1,3 +1,5 @@
+import type { ReverseOptions } from '../../../packages/core/reverse-trace';
+import type { ReverseControls } from './ReverseTrace';
 import { CompactSlot, useCompactLayout } from './CompactSlot';
 import { OpeningCase, readJournal, type OpeningState } from './CaseOpening';
 import type { CaseOpening } from '../../../packages/core/case-opening';
@@ -257,6 +259,7 @@ function Inspector({
   stopReason,
   onFunding,
   sourceSearch,
+  reverse,
   onAddSource,
   historyControls,
   readonly,
@@ -277,6 +280,7 @@ function Inspector({
   onCurate: (signature: string, only: boolean) => void;
   onFunding: (address: string) => void;
   sourceSearch: ReturnType<typeof useSourceSearch>;
+  reverse?: ReverseControls;
   onAddSource: (anchor: Event, credit: Event) => void;
   historyControls: HistoryControls;
   readonly: boolean;
@@ -460,6 +464,7 @@ function Inspector({
                   key={e.id}
                   s={s}
                   event={e}
+                  reverse={reverse}
                   search={sourceSearch}
                   add={readonly ? undefined : onAddSource}
                   reveal={showMovement}
@@ -1618,6 +1623,68 @@ export function App() {
       'Restored. No linked movement is visible. Check other hidden items, fee settings or the loaded history.',
     );
   }
+  const [reverseBusy, setReverseBusy] = useState(false);
+  const [reverseFit, fitSources] = useState(0);
+  const pauseReverse = useRef(false);
+  function traceBack(options?: ReverseOptions, older?: number) {
+    if (!s || readonly || busy || saving) return;
+    pauseReverse.current = false;
+    setFollow(false);
+    setReverseBusy(true);
+    setPlaying(false);
+    void run(async () => {
+      let current = dirty ? await save() : s;
+      for (let page = 0; page < 20; page++) {
+        const patch = await post<
+          Pick<Snapshot, 'revision' | 'savedAt' | 'view' | 'labels' | 'prices' | 'transactions'>
+        >('/traces/' + current.id + '/reverse-step', {
+          revision: current.revision,
+          start: page === 0 ? options : undefined,
+          older: page === 0 ? older : undefined,
+        });
+        const local = draft.current;
+        if (!local.s || local.s.id !== current.id) return;
+        if (local.s.revision !== current.revision)
+          throw Error('Map changed during tracing. Reload the saved map to continue.');
+        const view = local.dirty
+          ? {
+              ...local.s.view,
+              reverseTrace: patch.view.reverseTrace,
+              pinnedEvents: [
+                ...new Set([
+                  ...(local.s.view.pinnedEvents ?? []),
+                  ...(patch.view.pinnedEvents ?? []),
+                ]),
+              ],
+            }
+          : patch.view;
+        current = {
+          ...local.s,
+          ...patch,
+          view,
+          transactions: [...local.s.transactions, ...patch.transactions],
+        };
+        const trace = view.reverseTrace!;
+        const index = eventList(current).findIndex((e) => e.id === trace.start);
+        flushSync(() => {
+          setS(current);
+          if (index >= 0) {
+            setStep(index);
+            setProgress(1);
+          }
+        });
+        if (!trace.pending.length || pauseReverse.current || page === 19) {
+          fitSources((n) => n + 1);
+          setMessage(
+            trace.pending.length
+              ? 'Progress saved. Continue reverse trace to resume.'
+              : 'Reverse trace saved. Earlier receipts are possible sources.',
+          );
+          break;
+        }
+      }
+    }).finally(() => setReverseBusy(false));
+  }
   function updateSourceEvidence(request: string | { anchor: Event; credit: Event }) {
     if (!s) return;
     void run(async () => {
@@ -2121,6 +2188,24 @@ export function App() {
               )}
               {dirty && <span className="revision">Unsaved changes</span>}
             </div>
+            {s.view.reverseTrace && (
+              <button
+                className="secondary reverse-status"
+                onClick={() => {
+                  const anchor = s.transactions
+                    .flatMap((t) => t.events)
+                    .find((e) => e.id === s.view.reverseTrace?.start);
+                  if (anchor) revealTransfer(anchor);
+                }}
+              >
+                {reverseBusy
+                  ? 'Tracing…'
+                  : s.view.reverseTrace.pending.length
+                    ? 'Resume sources'
+                    : 'Sources'}{' '}
+                · {s.view.reverseTrace.steps.length}
+              </button>
+            )}
             {hiddenCount > 0 && (
               <button
                 className="hidden-trigger"
@@ -2395,6 +2480,7 @@ export function App() {
                     compactDetail={compact ? mapDetail : undefined}
                     compactDock={compact ? mapDock : undefined}
                     snapshot={s}
+                    reverseFit={reverseFit}
                     revealMovement={revealMovement}
                     onPreviewMovement={setPreviewMovement}
                     step={step}
@@ -2963,6 +3049,19 @@ export function App() {
                     }}
                     onFunding={(address) => updateSourceEvidence(address)}
                     sourceSearch={sourceSearch}
+                    reverse={
+                      readonly
+                        ? undefined
+                        : {
+                            running: reverseBusy,
+                            disabled: !!historyControls.disabled || saving,
+                            start: traceBack,
+                            pause: () => {
+                              pauseReverse.current = true;
+                              setMessage('Pausing after the current page…');
+                            },
+                          }
+                    }
                     onAddSource={(anchor, credit) => updateSourceEvidence({ anchor, credit })}
                     readonly={readonly}
                   />

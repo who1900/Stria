@@ -254,6 +254,7 @@ export interface ViewSettings {
   /** Explicitly opened swap routes layered onto a filtered investigation. */
   marketEvents?: string[];
   pinnedEvents?: string[];
+  reverseTrace?: import('./reverse-trace.js').ReverseRun;
   connectionPath?: string[];
   comparisonInputs?: string[];
   showContext?: boolean;
