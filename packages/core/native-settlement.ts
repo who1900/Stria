@@ -337,6 +337,7 @@ export function alignNativeOrigin(
         for (const key of [
           'focusEvents',
           'marketEvents',
+          'pinnedEvents',
           'contextEventIds',
           'comparisonInputs',
           'connectionPath',

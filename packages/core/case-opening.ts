@@ -34,7 +34,19 @@ export interface CaseOpening {
 
 export function openingEvents(s: Pick<Sample, 'view' | 'rootEventId'>) {
   const path = s.view.connectionPath;
-  const focus = s.view.focusEvents;
+  const pins = s.view.pinnedEvents;
+  const focus = pins?.length
+    ? [
+        ...new Set([
+          ...(s.view.focusEvents?.length
+            ? s.view.focusEvents
+            : s.rootEventId
+              ? [s.rootEventId]
+              : []),
+          ...pins,
+        ]),
+      ]
+    : s.view.focusEvents;
   const scope: CaseOpening['scope'] = path?.length
     ? 'Saved path'
     : focus?.length
@@ -58,6 +70,9 @@ export function openingEvents(s: Pick<Sample, 'view' | 'rootEventId'>) {
 
 export function caseOpening(s: Sample, total = s.transactions.length): CaseOpening {
   const { scope, ids, count } = openingEvents(s);
+  // Match the full map. Explicitly focused or added movements bypass amount
+  // filters, but a later hide still takes precedence over both.
+  const pins = new Set([...(s.view.pinnedEvents ?? []), ...(s.view.focusEvents ?? [])]);
   const wanted = new Set<string>(ids),
     hidden = new Set(s.view.hiddenTransactions),
     hiddenAccounts = new Set(s.view.hidden);
@@ -83,7 +98,7 @@ export function caseOpening(s: Sample, total = s.transactions.length): CaseOpeni
         const value = usdValue(s, e);
         if (value === null ? !s.view.showUnpriced : value < s.view.minimumUsd) continue;
       }
-      if (!screenEvents([e], s.view).visible.length) continue;
+      if (!pins.has(e.id) && !screenEvents([e], s.view).visible.length) continue;
       matched.set(e.id, e);
       if (!wanted.size && matched.size === 12) break;
     }

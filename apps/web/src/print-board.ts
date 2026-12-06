@@ -1,4 +1,5 @@
 import type { Snapshot } from '../../../packages/core/types';
+import { noteColor, stripe } from './canvas-notes';
 
 // Isolate the printable graph from the fixed-height application shell.
 export function printBoard(canvas: HTMLElement, snapshot: Snapshot) {
@@ -16,7 +17,7 @@ export function printBoard(canvas: HTMLElement, snapshot: Snapshot) {
   const clone = graph.cloneNode(true) as HTMLElement;
   clone
     .querySelectorAll(
-      '.board-pop,.transfer-pointer,.board-tools,.board-print,.print-notes,.react-flow__controls,.react-flow__panel,.node-expand,.react-flow__resize-control,.paper-note button,.largest-key,.canvas-stamp',
+      '.board-pop,.transfer-pointer,.board-tools,.board-print,.print-notes,.react-flow__controls,.react-flow__panel,.node-expand,.react-flow__resize-control,.paper-note button,.note-size,.note-grip svg,.largest-key,.canvas-stamp',
     )
     .forEach((el) => el.remove());
   // Arrow markers in the print copy must resolve inside its own visible SVG.
@@ -56,6 +57,10 @@ export function printBoard(canvas: HTMLElement, snapshot: Snapshot) {
       kind = document.createElement('strong'),
       body = document.createElement('p');
     kind.textContent = note.kind ?? 'Observation';
+    if ('width' in note) {
+      block.style.borderLeft = '4px solid ' + stripe[noteColor(note)];
+      block.style.paddingLeft = '12px';
+    }
     body.textContent = note.text;
     block.append(kind, body);
     sheet.append(block);

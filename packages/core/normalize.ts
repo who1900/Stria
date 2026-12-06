@@ -674,6 +674,12 @@ export function normalize(
   verifyJupiter(tx, raw);
   verifyLotFills(tx, raw);
   decodeMovementEvidence(tx, raw);
+  if (tx.events.every((e) => e.kind === 'fee') && Array.isArray(m.logMessages)) {
+    const line = m.logMessages.find(
+      (v: unknown) => typeof v === 'string' && v.startsWith('Program log: '),
+    );
+    if (line) tx.programMessage = line.slice(13, 213);
+  }
   return tx;
 }
 

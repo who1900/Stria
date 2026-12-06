@@ -4,6 +4,7 @@ import { SOL, defaults, type Event, type Snapshot } from '../packages/core/types
 import { commonRecipients, returnRoutes, screenEvents } from '../packages/core/flow-analysis.js';
 import { caseOpening } from '../packages/core/case-opening.js';
 import { mapSignificance, rankTransfers } from '../packages/core/map-significance.js';
+import { allowedOnMap, restorePatch, revealPatch } from '../apps/web/src/map-visibility.js';
 
 function move(id: string, source: string, target: string, amount: string, slot: number): Event {
   return {
@@ -23,6 +24,30 @@ function move(id: string, source: string, target: string, amount: string, slot: 
     program: SOL.program,
   };
 }
+test('explicit hides survive pinned paths, owner aliases and new transfers until restored', () => {
+  const e = { ...move('tx', 'ata', 'recipient', '42', 1), sourceOwner: 'owner' };
+  const view = {
+    ...defaults,
+    positions: { owner: { x: 120, y: 60 } },
+    hidden: ['owner', 'other'],
+    hiddenTransactions: ['different'],
+    focusEvents: [e.id],
+  };
+  assert.equal(allowedOnMap(view)(e), false);
+  assert.equal(allowedOnMap(view)({ ...e, id: 'later', signature: 'new' }), false);
+  assert.equal(allowedOnMap({ ...view, hidden: ['ata'] })(e), false);
+  const restored = { ...view, ...restorePatch(view, { kind: 'account', id: 'owner' }) };
+  assert.equal(allowedOnMap(restored)(e), true);
+  assert.deepEqual(restored.hidden, ['other']);
+  assert.deepEqual(restored.positions, view.positions);
+  assert.equal(allowedOnMap(restored)({ ...e, signature: 'different' }), false);
+  assert.deepEqual(restorePatch(view), { hidden: [], hiddenTransactions: [] });
+  assert.deepEqual(revealPatch({ ...view, hiddenTransactions: ['tx', 'different'] }, [e]), {
+    hidden: ['other'],
+    hiddenTransactions: ['different'],
+  });
+});
+
 test('opening a long saved path keeps both ends, hides excluded evidence and preserves unpriced selected payouts', () => {
   const events = Array.from({ length: 20 }, (_, i) =>
     move('t' + i, 'wallet', 'recipient' + i, '10', i),
@@ -60,6 +85,28 @@ test('opening a long saved path keeps both ends, hides excluded evidence and pre
   assert.equal(
     caseOpening({ ...saved, view: { ...saved.view, connectionPath: [] } }).movements.length,
     0,
+  );
+});
+test('opening keeps explicitly added evidence alongside the focus and respects subsequent hides', () => {
+  const events = [move('start', 'A', 'B', '100', 1), move('extra', 'B', 'C', '1', 2)];
+  const s = {
+    id: 'test',
+    revision: 1,
+    title: 'Case',
+    rootEventId: 'start',
+    view: { ...defaults, focusEvents: ['start'], pinnedEvents: ['extra'], dust: '5' },
+    coverage: [],
+    labels: [],
+    prices: [],
+    transactions: events.map((e) => ({ signature: e.signature, failed: false, events: [e] })),
+  };
+  assert.deepEqual(
+    caseOpening(s).movements.map((e) => e.id),
+    ['start', 'extra'],
+  );
+  assert.deepEqual(
+    caseOpening({ ...s, view: { ...s.view, hidden: ['C'] } }).movements.map((e) => e.id),
+    ['start'],
   );
 });
 test('rolling minimum keeps individual legs only for qualifying directed pair, asset and time window', () => {

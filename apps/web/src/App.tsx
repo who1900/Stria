@@ -3,12 +3,22 @@ import { OpeningCase, readJournal, type OpeningState } from './CaseOpening';
 import type { CaseOpening } from '../../../packages/core/case-opening';
 import { Connections } from './Connections';
 import { MapDiscover } from './MapDiscover';
+import { HiddenItems } from './HiddenItems';
+import {
+  allowedOnMap,
+  endpoints,
+  restorePatch,
+  revealPatch,
+  type HiddenItem,
+} from './map-visibility';
 import { MapHighlightCommands, MapSignalKey, MovementEvidence } from './MapSignalKey';
 import { mapSignals, type MapSignalKind } from '../../../packages/core/map-signals';
 import { swapProceedsAtAuthority } from '../../../packages/core/swap-proceeds';
 import { swapAccounts, swapLegs } from './swap-legs';
 import { usdValue } from '../../../packages/core/valuation';
 import { walletTransfers } from './Graph';
+import type { NoteTools } from './BoardNote';
+import { noteColor, stripe } from './canvas-notes';
 import { SaleGraph } from './SaleGraph';
 import { decodedSales, saleAlerts } from '../../../packages/core/sale-alerts';
 import { PoolGraph } from './PoolGraph';
@@ -24,7 +34,10 @@ import { BridgeReceipt } from './BridgeReceipt';
 import { accountLabel, labelRole, bridgeDestination } from '../../../packages/core/entities';
 import { TransferResult, type HistoryControls } from './TransferResult';
 import { MarketReplay } from './MarketReplay';
-import { NoncePanel, nonceTitle, standaloneNonce } from './NoncePanel';
+import { MovementTimeline } from './MovementTimeline';
+import { standaloneActivity } from './TransactionActivity';
+import { NoncePanel, nonceTitle } from './NoncePanel';
+import { AssetSources, useSourceSearch } from './AssetSources';
 import { savedExecution, venueName } from './market-map';
 import { CurrentPathLine } from './PathAmounts';
 import { resolveConnectionPath } from '../../../packages/core/path-attribution';
@@ -43,6 +56,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  EyeOff,
   FolderOpen,
   Layers,
   Link2,
@@ -51,6 +65,7 @@ import {
   Maximize2,
   Minimize2,
   MessageSquare,
+  SquarePen,
   Moon,
   Play,
   Pause,
@@ -228,7 +243,7 @@ const explorer = (signature: string) => `https://solscan.io/tx/${signature}`;
 function Inspector({
   s,
   shareToken,
-  onPayment,
+  onReveal,
   onMapRoute,
   onLoadPayments,
   selection,
@@ -241,12 +256,14 @@ function Inspector({
   onCurate,
   stopReason,
   onFunding,
+  sourceSearch,
+  onAddSource,
   historyControls,
   readonly,
 }: {
   s: Snapshot;
   shareToken: string | null;
-  onPayment: (event: Event) => void;
+  onReveal: (event: Event, relatedIds?: string[], base?: Snapshot) => void;
   onMapRoute: (tx: Snapshot['transactions'][number], ids: string[], event: Event) => void;
   onLoadPayments?: (event: Event) => void;
   selection: string;
@@ -259,6 +276,8 @@ function Inspector({
   stopReason?: string;
   onCurate: (signature: string, only: boolean) => void;
   onFunding: (address: string) => void;
+  sourceSearch: ReturnType<typeof useSourceSearch>;
+  onAddSource: (anchor: Event, credit: Event) => void;
   historyControls: HistoryControls;
   readonly: boolean;
 }) {
@@ -292,18 +311,11 @@ function Inspector({
     () => (e ? fullResult(s) : calculate(s, events[Math.min(step, events.length - 1)]?.id)),
     [s, step, e],
   );
-  const [newest, sortNewest] = useState(false),
-    [whole, allEvents] = useState(false);
-  const related = whole
-    ? events
-    : e
-      ? [e]
-      : events.filter(
-          (e) =>
-            (e.sourceOwner ?? e.source) === selection ||
-            (e.targetOwner ?? e.target) === selection ||
-            e.actionId === selection,
-        );
+  const mapped = useMemo(() => new Set(events.map((event) => event.id)), [events]);
+  const loaded = useMemo(
+    () => allGraphEvents(s),
+    [s.transactions, s.view.showFees, s.view.pinnedEvents],
+  );
   const swapEvidence = swapAccounts(s.transactions).get(selection);
   const label = accountLabel(s, selection);
   const balances = useMemo(() => {
@@ -322,12 +334,16 @@ function Inspector({
   const incident = incidentAddress(selection);
   const [expanded, setExpanded] = useState(false);
   useEffect(() => setExpanded(false), [tx?.signature]);
+  function showMovement(event: Event, relatedIds?: string[]) {
+    setExpanded(false);
+    setTab('Overview');
+    onReveal(event, relatedIds);
+  }
   const tabs = ['Overview', 'Timeline', 'Sources & raw'];
   return (
     <aside className="inspector" data-expanded={expanded} data-inspected-event={e?.id}>
       <div className="inspector-head">
         <div>
-          <span className="eyebrow">INSPECTOR</span>
           <h2>
             {leg
               ? leg.action.protocol + ' swap'
@@ -355,10 +371,12 @@ function Inspector({
         </IconButton>
       </div>
       {stopReason && <p className="notice">Branch boundary · {stopReason}</p>}
-      {tx && !readonly && (
+      {tx && !readonly && !standaloneActivity(s) && (
         <div className="curation-actions">
           <button onClick={() => onCurate(tx.signature, false)}>Hide transaction</button>
-          <button onClick={() => onCurate(tx.signature, true)}>Keep only this transaction</button>
+          <button onClick={() => onCurate(tx.signature, true)} title="Keep only this transaction">
+            Isolate transaction
+          </button>
         </div>
       )}
       <div className="tabs" role="tablist">
@@ -382,10 +400,10 @@ function Inspector({
           </button>
         ))}
       </div>
-      <div className="inspector-scroll" key={selection}>
+      <div className="inspector-scroll" key={selection + tab}>
         {tab === 'Overview' && (
           <>
-            {tx && <NoncePanel tx={tx} selectedPath={e?.path} />}
+            {tx && !e && <NoncePanel tx={tx} />}
             {tx && (
               <MarketReplay
                 key={selection}
@@ -394,7 +412,7 @@ function Inspector({
                 selected={e}
                 action={leg?.action ?? action}
                 shareToken={shareToken}
-                open={onPayment}
+                open={showMovement}
                 mapRoute={readonly ? undefined : onMapRoute}
                 highlight={(event, stage) => {
                   const index = events.findIndex((e) => e.id === event.id);
@@ -417,16 +435,39 @@ function Inspector({
                     </small>
                   </section>
                 )}
-                <div className="inspector-amount">
-                  {formatAmount(e.amount, e.asset.decimals, e.asset.decimals)}{' '}
-                  <small>{e.asset.symbol}</small>
+                <div className="movement-title">
+                  <div className="inspector-amount">
+                    {formatAmount(e.amount, e.asset.decimals, e.asset.decimals)}{' '}
+                    <small>{e.asset.symbol}</small>
+                  </div>
+                  <button onClick={() => showMovement(e)}>
+                    <LocateFixed size={14} />{' '}
+                    {mapped.has(e.id) ? 'Show on map' : readonly ? 'Show in preview' : 'Add to map'}
+                  </button>
                 </div>
-                <p className="muted">
-                  {money(s, e)} <span className="subtle">at observation</span>
-                </p>
+                <div className="movement-parties">
+                  {short(e.sourceOwner ?? e.source)} → {short(e.targetOwner ?? e.target)}
+                  <small>
+                    {e.time
+                      ? new Date(e.time * 1000).toISOString().slice(0, 19).replace('T', ' ') +
+                        ' UTC'
+                      : 'Slot ' + e.slot}
+                  </small>
+                  {usdValue(s, e) !== null && <small>{money(s, e)} at observation</small>}
+                </div>
                 {e.warning && <p className="notice">{e.warning}</p>}
+                <AssetSources
+                  key={e.id}
+                  s={s}
+                  event={e}
+                  search={sourceSearch}
+                  add={readonly ? undefined : onAddSource}
+                  reveal={showMovement}
+                  disabled={!!historyControls.disabled}
+                />
                 <MovementEvidence signals={signals} />
                 <TransferResult s={s} event={e} {...historyControls} />
+                {tx && <NoncePanel tx={tx} selectedPath={e.path} />}
                 {e.asset.mint !== 'SOL' && (
                   <section className="mint-identity">
                     <div>
@@ -491,7 +532,9 @@ function Inspector({
                       {result.allocations[e.id]?.unavailable
                         ? 'Unknown'
                         : result.allocations[e.id]
-                          ? formatAmount(result.allocations[e.id].amount, e.asset.decimals) + ' ' + e.asset.symbol
+                          ? formatAmount(result.allocations[e.id].amount, e.asset.decimals) +
+                            ' ' +
+                            e.asset.symbol
                           : 'Not in this step'}
                     </b>
                   </div>
@@ -564,6 +607,17 @@ function Inspector({
               <>
                 <CopyValue value={selection} />
                 <ParticipantLabel s={s} address={selection} />
+                {!readonly && (
+                  <button
+                    className="secondary full"
+                    aria-label="Hide account from view"
+                    aria-keyshortcuts="Delete"
+                    title="Hide this account on the map (Delete)"
+                    onClick={() => onHide(selection)}
+                  >
+                    <EyeOff size={15} /> Hide account from view <kbd>Delete</kbd>
+                  </button>
+                )}
                 {incident && (
                   <div className="notice">
                     <b>{incident.name}</b>
@@ -619,7 +673,10 @@ function Inspector({
                 ) : (
                   <p className="muted">No attributed balance at this step.</p>
                 )}
-                <h3>Funding history</h3>
+                <h3>Earliest SOL funding</h3>
+                <p className="muted">
+                  For a specific asset, select a transfer on the map and choose Trace back.
+                </p>
                 {s.funding
                   ?.filter((f) => f.address === selection)
                   .map((f) => (
@@ -627,16 +684,20 @@ function Inspector({
                       <b>
                         {f.event
                           ? formatAmount(f.event.amount, 9) + ' SOL from ' + short(f.event.source)
-                          : 'No decoded funding found'}
+                          : 'No incoming SOL funding found in the transactions checked'}
                       </b>
                       <p>
-                        {f.event?.time ? new Date(f.event.time * 1000).toLocaleString() : ''} ·{' '}
+                        {f.event?.time
+                          ? new Date(f.event.time * 1000).toLocaleString() + ' · '
+                          : ''}
                         {f.scanned} transactions scanned
                       </p>
                       <p>
                         {f.complete
                           ? 'Oldest-first scan reached the first decoded funding or the end of history.'
-                          : 'Scan limit reached; result is partial.'}
+                          : f.cursor
+                            ? 'Partial search. Continue from the next transaction.'
+                            : 'This older scan has no saved position. Restart once to enable continuation.'}
                       </p>
                       {f.event && (
                         <a href={explorer(f.event.signature)} target="_blank" rel="noreferrer">
@@ -645,18 +706,28 @@ function Inspector({
                       )}
                     </div>
                   ))}
-                {!readonly && (
-                  <button className="secondary full" onClick={() => onFunding(selection)}>
-                    Look up earliest funding
-                  </button>
-                )}
+                {!readonly &&
+                  !s.funding?.some((f) => f.address === selection && f.complete && f.event) && (
+                    <button
+                      className="secondary full"
+                      disabled={historyControls.disabled}
+                      onClick={() => onFunding(selection)}
+                    >
+                      {s.funding?.some((f) => f.address === selection && f.cursor)
+                        ? 'Continue SOL search'
+                        : 'Look up earliest SOL funding'}
+                    </button>
+                  )}
                 <h3>First in loaded interval</h3>
                 {(() => {
-                  const first = related.find(
-                    (e) => e.asset.mint === 'SOL' && (e.targetOwner ?? e.target) === selection,
+                  const first = loaded.find(
+                    (e) =>
+                      e.kind === 'transfer' &&
+                      e.asset.mint === 'SOL' &&
+                      (e.targetOwner ?? e.target) === selection,
                   );
                   return first ? (
-                    <button className="funding" onClick={() => onSelect(first.id)}>
+                    <button className="funding" onClick={() => showMovement(first)}>
                       {short(first.source)}
                       <span>
                         {first.time
@@ -672,11 +743,6 @@ function Inspector({
                   First observed within loaded history. This does not establish the first-ever
                   funding source.
                 </p>
-                {!readonly && (
-                  <button className="secondary full" onClick={() => onHide(selection)}>
-                    Hide account from view
-                  </button>
-                )}
               </>
             )}
             {s.view.showGroups &&
@@ -699,51 +765,13 @@ function Inspector({
           </>
         )}
         {tab === 'Timeline' && (
-          <>
-            <label>
-              <select
-                aria-label="Timeline scope"
-                value={whole ? 'all' : 'selection'}
-                onChange={(e) => allEvents(e.target.value === 'all')}
-              >
-                <option value="selection">Selection</option>
-                <option value="all">Whole map</option>
-              </select>
-            </label>
-            <button onClick={() => sortNewest(!newest)}>
-              {newest ? 'Newest first' : 'Oldest first'}
-            </button>
-            <p className="muted">{related.length} loaded events</p>
-            {(newest ? [...related].reverse() : related).map((event) => (
-              <button
-                key={event.id}
-                className={`timeline-event ${events[step]?.id === event.id ? 'current' : ''}`}
-                onClick={() => {
-                  const index = events.findIndex((x) => x.id === event.id);
-                  if (index >= 0) onSeek(index);
-                  onSelect(event.id);
-                }}
-              >
-                <span className="timeline-dot" />
-                <div>
-                  <b>
-                    {formatAmount(event.amount, event.asset.decimals, 4)} {event.asset.symbol}
-                  </b>
-                  <span>
-                    {short(event.sourceOwner ?? event.source)} →{' '}
-                    {short(event.targetOwner ?? event.target)}
-                  </span>
-                  <small>
-                    {event.time
-                      ? new Date(event.time * 1000).toISOString().slice(0, 19).replace('T', ' ') +
-                        ' UTC'
-                      : `Slot ${event.slot}`}
-                  </small>
-                </div>
-                <ArrowUpRight size={14} />
-              </button>
-            ))}
-          </>
+          <MovementTimeline
+            loaded={loaded}
+            mapped={mapped}
+            selection={selection}
+            reveal={showMovement}
+            readonly={readonly}
+          />
         )}
         {tab === 'Sources & raw' && (
           <>
@@ -768,13 +796,13 @@ function Inspector({
                   </div>
                   <div>
                     <span>Network fee</span>
-                    <b>{formatAmount(tx.fee, 9)} SOL</b>
+                    <b>{formatAmount(tx.fee, 9, 9)} SOL</b>
                   </div>
                   <div>
                     <span>Priority fee (included)</span>
                     <b>
                       {tx.priorityFee !== null
-                        ? formatAmount(tx.priorityFee, 9) + ' SOL'
+                        ? formatAmount(tx.priorityFee, 9, 9) + ' SOL'
                         : 'Not derivable'}
                     </b>
                   </div>
@@ -846,6 +874,7 @@ function Inspector({
 }
 
 export function App() {
+  const sourceSearch = useSourceSearch();
   const compact = useCompactLayout();
   const [caseTools, setCaseTools] = useState<HTMLDivElement | null>(null);
   const [mapTools, setMapTools] = useState<HTMLDivElement | null>(null);
@@ -878,6 +907,8 @@ export function App() {
     redoStack.current = [];
   }, [s?.id]);
   const [revealMovement, setRevealMovement] = useState<{ id: string }>();
+  const [lastHide, setLastHide] = useState<{ caseId: string; item: HiddenItem; message: string }>();
+  const hiddenCount = s ? s.view.hidden.length + (s.view.hiddenTransactions?.length ?? 0) : 0;
   const [highlightCategory, setHighlightCategory] = useState<MapSignalKind>();
   const [previewMovement, setPreviewMovement] = useState<Event | null>(null);
   const [selection, setSelection] = useState(''),
@@ -1041,7 +1072,7 @@ export function App() {
         setSelection(
           chosenId && chosenIndex >= 0 && choice.inspect
             ? chosenId
-            : (reopenSwap?.id ?? standaloneNonce(snapshot)?.signature ?? ''),
+            : (reopenSwap?.id ?? standaloneActivity(snapshot)?.signature ?? ''),
         );
         setDirty(false);
         if (!shareToken) history.replaceState({}, '', '/?trace=' + id);
@@ -1054,7 +1085,16 @@ export function App() {
             unfinished.current = null;
             setOpening({ id, loaded: 0, error: (e as Error).message });
           } else {
-            setOpening((state) => state && { ...state, error: (e as Error).message });
+            setOpening(
+              (state) =>
+                state && {
+                  ...state,
+                  error:
+                    !shareToken && !state.preview && (e as { status?: number }).status === 404
+                      ? 'This map is unavailable in this workspace. Private investigation links open in the original workspace. Ask the owner for a read-only link from Share / export, or open the transaction by signature.'
+                      : (e as Error).message,
+                },
+            );
           }
         }
         return false;
@@ -1155,11 +1195,14 @@ export function App() {
           if (closed) return;
           const local = draft.current;
           if (next && local.s?.id === traceId && next.revision > local.s.revision) {
-            setS(local.dirty ? { ...next, title: local.s.title, view: local.s.view } : next);
+            const merged = local.dirty
+              ? { ...next, title: local.s.title, view: local.s.view }
+              : next;
+            setS(merged);
             setStep(
               Math.max(
                 0,
-                eventList(next).findIndex((e) => e.id === next.rootEventId),
+                eventList(merged).findIndex((e) => e.id === merged.rootEventId),
               ),
             );
             setProgress(0);
@@ -1272,6 +1315,12 @@ export function App() {
     },
     [s?.days],
   );
+  const noteTools = useRef<NoteTools>(null);
+  function addMapNote() {
+    setPlaying(false);
+    setModal('');
+    noteTools.current?.add(previewMovement?.id || selection || undefined);
+  }
   const manual = useCallback(() => setFollow(false), []);
   async function save(p: Record<string, unknown> = {}) {
     if (!s) throw new Error('Open an investigation');
@@ -1321,6 +1370,7 @@ export function App() {
           'showContext',
           'showFocusContext',
           'focusEvents',
+          'hidden',
           'hiddenTransactions',
           'asset',
           'dust',
@@ -1331,7 +1381,9 @@ export function App() {
       )
     ) {
       const index =
-        (p.showContext !== undefined ||
+        (p.hidden !== undefined ||
+          p.hiddenTransactions !== undefined ||
+          p.showContext !== undefined ||
           p.showFocusContext !== undefined ||
           p.showFees !== undefined ||
           p.hideTips !== undefined) &&
@@ -1354,13 +1406,65 @@ export function App() {
     setView(p);
     touchBoard((v) => v + 1);
   }
+  function revealTransfer(event: Event, relatedIds: string[] = [], base?: Snapshot) {
+    const current = base ?? s;
+    if (!current || !s || current.id !== s.id) return;
+    const existingIndex =
+      !base && !relatedIds.length ? events.findIndex((e) => e.id === event.id) : -1;
+    if (existingIndex >= 0) {
+      focusMovement(event.id, existingIndex);
+      return;
+    }
+    const ids = new Set([event.id, ...relatedIds]);
+    const requested = current.transactions.flatMap((t) => t.events.filter((e) => ids.has(e.id)));
+    const restored = revealPatch(current.view, requested);
+    const view = { ...current.view, ...restored };
+    const visible = new Set(eventList({ ...current, view }).map((e) => e.id));
+    const extra = requested.filter((e) => !visible.has(e.id)).map((e) => e.id);
+    const patch = {
+      ...restored,
+      ...(extra.length
+        ? { pinnedEvents: [...new Set([...(view.pinnedEvents ?? []), ...extra])] }
+        : {}),
+    };
+    const shown = eventList({ ...current, view: { ...view, ...patch } });
+    const index = shown.findIndex((e) => e.id === event.id);
+    if (index < 0) {
+      setError('This movement cannot be drawn with the current map settings.');
+      return;
+    }
+    if (base) setS(base);
+    if (
+      extra.length ||
+      restored.hidden.length !== s.view.hidden.length ||
+      restored.hiddenTransactions.length !== (s.view.hiddenTransactions?.length ?? 0)
+    ) {
+      if (readonly) setView(patch);
+      else boardChange(patch);
+    }
+    focusMovement(event.id, index);
+  }
+  function focusMovement(id: string, index: number) {
+    setPlaying(false);
+    setStep(index);
+    setProgress(1);
+    setRevealMovement({ id });
+    setSelection(id);
+  }
   function undoBoard(redo = false) {
     const stack = redo ? redoStack : undoStack,
       other = redo ? undoStack : redoStack;
     const view = stack.current.pop();
     if (!s || !view) return;
     other.current.push(s.view);
-    setS({ ...s, view });
+    const next = { ...s, view };
+    if (view.hidden !== s.view.hidden || view.hiddenTransactions !== s.view.hiddenTransactions) {
+      const index = eventList(next).findIndex((e) => e.id === events[step]?.id);
+      setStep(Math.max(0, index));
+      setPlaying(false);
+      setSelection('');
+    }
+    setS(next);
     setDirty(true);
     touchBoard((v) => v + 1);
   }
@@ -1461,12 +1565,98 @@ export function App() {
     setLinkSeeds(addresses);
     setModal('connections');
   };
-  function hideTransaction(signature: string) {
+  function hideItem(item: HiddenItem) {
     if (!s || readonly) return;
-    boardChange({
-      hiddenTransactions: [...new Set([...(s.view.hiddenTransactions ?? []), signature])],
-    });
+    const { kind, id } = item;
+    boardChange(
+      kind === 'account'
+        ? { hidden: [...new Set([...s.view.hidden, id])] }
+        : { hiddenTransactions: [...new Set([...(s.view.hiddenTransactions ?? []), id])] },
+    );
+    const message = short(id) + ' hidden from this map.';
+    setLastHide({ caseId: s.id, item, message });
+    setMessage(message);
     setSelection('');
+  }
+  const hideTransaction = (id: string) => hideItem({ kind: 'transaction', id });
+  const hideAccount = (id: string) => hideItem({ kind: 'account', id });
+  function restoreHidden(item?: HiddenItem) {
+    if (!s || readonly) return;
+    const patch = restorePatch(s.view, item);
+    const base = { ...s, view: { ...s.view, ...patch } };
+    setModal('');
+    setSelection('');
+    setLastHide(undefined);
+    setMessage('');
+    if (!item) {
+      boardChange(patch);
+      return;
+    }
+    const matches = (e: Event) =>
+      item.kind === 'transaction' ? e.signature === item.id : endpoints(e).includes(item.id);
+    const index = eventList(base).findIndex(matches);
+    if (index >= 0) {
+      boardChange(patch);
+      setStep(index);
+      setProgress(1);
+      setPlaying(false);
+      setRevealMovement({ id: eventList(base)[index].id });
+      return;
+    }
+    // A changed filter may mask every matching transfer. Reveal just one eligible
+    // movement, respecting any other account or transaction the investigator hid.
+    const allowed = allowedOnMap(base.view);
+    const candidate = allGraphEvents(base).filter((e) => matches(e) && allowed(e));
+    const event = candidate.find((e) => e.kind === 'transfer') ?? candidate[0];
+    if (event) {
+      revealTransfer(event, undefined, base);
+      if (compact) setSelection('');
+      return;
+    }
+    boardChange(patch);
+    setMessage(
+      'Restored. No linked movement is visible. Check other hidden items, fee settings or the loaded history.',
+    );
+  }
+  function updateSourceEvidence(request: string | { anchor: Event; credit: Event }) {
+    if (!s) return;
+    void run(async () => {
+      setPlaying(false);
+      const source = typeof request === 'string' ? null : request;
+      const saved = dirty ? await save() : s;
+      const detail = source
+        ? {
+            eventId: source.anchor.id,
+            add: {
+              id: source.credit.id,
+              signature: source.credit.signature,
+              amount: source.credit.amount,
+              source: source.credit.source,
+            },
+          }
+        : { address: request };
+      const next = await post<Snapshot>(
+        '/traces/' + saved.id + (source ? '/asset-sources' : '/funding'),
+        { revision: saved.revision, ...detail },
+      );
+      const local = draft.current;
+      if (local.s?.id !== saved.id || local.s.revision !== saved.revision) return;
+      const merged = local.dirty
+        ? { ...next, title: local.s.title, view: { ...local.s.view } }
+        : next;
+      if (local.dirty && source)
+        merged.view.pinnedEvents = [
+          ...new Set([...(merged.view.pinnedEvents ?? []), source.credit.id]),
+        ];
+      setS(merged);
+      if (source) {
+        const receipt = merged.transactions
+          .find((t) => t.signature === source.credit.signature)
+          ?.events.find((e) => e.id === source.credit.id);
+        if (!receipt) throw new Error('The saved transaction is missing the selected receipt.');
+        revealTransfer(receipt, [source.anchor.id], merged);
+      }
+    });
   }
   async function openTransaction(signature: string) {
     const next = await post<Snapshot>('/traces', { query: signature });
@@ -1478,9 +1668,9 @@ export function App() {
     setDirty(false);
     const transfers = allGraphEvents(next).filter((e) => e.kind === 'transfer');
     const execution = savedExecution(next);
-    const nonce = standaloneNonce(next);
-    if (nonce) {
-      setSelection(nonce.signature);
+    const activity = standaloneActivity(next);
+    if (activity) {
+      setSelection(activity.signature);
       setModal('');
       setProgress(1);
     } else if (execution) {
@@ -1798,6 +1988,18 @@ export function App() {
       {message && !modal && (
         <div className="toast" role="status">
           {message}
+          {!readonly &&
+            lastHide &&
+            lastHide.caseId === s?.id &&
+            lastHide.message === message &&
+            (lastHide.item.kind === 'account'
+              ? s.view.hidden
+              : s.view.hiddenTransactions
+            )?.includes(lastHide.item.id) && (
+              <button className="undo-hide" onClick={() => restoreHidden(lastHide.item)}>
+                Undo
+              </button>
+            )}
           <button onClick={() => setMessage('')} aria-label="Dismiss">
             <X size={14} />
           </button>
@@ -1820,7 +2022,9 @@ export function App() {
                   unfinished.current = null;
                   setOpening(null);
                 }
-              : undefined
+              : !readonly
+                ? () => location.assign('/')
+                : undefined
           }
           retry={() => {
             setError('');
@@ -1917,6 +2121,16 @@ export function App() {
               )}
               {dirty && <span className="revision">Unsaved changes</span>}
             </div>
+            {hiddenCount > 0 && (
+              <button
+                className="hidden-trigger"
+                aria-label={hiddenCount + ' hidden · View hidden accounts and transactions'}
+                title="View hidden accounts and transactions"
+                onClick={() => setModal('curate')}
+              >
+                <EyeOff size={16} /> {hiddenCount} <span>hidden</span>
+              </button>
+            )}
             <MapHighlightCommands
               snapshot={s}
               events={events}
@@ -1932,7 +2146,7 @@ export function App() {
             )}
             <CompactSlot host={compact ? caseTools : undefined}>
               <div className="workspace-actions">
-                {!walletOverview && (
+                {!walletOverview && !standaloneActivity(s) && (
                   <label className="model-control">
                     MODEL
                     <select
@@ -1957,31 +2171,33 @@ export function App() {
                 )}
                 {!readonly && (
                   <>
-                    <button
-                      className="primary"
-                      disabled={busy || !!activeJob}
-                      onClick={() => {
-                        if (!s.rootEventId) {
-                          setModal('origin');
-                          return;
-                        }
-                        const origin = s.transactions
-                          .flatMap((tx) => tx.events)
-                          .find((e) => e.id === s.rootEventId);
-                        const swap = s.transactions
-                          .flatMap((t) => t.actions)
-                          .find((a) => a.swap?.input.includes(origin?.id ?? ''));
-                        setExpandAddress(
-                          swap?.swap?.owner ?? origin?.targetOwner ?? origin?.target ?? '',
-                        );
-                        setWindowDays(s.days);
-                        setDepth(defaultTraceDepth);
-                        setModal('trace');
-                      }}
-                    >
-                      <GitBranch size={15} />
-                      Auto-trace
-                    </button>
+                    {!standaloneActivity(s) && (
+                      <button
+                        className="primary"
+                        disabled={busy || !!activeJob}
+                        onClick={() => {
+                          if (!s.rootEventId) {
+                            setModal('origin');
+                            return;
+                          }
+                          const origin = s.transactions
+                            .flatMap((tx) => tx.events)
+                            .find((e) => e.id === s.rootEventId);
+                          const swap = s.transactions
+                            .flatMap((t) => t.actions)
+                            .find((a) => a.swap?.input.includes(origin?.id ?? ''));
+                          setExpandAddress(
+                            swap?.swap?.owner ?? origin?.targetOwner ?? origin?.target ?? '',
+                          );
+                          setWindowDays(s.days);
+                          setDepth(defaultTraceDepth);
+                          setModal('trace');
+                        }}
+                      >
+                        <GitBranch size={15} />
+                        Auto-trace
+                      </button>
+                    )}
                     <div className="case-actions">
                       <button aria-pressed={editing} onClick={() => setEditing(!editing)}>
                         {editing ? 'Finish editing' : 'Edit map'}
@@ -2153,12 +2369,7 @@ export function App() {
               inspect={(e) => {
                 setSaleView({ id: s.id, open: false });
                 setPoolView({ id: s.id, open: false });
-                setPlaying(false);
-                const i = events.findIndex((x) => x.id === e.id);
-                if (i < 0) setView({ focusEvents: [e.id] });
-                else setStep(i);
-                setProgress(1);
-                setSelection(e.id);
+                revealTransfer(e);
               }}
             />
           ) : showPool ? (
@@ -2168,12 +2379,9 @@ export function App() {
               back={() => setPoolView({ id: s.id, open: false })}
               inspect={(id) => {
                 setPoolView({ id: s.id, open: false });
-                setPlaying(false);
-                setProgress(1);
-                const index = events.findIndex((e) => e.id === id);
-                if (index >= 0) setStep(index);
-                else setView({ focusEvents: [id] });
-                setSelection(id);
+                const movement = allGraphEvents(s).find((e) => e.id === id);
+                if (movement) revealTransfer(movement);
+                else setSelection(id);
               }}
             />
           ) : (
@@ -2200,12 +2408,15 @@ export function App() {
                     }}
                     onExpand={expand}
                     onHideTransaction={hideTransaction}
+                    onHideAccount={readonly ? undefined : hideAccount}
+                    inspected={modal ? undefined : selection}
                     onPosition={(id, x, y) =>
                       boardChange({ positions: { ...s.view.positions, [id]: { x, y } } })
                     }
                     editing={editing}
                     change={boardChange}
                     undo={() => undoBoard()}
+                    noteTools={noteTools}
                     openNotes={() => setModal('notes')}
                     findLinks={findLinks}
                     readonly={readonly}
@@ -2221,11 +2432,6 @@ export function App() {
                       >
                         <Settings2 size={18} />
                       </IconButton>
-                      {!!s.view.hiddenTransactions?.length && (
-                        <button onClick={() => setModal('curate')}>
-                          {s.view.hiddenTransactions.length} hidden
-                        </button>
-                      )}
                       <IconButton label="Analyze flows" onClick={() => setModal('flows')}>
                         <GitBranch size={18} />
                       </IconButton>
@@ -2236,6 +2442,22 @@ export function App() {
                           s.transactions.some((t) => t.actions.some((a) => a.poolSwap))
                             ? 'Show all transfers'
                             : 'Clear focus'}
+                        </button>
+                      )}
+                      {!!s.view.pinnedEvents?.length && (
+                        <button
+                          className="secondary"
+                          title="Apply map filters again to manually added transfers. Their evidence stays loaded."
+                          onClick={() => {
+                            const patch = { pinnedEvents: [] };
+                            if (readonly) setView(patch);
+                            else boardChange(patch);
+                            setPlaying(false);
+                            setStep(initialEvidenceStep({ ...s, view: { ...s.view, ...patch } }));
+                            setSelection('');
+                          }}
+                        >
+                          Unpin added ({s.view.pinnedEvents.length})
                         </button>
                       )}
                       {!!s.view.marketEvents?.length && !readonly && (
@@ -2257,6 +2479,18 @@ export function App() {
                         <LocateFixed size={18} />
                       </IconButton>
 
+                      {!readonly && (
+                        <IconButton
+                          label="Add map note"
+                          disabled={activeJob?.kind === 'trace'}
+                          onClick={addMapNote}
+                        >
+                          <SquarePen size={18} />
+                        </IconButton>
+                      )}
+                      <IconButton label="Notes and labels" onClick={() => setModal('notes')}>
+                        <MessageSquare size={18} />
+                      </IconButton>
                       <IconButton label="Graph legend" onClick={() => setModal('legend')}>
                         <CircleHelp size={18} />
                       </IconButton>
@@ -2292,14 +2526,6 @@ export function App() {
                             >
                               <Waypoints size={17} />
                               <span>Choose origin</span>
-                            </IconButton>
-                            <IconButton
-                              label="Notes and labels"
-                              disabled={activeJob?.kind === 'trace'}
-                              onClick={() => setModal('notes')}
-                            >
-                              <MessageSquare size={17} />
-                              <span>Notes and labels</span>
                             </IconButton>
                             <IconButton label="Export investigation" onClick={openExport}>
                               <Download size={17} />
@@ -2357,7 +2583,7 @@ export function App() {
                           Fund outcome <ArrowUpRight size={12} />
                         </button>
                       )}
-                      {!walletOverview && (
+                      {!walletOverview && !standaloneActivity(s) && (
                         <>
                           {s.transactions.length === 1 && s.transactions[0].nonce?.length ? (
                             <button
@@ -2387,7 +2613,7 @@ export function App() {
                     {!s.view.walletAddress &&
                       !s.rootEventId &&
                       !readonly &&
-                      !standaloneNonce(s) && (
+                      !standaloneActivity(s) && (
                         <button className="origin-prompt" onClick={() => setModal('origin')}>
                           <Waypoints size={17} />
                           Choose an origin transfer to start tracing
@@ -2658,14 +2884,24 @@ export function App() {
                       const transactions = s.transactions.map((t) =>
                         t.signature === tx.signature ? tx : t,
                       );
-                      boardChange({ marketEvents });
+                      const selectedIds = new Set([...ids, event.id]);
+                      const patch = {
+                        marketEvents,
+                        ...revealPatch(
+                          s.view,
+                          transactions.flatMap((t) =>
+                            t.events.filter((e) => selectedIds.has(e.id)),
+                          ),
+                        ),
+                      };
+                      boardChange(patch);
                       setS((current) =>
                         current?.id === s.id ? { ...current, transactions } : current,
                       );
                       const index = eventList({
                         ...s,
                         transactions,
-                        view: { ...s.view, marketEvents },
+                        view: { ...s.view, ...patch },
                       }).findIndex((e) => e.id === event.id);
                       setPlaying(false);
                       if (index >= 0) {
@@ -2674,19 +2910,7 @@ export function App() {
                         setRevealMovement({ id: event.id });
                       }
                     }}
-                    onPayment={(event) => {
-                      const index = events.findIndex((item) => item.id === event.id);
-                      setPlaying(false);
-                      if (index >= 0) {
-                        setStep(index);
-                        setProgress(1);
-                        setRevealMovement({ id: event.id });
-                      } else
-                        setMessage(
-                          'This payment is outside the current map filters. Its evidence is open in the inspector.',
-                        );
-                      setSelection(event.id);
-                    }}
+                    onReveal={revealTransfer}
                     onLoadPayments={
                       readonly
                         ? undefined
@@ -2724,10 +2948,7 @@ export function App() {
                     historyControls={historyControls}
                     onRoot={chooseRoot}
                     onClose={() => setSelection('')}
-                    onHide={(id) => {
-                      setView({ hidden: [...s.view.hidden, id] });
-                      setSelection('');
-                    }}
+                    onHide={hideAccount}
                     stopReason={
                       jobs.find((j) => j.kind === 'trace' && j.progress?.boundaries?.[selection])
                         ?.progress.boundaries[selection]
@@ -2737,14 +2958,12 @@ export function App() {
                       const hidden = s.transactions
                         .filter((t) => t.signature !== signature)
                         .map((t) => t.signature);
-                      setView({ hiddenTransactions: hidden });
+                      boardChange({ hiddenTransactions: hidden });
                       setSelection('');
                     }}
-                    onFunding={(address) =>
-                      void run(async () => {
-                        setS(await post('/traces/' + s.id + '/funding', { address }));
-                      })
-                    }
+                    onFunding={(address) => updateSourceEvidence(address)}
+                    sourceSearch={sourceSearch}
+                    onAddSource={(anchor, credit) => updateSourceEvidence({ anchor, credit })}
                     readonly={readonly}
                   />
                 )}
@@ -2775,13 +2994,13 @@ export function App() {
               });
               setS(next);
               history.replaceState({}, '', `/?trace=${next.id}`);
-              const nonce = standaloneNonce(next);
-              setSelection(nonce?.signature ?? '');
+              const activity = standaloneActivity(next);
+              setSelection(activity?.signature ?? '');
               setDirty(false);
               setPlaying(false);
               setStep(initialEvidenceStep(next));
               setProgress(1);
-              setModal(next.rootEventId || next.view.walletAddress || nonce ? '' : 'origin');
+              setModal(next.rootEventId || next.view.walletAddress || activity ? '' : 'origin');
             });
           e.target.value = '';
         }}
@@ -2795,7 +3014,7 @@ export function App() {
                 highlights: 'Map highlights',
                 connections: 'Find connection',
                 period: 'Open wallet activity by date',
-                curate: 'Transactions hidden from this view',
+                curate: 'Hidden on this map',
                 sourceHistory: 'Attribution sources and evidence',
                 wallet: 'Wallet transactions',
                 origin: 'Choose an origin',
@@ -2902,12 +3121,14 @@ export function App() {
                         : hadFullContext
                           ? [s.rootEventId!]
                           : eventList(s).map((e) => e.id);
+                  const selectedIds = new Set(ids);
                   const view = {
                     focusEvents: [...new Set([...keep, ...ids])],
                     connectionPath: ids,
                     showFocusContext: !fresh && (!!s.view.showFocusContext || hadFullContext),
-                    hiddenTransactions: (s.view.hiddenTransactions ?? []).filter(
-                      (sig) => !ids.some((id) => id.startsWith(sig + ':')),
+                    ...revealPatch(
+                      s.view,
+                      s.transactions.flatMap((t) => t.events.filter((e) => selectedIds.has(e.id))),
                     ),
                   };
                   boardChange(view);
@@ -2969,12 +3190,7 @@ export function App() {
               s={s}
               busy={busy}
               readonly={readonly}
-              lookup={(address) =>
-                void run(async () => {
-                  await save();
-                  setS(await post('/traces/' + s.id + '/funding', { address }));
-                })
-              }
+              lookup={(address) => updateSourceEvidence(address)}
               configure={(comparisonInputs) => setView({ comparisonInputs })}
               focus={(rows) => {
                 setView({ focusEvents: [...new Set(rows.map((e) => e.id))] });
@@ -3000,11 +3216,7 @@ export function App() {
             <Outcome
               s={s}
               inspect={(e) => {
-                const i = events.findIndex((x) => x.id === e.id);
-                if (i >= 0) setStep(i);
-                else if (allGraphEvents(s).some((x) => x.id === e.id))
-                  setView({ focusEvents: [e.id] });
-                setSelection(e.id);
+                revealTransfer(e);
                 setModal('');
               }}
             />
@@ -3046,28 +3258,7 @@ export function App() {
             </>
           )}
           {modal === 'curate' && s && (
-            <>
-              <p>Hidden transactions stay in the evidence and attribution calculations.</p>
-              {!readonly && (
-                <button onClick={() => setView({ hiddenTransactions: [] })}>Restore all</button>
-              )}
-              {s.view.hiddenTransactions?.map((sig) => (
-                <div className="action-row" key={sig}>
-                  <span title={sig}>{short(sig, 12)}</span>
-                  {!readonly && (
-                    <button
-                      onClick={() =>
-                        setView({
-                          hiddenTransactions: s.view.hiddenTransactions?.filter((v) => v !== sig),
-                        })
-                      }
-                    >
-                      Restore
-                    </button>
-                  )}
-                </div>
-              ))}
-            </>
+            <HiddenItems snapshot={s} restore={readonly ? undefined : restoreHidden} />
           )}
           {modal === 'sourceHistory' && s && (
             <>
@@ -3134,7 +3325,7 @@ export function App() {
                   <button
                     disabled={busy || !picked.length}
                     onClick={() => {
-                      setView({
+                      boardChange({
                         hiddenTransactions: [
                           ...new Set([...(s.view.hiddenTransactions ?? []), ...picked]),
                         ],
@@ -3148,7 +3339,7 @@ export function App() {
                   <button
                     disabled={busy || !picked.length}
                     onClick={() => {
-                      setView({
+                      boardChange({
                         hiddenTransactions: s.transactions
                           .filter((tx) => !picked.includes(tx.signature))
                           .map((tx) => tx.signature),
@@ -3758,12 +3949,15 @@ export function App() {
                 {!!s.view.focusEvents?.length &&
                   ' Clear graph focus to apply these display filters.'}
               </p>
+              {hiddenCount > 0 && (
+                <button className="secondary full" onClick={() => setModal('curate')}>
+                  View hidden accounts and transactions ({hiddenCount})
+                </button>
+              )}
               <button
                 className="secondary full"
                 onClick={() =>
-                  setView({
-                    hidden: [],
-                    hiddenTransactions: [],
+                  (readonly ? setView : boardChange)({
                     positions: {},
                     dust: '0',
                     asset: '',
@@ -3775,7 +3969,7 @@ export function App() {
                   })
                 }
               >
-                Reset hidden accounts and layout
+                Reset display filters and layout
               </button>
             </div>
           )}
@@ -4064,54 +4258,87 @@ export function App() {
           )}
           {modal === 'notes' && s && (
             <>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void run(async () => {
-                    await save();
-                    const next = await post('/traces/' + s.id + '/comments', {
-                      text: comment,
-                      kind: noteType,
-                      eventId: s.transactions.some((t) => t.events.some((e) => e.id === selection))
-                        ? selection
-                        : (current?.id ?? null),
-                    });
-                    setS(next);
-                    setComment('');
-                  });
-                }}
-              >
-                <label>
-                  Evidence type
-                  <select value={noteType} onChange={(e) => setNoteType(e.target.value)}>
-                    {['Observation', 'Model estimate', 'Hypothesis'].map((k) => (
-                      <option key={k}>{k}</option>
-                    ))}
-                  </select>
-                </label>
-                <small>
-                  {selection && s.transactions.some((t) => t.events.some((e) => e.id === selection))
-                    ? 'Attached to selected transfer'
-                    : current
-                      ? 'Attached to current transfer'
-                      : 'Investigation-wide note'}
-                </small>
-                <label htmlFor="comment">Investigator note</label>
-                <textarea
-                  id="comment"
-                  value={comment}
-                  onChange={(e) => setComment(e.target.value)}
-                  maxLength={4000}
-                  placeholder="Record your interpretation and supporting evidence…"
-                />
-                <button className="primary full" disabled={busy || !comment.trim()}>
-                  Add note
+              {!readonly && (
+                <button
+                  className="primary full"
+                  disabled={activeJob?.kind === 'trace'}
+                  onClick={addMapNote}
+                >
+                  <SquarePen size={17} /> Add map note
                 </button>
-              </form>
+              )}
+              <p className="muted">
+                Map notes stay on the canvas. Drag a heading to move a note or use its lower right
+                corner to resize.
+              </p>
+              {!readonly && (
+                <details>
+                  <summary>Add a journal entry without placing it on the map</summary>
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void run(async () => {
+                        await save();
+                        const next = await post('/traces/' + s.id + '/comments', {
+                          text: comment,
+                          kind: noteType,
+                          eventId: s.transactions.some((t) =>
+                            t.events.some((e) => e.id === selection),
+                          )
+                            ? selection
+                            : (current?.id ?? null),
+                        });
+                        setS(next);
+                        setComment('');
+                      });
+                    }}
+                  >
+                    <label>
+                      Evidence type
+                      <select value={noteType} onChange={(e) => setNoteType(e.target.value)}>
+                        {['Observation', 'Model estimate', 'Hypothesis'].map((k) => (
+                          <option key={k}>{k}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <small>
+                      {selection &&
+                      s.transactions.some((t) => t.events.some((e) => e.id === selection))
+                        ? 'Attached to selected transfer'
+                        : current
+                          ? 'Attached to current transfer'
+                          : 'Investigation-wide note'}
+                    </small>
+                    <label htmlFor="comment">Investigator note</label>
+                    <textarea
+                      id="comment"
+                      value={comment}
+                      onChange={(e) => setComment(e.target.value)}
+                      maxLength={4000}
+                      placeholder="Record your interpretation and supporting evidence…"
+                    />
+                    <button className="primary full" disabled={busy || !comment.trim()}>
+                      Save journal entry
+                    </button>
+                  </form>
+                </details>
+              )}
               {(s.view.canvasNotes ?? []).map((n) => (
-                <div className="comment" key={n.id}>
-                  <strong>{n.kind} · on canvas</strong>
+                <div
+                  className="comment note-index-card"
+                  style={{ borderLeftColor: stripe[noteColor(n)] }}
+                  key={n.id}
+                >
+                  <strong>{n.kind} &middot; on canvas</strong>
                   <p>{n.text}</p>
+                  <button
+                    onClick={() => {
+                      setModal('');
+                      noteTools.current?.show(n);
+                    }}
+                  >
+                    Show on map
+                  </button>
                 </div>
               ))}
               {s.comments
@@ -4120,27 +4347,12 @@ export function App() {
                   <div className="comment" key={c.id}>
                     <strong>{c.kind ?? 'Investigator note'}</strong>
                     <p>{c.text}</p>
-                    {!readonly && !s.view.canvasNotes?.some((n) => n.commentId === c.id) && (
+                    {!readonly && (
                       <button
+                        disabled={activeJob?.kind === 'trace'}
                         onClick={() => {
-                          boardChange({
-                            canvasNotes: [
-                              ...(s.view.canvasNotes ?? []),
-                              {
-                                id: 'note:' + crypto.randomUUID(),
-                                text: c.text,
-                                commentId: c.id,
-                                anchor: c.eventId ?? undefined,
-                                kind: c.kind ?? 'Observation',
-                                x: 40,
-                                y: 40 + (s.view.canvasNotes?.length ?? 0) * 80,
-                                width: 240,
-                                height: 140,
-                              },
-                            ],
-                          });
-                          setEditing(true);
                           setModal('');
+                          noteTools.current?.place(c);
                         }}
                       >
                         Place on canvas
@@ -4159,60 +4371,62 @@ export function App() {
                     <small>{new Date(c.createdAt).toLocaleString()}</small>
                   </div>
                 ))}
-              <details>
-                <summary>Add an address label</summary>
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void run(async () => {
-                      setS(
-                        await post('/traces/' + s.id + '/labels', {
-                          address: expandAddress,
-                          label: labelName,
-                          category: labelCategory,
-                          source: labelSource,
-                        }),
-                      );
-                      setMessage('Source-backed label saved');
-                    });
-                  }}
-                >
-                  <label>
-                    Address
-                    <input
-                      value={expandAddress}
-                      onChange={(e) => setExpandAddress(e.target.value)}
-                    />
-                  </label>
-                  <label>
-                    Label
-                    <input value={labelName} onChange={(e) => setLabelName(e.target.value)} />
-                  </label>
-                  <label>
-                    Category
-                    <select
-                      value={labelCategory}
-                      onChange={(e) => setLabelCategory(e.target.value)}
-                    >
-                      {['wallet', 'cex', 'program', 'bridge', 'tip'].map((c) => (
-                        <option key={c}>{c}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <label>
-                    Source URL
-                    <input
-                      type="url"
-                      value={labelSource}
-                      onChange={(e) => setLabelSource(e.target.value)}
-                      required
-                    />
-                  </label>
-                  <button className="secondary full" disabled={busy}>
-                    Save label
-                  </button>
-                </form>
-              </details>
+              {!readonly && (
+                <details>
+                  <summary>Add an address label</summary>
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void run(async () => {
+                        setS(
+                          await post('/traces/' + s.id + '/labels', {
+                            address: expandAddress,
+                            label: labelName,
+                            category: labelCategory,
+                            source: labelSource,
+                          }),
+                        );
+                        setMessage('Source-backed label saved');
+                      });
+                    }}
+                  >
+                    <label>
+                      Address
+                      <input
+                        value={expandAddress}
+                        onChange={(e) => setExpandAddress(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      Label
+                      <input value={labelName} onChange={(e) => setLabelName(e.target.value)} />
+                    </label>
+                    <label>
+                      Category
+                      <select
+                        value={labelCategory}
+                        onChange={(e) => setLabelCategory(e.target.value)}
+                      >
+                        {['wallet', 'cex', 'program', 'bridge', 'tip'].map((c) => (
+                          <option key={c}>{c}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      Source URL
+                      <input
+                        type="url"
+                        value={labelSource}
+                        onChange={(e) => setLabelSource(e.target.value)}
+                        required
+                      />
+                    </label>
+                    <button className="secondary full" disabled={busy}>
+                      Save label
+                    </button>
+                  </form>
+                </details>
+              )}
             </>
           )}
           {modal === 'find' && s && (

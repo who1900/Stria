@@ -1,3 +1,4 @@
+import { noteColor, stripe } from './canvas-notes';
 import { missingMarketInstructions } from './market-map';
 import { addressWarnings, warningStatus } from '../../../packages/core/address-warnings';
 import {
@@ -696,18 +697,27 @@ export function paymentReport(
   const pins = snapshot.view.canvasNotes ?? [];
   const pinned = new Set(pins.map((n) => n.commentId).filter(Boolean));
   const notes = [
-    ...pins.map((n) => ({ anchor: n.anchor, kind: n.kind, text: n.text })),
+    ...pins.map((n) => ({
+      anchor: n.anchor,
+      kind: n.kind,
+      text: n.text,
+      color: stripe[noteColor(n)],
+    })),
     ...snapshot.comments
       .filter((n) => !pinned.has(n.id))
-      .map((n) => ({ anchor: n.eventId, kind: n.kind, text: n.text })),
+      .map((n) => ({ anchor: n.eventId, kind: n.kind, text: n.text, color: undefined })),
   ].filter((n) => !n.anchor || !pathAnchors || pathAnchors.has(n.anchor));
   if (notes.length) {
     const section = element(main, 'section');
     element(section, 'h2', 'Investigator notes');
     for (const note of notes) {
       const box = element(section, 'article');
+      if (note.color) {
+        box.style.borderLeft = '4px solid ' + note.color;
+        box.style.paddingLeft = '12px';
+      }
       element(box, 'strong', note.kind ?? 'Investigator note');
-      element(box, 'p', note.text);
+      element(box, 'p', note.text).style.whiteSpace = 'pre-wrap';
       const e = events.find((e) => e.id === note.anchor);
       if (e)
         element(box, 'a', e.signature + ' · instruction ' + e.path).href =

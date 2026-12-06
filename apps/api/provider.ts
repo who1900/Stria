@@ -67,7 +67,7 @@ export class Provider {
     }
     throw new Error('RPC temporarily unavailable');
   }
-  async transaction(signature: string): Promise<NormalizedTransaction> {
+  async transaction(signature: string, preserveExisting = false): Promise<NormalizedTransaction> {
     const cached = await db.query(
       'SELECT payload,source FROM raw_transactions WHERE signature=$1',
       [signature],
@@ -84,7 +84,7 @@ export class Provider {
       ]);
       if (!raw) throw new Error('Transaction unavailable at finalized commitment');
     }
-    if (raw.transactionIndex === undefined) {
+    if (raw.transactionIndex === undefined && !(preserveExisting && cached.rowCount)) {
       // Block signature order is needed for same-slot chronology; it is never guessed from time.
       const block = await this.rpc('getBlock', [
         raw.slot,
@@ -98,7 +98,7 @@ export class Provider {
       const index = block?.signatures?.indexOf(signature);
       if (index >= 0) raw.transactionIndex = index;
     }
-    await this.cache(raw, source);
+    if (!(preserveExisting && cached.rowCount)) await this.cache(raw, source, preserveExisting);
     const parsed = await this.parsed([signature]);
     const tx = normalize(raw, registry.programs, registry.tips, source, parsed.get(signature));
     await this.transferFees([tx]);
@@ -206,10 +206,13 @@ export class Provider {
     }
     return out;
   }
-  async cache(raw: any, source: string) {
+  async cache(raw: any, source: string, preserveExisting = false) {
     const sig = raw.transaction.signatures[0];
     await db.query(
-      'INSERT INTO raw_transactions(signature,payload,source) VALUES($1,$2,$3) ON CONFLICT(signature) DO UPDATE SET payload=EXCLUDED.payload,source=EXCLUDED.source',
+      'INSERT INTO raw_transactions(signature,payload,source) VALUES($1,$2,$3) ON CONFLICT(signature) ' +
+        (preserveExisting
+          ? 'DO NOTHING'
+          : 'DO UPDATE SET payload=EXCLUDED.payload,source=EXCLUDED.source'),
       [sig, JSON.stringify(raw), source],
     );
   }
@@ -223,6 +226,7 @@ export class Provider {
     sortOrder: 'asc' | 'desc' = 'asc',
     fromTime?: number,
     existing?: ReadonlyMap<string, NormalizedTransaction>,
+    exactAccount = false,
   ): Promise<{ transactions: NormalizedTransaction[]; coverage: Coverage }> {
     const transactions: NormalizedTransaction[] = [];
     let next: string | undefined,
@@ -247,7 +251,7 @@ export class Provider {
             ...(toTime
               ? { blockTime: { ...(fromTime !== undefined ? { gte: fromTime } : {}), lte: toTime } }
               : {}),
-            tokenAccounts: 'all',
+            tokenAccounts: exactAccount ? 'none' : 'all',
           },
           ...(cursor ? { paginationToken: cursor } : {}),
         },
@@ -275,7 +279,7 @@ export class Provider {
           transactions.push(saved);
           continue;
         }
-        await this.cache(raw, 'Helius address history');
+        await this.cache(raw, 'Helius address history', exactAccount);
         transactions.push(
           normalize(
             raw,
@@ -288,11 +292,13 @@ export class Provider {
       }
       await this.transferFees(transactions.filter((t) => !existing?.has(t.signature)));
       next = response.paginationToken ?? undefined;
-      complete = !next && fromSlot >= firstOwnerHistorySlot;
+      complete = !next && (exactAccount || fromSlot >= firstOwnerHistorySlot);
       reason = next
         ? 'More history pages remain'
         : complete
-          ? 'Complete provider response for declared owner-aware interval'
+          ? exactAccount
+            ? 'Provider returned the last exact account page'
+            : 'Complete provider response for declared owner-aware interval'
           : 'Early owner metadata unavailable';
     } else {
       const signatures = await this.rpc('getSignaturesForAddress', [
@@ -306,7 +312,7 @@ export class Provider {
           (!toTime || !item.blockTime || item.blockTime <= toTime)
         )
           transactions.push(
-            existing?.get(item.signature) ?? (await this.transaction(item.signature)),
+            existing?.get(item.signature) ?? (await this.transaction(item.signature, exactAccount)),
           );
       }
       next =

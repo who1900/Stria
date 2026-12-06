@@ -153,6 +153,7 @@ export interface NormalizedTransaction {
   movementDecoderVersion?: number;
   initializedMints?: string[];
   instructionPrograms?: string[];
+  programMessage?: string;
   evidenceId?: string;
   signature: string;
   slot: number;
@@ -223,7 +224,9 @@ export interface Group {
   signatures: string[];
   reasons: string[];
 }
+export const noteColors = ['Gold', 'Blue', 'Mint', 'Violet', 'Rose'] as const;
 export interface CanvasNote {
+  color?: (typeof noteColors)[number];
   id: string;
   text: string;
   x: number;
@@ -250,6 +253,7 @@ export interface ViewSettings {
   focusEvents?: string[];
   /** Explicitly opened swap routes layered onto a filtered investigation. */
   marketEvents?: string[];
+  pinnedEvents?: string[];
   connectionPath?: string[];
   comparisonInputs?: string[];
   showContext?: boolean;
@@ -310,6 +314,7 @@ export interface Snapshot {
     address: string;
     event: Event | null;
     scanned: number;
+    cursor?: string;
     complete: boolean;
     source: string;
   }[];

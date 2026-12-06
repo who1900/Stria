@@ -24,7 +24,7 @@ export function OpeningCase({
         <h1>{preview?.title || 'Opening investigation…'}</h1>
         {back && (
           <button className="link" onClick={back}>
-            Return to open map
+            Back to Stria
           </button>
         )}
       </header>

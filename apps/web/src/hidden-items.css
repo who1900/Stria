@@ -1,0 +1,60 @@
+.workspace-bar .hidden-trigger {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 5px;
+  min-height: 44px;
+  padding: 0 6px;
+  font-size: 13px;
+  color: var(--accent);
+}
+
+.hidden-items {
+  display: grid;
+  gap: 10px;
+}
+
+.hidden-items > p {
+  margin: 0;
+}
+
+.hidden-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.hidden-item code {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.hidden-item button {
+  flex-shrink: 0;
+  min-height: 44px;
+}
+
+.toast .undo-hide {
+  color: var(--accent);
+  font-weight: 600;
+  min-height: 36px;
+  align-items: center;
+}
+
+@media (max-width: 480px) {
+  .workspace-bar .hidden-trigger {
+    padding: 0;
+    gap: 4px;
+  }
+
+  .hidden-trigger svg,
+  [aria-keyshortcuts='Delete'] kbd {
+    display: none;
+  }
+}

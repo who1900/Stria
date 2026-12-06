@@ -1,6 +1,7 @@
 import { ChevronLeft, ChevronRight, Map as MapIcon, MessageSquare, Scan } from 'lucide-react';
 import './graph-reading.css';
-import { standaloneNonce } from './NoncePanel';
+import { allowedOnMap, endpoints as eventAccounts } from './map-visibility';
+import { standaloneActivity, TransactionActivity } from './TransactionActivity';
 import { MapGlyph } from './MapGlyph';
 import {
   isQuietRoute,
@@ -15,7 +16,8 @@ import { PathAmounts } from './PathAmounts';
 import { CompactSlot } from './CompactSlot';
 import { createPortal, flushSync } from 'react-dom';
 import { printBoard } from './print-board';
-import { CanvasNoteNode, NoteForm } from './BoardNote';
+import { CanvasNoteNode, NoteForm, type NoteTools } from './BoardNote';
+import { placeNote, noteColor, stripe } from './canvas-notes';
 import type { CanvasNote, ViewSettings } from '../../../packages/core/types';
 import { swapAccounts, swapLegs } from './swap-legs';
 import { poolMap, venueName } from './market-map';
@@ -39,6 +41,8 @@ import {
 } from '../../../packages/core/incidents';
 import {
   useLayoutEffect,
+  useImperativeHandle,
+  type Ref,
   type MouseEvent as ReactMouseEvent,
   type CSSProperties,
   memo,
@@ -556,11 +560,13 @@ function ReadableCaptions() {
   return <span hidden ref={marker} />;
 }
 export function allGraphEvents(s: Snapshot) {
+  const pinned = new Set(s.view.pinnedEvents);
   return ordered(s.transactions)
     .flatMap((t) => t.events)
     .filter(
       (e) =>
         (s.view.showFees && e.kind === 'fee') ||
+        ((e.kind === 'close' || e.kind === 'rent') && pinned.has(e.id)) ||
         ['transfer', 'tip', 'mint', 'burn', 'wrap', 'unwrap'].includes(e.kind),
     );
 }
@@ -658,24 +664,22 @@ export function eventList(s: Snapshot) {
     const all = allGraphEvents(s);
     if (s.view.showFocusContext) {
       const extras = screenEvents(all, s.view).visible;
-      const hiddenAccounts = new Set(s.view.hidden);
-      for (const e of extras) {
-        if (
-          ![e.source, e.target, e.sourceOwner, e.targetOwner].some(
-            (a) => a && hiddenAccounts.has(a),
-          )
-        )
-          ids.add(e.id);
-      }
+      for (const e of extras) ids.add(e.id);
     }
     filtered = all.filter((e) => ids.has(e.id));
   } else filtered = screenEvents(contextEvents(s), s.view).visible;
-  if (s.view.marketEvents?.length) {
-    const included = new Set([...s.view.marketEvents, ...filtered.map((e) => e.id)]);
+  if (s.view.marketEvents?.length || s.view.pinnedEvents?.length) {
+    const included = new Set([
+      ...(s.view.marketEvents ?? []),
+      ...(s.view.pinnedEvents ?? []),
+      ...filtered.map((e) => e.id),
+    ]);
     filtered = allGraphEvents(s).filter((e) => included.has(e.id));
   }
-  const hidden = new Set(s.view.hiddenTransactions);
-  const events = hidden.size ? filtered.filter((e) => !hidden.has(e.signature)) : filtered;
+  const events =
+    s.view.hidden.length || s.view.hiddenTransactions?.length
+      ? filtered.filter(allowedOnMap(s.view))
+      : filtered;
   replayEvents.set(s, events);
   return events;
 }
@@ -726,10 +730,13 @@ function Canvas({
   onExpand,
   onPosition,
   onHideTransaction,
+  onHideAccount,
+  inspected,
   editing = false,
   change,
   findLinks,
   openNotes,
+  noteTools,
   undo,
   readonly,
   follow,
@@ -742,6 +749,7 @@ function Canvas({
   change?: (patch: Partial<ViewSettings>) => void;
   findLinks?: (addresses: string[]) => void;
   openNotes?: () => void;
+  noteTools?: Ref<NoteTools>;
   undo?: () => void;
   snapshot: Snapshot;
   step: number;
@@ -752,6 +760,8 @@ function Canvas({
   onPreviewMovement?: (event: Event | null) => void;
   onExpand: (address: string) => void;
   onHideTransaction?: (signature: string) => void;
+  onHideAccount?: (address: string) => void;
+  inspected?: string;
   onPosition: (id: string, x: number, y: number) => void;
   readonly: boolean;
   follow: boolean;
@@ -770,52 +780,69 @@ function Canvas({
   const groups = snapshot.view.manualGroups ?? [],
     notes = snapshot.view.canvasNotes ?? [];
   const openGroup = groups.find((g) => g.id === inside);
+  const [locateNote, setLocateNote] = useState<CanvasNote | null>(null);
+  const showNote = (n: CanvasNote) => {
+    onManual();
+    if (compact) onSelect('');
+    chooseRoute(null);
+    setNodeMenu('');
+    setShowNotes(true);
+    setLocateNote(n);
+  };
   const updateNote = (n: CanvasNote) => {
-    change?.({ canvasNotes: [...notes.filter((old) => old.id !== n.id), n] });
+    if (readonly || !change) return;
+    const found = notes.some((old) => old.id === n.id);
+    change({
+      canvasNotes: found ? notes.map((old) => (old.id === n.id ? n : old)) : [...notes, n],
+    });
     setNote(null);
   };
   const coordinate = (x: number, y: number) => rf.screenToFlowPosition({ x, y });
-  function composeNote(anchor?: string, pos?: { x: number; y: number }) {
-    const box = document.querySelector('.canvas-area')?.getBoundingClientRect();
-    let position =
-      pos ??
-      coordinate(
-        (box?.left ?? 0) + (box?.width ?? 600) * 0.55,
-        (box?.top ?? 0) + (box?.height ?? 400) * 0.4,
-      );
-    if (!pos && box) {
-      const occupied = rf
-        .getNodes()
-        .map((n) => ({ ...n.position, w: n.measured?.width ?? 156, h: n.measured?.height ?? 95 }));
-      const min = coordinate(box.left + 22, box.top + 60),
-        max = coordinate(box.right - 16, box.bottom - 48);
-      const candidates = [position];
-      for (let y = min.y; y + 130 <= max.y; y += 75)
-        for (let x = min.x; x + 230 <= max.x; x += 120) candidates.push({ x, y });
-      candidates.sort(
-        (a, b) =>
-          Math.hypot(a.x - position.x, a.y - position.y) -
-          Math.hypot(b.x - position.x, b.y - position.y),
-      );
-      position =
-        candidates.find((p) =>
-          occupied.every(
-            (n) =>
-              p.x + 245 < n.x || p.y + 145 < n.y || n.x + n.w + 15 < p.x || n.y + n.h + 15 < p.y,
-          ),
-        ) ?? position;
-    }
-    setNote({
+  function newNote(anchor?: string, pos?: { x: number; y: number }): CanvasNote {
+    const box = document.querySelector('.canvas-area .react-flow')!.getBoundingClientRect();
+    const min = coordinate(box.left + 64, box.top + 52);
+    const max = coordinate(box.right - 14, box.bottom - 55);
+    const occupied = [
+      ...notes,
+      ...nodes.map((n) => ({
+        ...n.position,
+        width: n.measured?.width ?? 156,
+        height: n.measured?.height ?? 95,
+      })),
+    ];
+    const target = anchor && anchorPoint(anchor);
+    return {
       id: 'note:' + crypto.randomUUID(),
       text: '',
-      ...position,
-      width: 230,
-      height: 130,
+      ...placeNote(
+        { ...min, width: max.x - min.x, height: max.y - min.y },
+        occupied,
+        target ? { x: target.x + 30, y: target.y + 80 } : undefined,
+      ),
+      ...pos,
       kind: 'Observation',
       anchor,
-    });
+    };
+  }
+  function composeNote(anchor?: string, pos?: { x: number; y: number }) {
+    if (readonly || !change) return;
+    setNote(newNote(anchor, pos));
     setNodeMenu('');
   }
+  useImperativeHandle(noteTools, () => ({
+    add: composeNote,
+    show: showNote,
+    place: (c) => {
+      const n = {
+        ...newNote(c.eventId ?? undefined),
+        commentId: c.id,
+        text: c.text,
+        kind: c.kind ?? 'Observation',
+      };
+      updateNote(n);
+      showNote(n);
+    },
+  }));
   const events = eventList(snapshot),
     active = events[Math.min(step, events.length - 1)];
   const signals = useMemo(() => mapSignals(snapshot), [snapshot]);
@@ -871,7 +898,7 @@ function Canvas({
   const [overview, setOverview] = useState(false);
   const [contextPage, setContextPage] = useState(0);
   const [printingFullMap, setPrintingFullMap] = useState(false);
-  const [showNotes, setShowNotes] = useState(false);
+  const [showNotes, setShowNotes] = useState(true);
   const [expansion, setExpansion] = useState<{ event: string; counts: Record<string, number> }>({
     event: '',
     counts: {},
@@ -1016,7 +1043,12 @@ function Canvas({
     );
     const internalGroups = new Set<string>();
     const market = new Set(snapshot.view.marketEvents);
-    const pinned = new Set([...(snapshot.view.focusEvents ?? []), ...market, ...pathSteps.keys()]);
+    const pinned = new Set([
+      ...(snapshot.view.focusEvents ?? []),
+      ...market,
+      ...(snapshot.view.pinnedEvents ?? []),
+      ...pathSteps.keys(),
+    ]);
     const addEdge = (e: Event, source: string, target: string, label?: string) => {
       if (openGroup) {
         if (!openGroup.members.includes(source) || !openGroup.members.includes(target)) return;
@@ -1024,23 +1056,20 @@ function Canvas({
         source = groups.find((g) => g.members.includes(source))?.id ?? source;
         target = groups.find((g) => g.members.includes(target))?.id ?? target;
       }
-      if (
-        !pinned.has(e.id) &&
-        (snapshot.view.hidden.includes(source) || snapshot.view.hidden.includes(target))
-      )
-        return;
-      if (source !== target || pathSteps.has(e.id) || groups.some((g) => g.id === source))
+      // Owner grouping can fold both token accounts into one wallet. A requested
+      // movement still needs a target for the camera and a visible amount.
+      const internal = source === target && (pathSteps.has(e.id) || revealMovement?.id === e.id);
+      if (source !== target || internal || groups.some((g) => g.id === source))
         endpoints.set(e.id, { source, target });
-      if (source === target && pathSteps.has(e.id)) {
+      if (internal) {
         addNode(source);
         const data = map.get(source).data;
+        const prefix = pathSteps.has(e.id)
+          ? 'Path ' + pathSteps.get(e.id) + '/' + pathSteps.size + ' · '
+          : '';
         const label =
-          'Path ' +
-          pathSteps.get(e.id) +
-          '/' +
-          pathSteps.size +
-          ' · ' +
-          (groups.some((g) => g.id === source) ? 'inside group' : e.kind);
+          prefix +
+          (groups.some((g) => g.id === source) ? 'inside group' : e.kind + ' within account');
         data.internalSteps = [
           ...(data.internalSteps ?? []),
           {
@@ -1083,7 +1112,9 @@ function Canvas({
         },
       });
     };
-    if (openGroup) for (const member of openGroup.members) addNode(member);
+    if (openGroup)
+      for (const member of openGroup.members)
+        if (!snapshot.view.hidden.includes(member)) addNode(member);
     if ((snapshot.view.collapseSwaps || market.size) && !openGroup) {
       const inspected = snapshot.coverage.some((c) => c.afterOutput);
       const visible = new Set(eventById.keys());
@@ -1211,6 +1242,7 @@ function Canvas({
     snapshot.groups,
     snapshot.rootEventId,
     snapshot.view,
+    revealMovement?.id,
     inside,
     events,
     readonly,
@@ -1638,6 +1670,7 @@ function Canvas({
     const pins = new Set([
       ...(snapshot.view.focusEvents ?? []),
       ...(snapshot.view.marketEvents ?? []),
+      ...(snapshot.view.pinnedEvents ?? []),
     ]);
     return new Map(
       [...projection.routes].map(([key, group]) => {
@@ -1952,26 +1985,60 @@ function Canvas({
     focus,
     overview,
   ]);
+  // Frame after the graph has measured the new note and closed the transfer popover.
+  useEffect(() => {
+    if (!locateNote || !rf.viewportInitialized || !initialized || !frameWidth || !frameHeight)
+      return;
+    const n = locateNote;
+    const handle = requestAnimationFrame(() => {
+      const v = rf.getViewport();
+      const zoom = Math.max(
+        0.15,
+        Math.min(Math.max(1, v.zoom), (frameWidth - 88) / n.width, (frameHeight - 110) / n.height),
+      );
+      const x = v.x + n.x * v.zoom,
+        y = v.y + n.y * v.zoom;
+      if (
+        Math.abs(zoom - v.zoom) > 0.01 ||
+        x < 60 ||
+        y < 46 ||
+        x + n.width * v.zoom > frameWidth - 12 ||
+        y + n.height * v.zoom > frameHeight - 55
+      )
+        void rf.setCenter(n.x + n.width / 2 - 24 / zoom, n.y + n.height / 2, { zoom, duration: 0 });
+      setLocateNote(null);
+    });
+    return () => cancelAnimationFrame(handle);
+  }, [locateNote, initialized, rf, frameWidth, frameHeight]);
   const visibleNotes = !onNavigate || editing || showNotes ? notes : [];
   const noteNodes: Node[] = visibleNotes.map((n) => ({
     id: n.id,
     type: 'note',
+    draggable: !readonly && !!change,
+    dragHandle: '.note-grip',
+    selectable: false,
     position: drag[n.id] ?? { x: n.x, y: n.y },
     measured: { width: n.width, height: n.height },
     style: { width: n.width, height: n.height },
     data: {
       note: n,
-      editable: editing,
       edit: () => setNote(n),
-      resize: editing
-        ? (width: number, height: number) => updateNote({ ...n, width, height })
-        : undefined,
+      update: !readonly && change ? updateNote : undefined,
     },
   }));
   const nodePoint = (id: string) => {
     const n = nodes.find((n) => n.id === id);
     return n ? { x: n.position.x + 78, y: n.position.y + 24 } : null;
   };
+  const anchorPoint = (id: string) => {
+    const ends = topology.endpoints.get(id);
+    if (!ends) return nodePoint(id);
+    const a = nodePoint(ends.source),
+      b = nodePoint(ends.target);
+    return a && b ? { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } : null;
+  };
+  const noteAnchor = note?.anchor ?? (!note?.commentId ? active?.id : undefined);
+  const anchoredEvent = note && noteAnchor && events.find((e) => e.id === noteAnchor);
   const selectedSummary =
     selectedRoute && routeSummaries.get(selectedRoute.source + '>' + selectedRoute.target);
   const selectedIndex =
@@ -1996,7 +2063,6 @@ function Canvas({
     chooseRoute(null);
     setNodeMenu('');
     setOverview(false);
-    setShowNotes(false);
     onNavigate?.(index);
   };
   const fitMap = () => {
@@ -2035,9 +2101,59 @@ function Canvas({
       }),
     );
   };
-  const nonceRecord = standaloneNonce(snapshot);
+  // Only the inspected, visible account owns Delete. Editors, overlays and group selections
+  // keep their native keyboard behavior.
+  useEffect(() => {
+    if (
+      !inspected ||
+      !onHideAccount ||
+      readonly ||
+      note ||
+      nodeMenu ||
+      menu ||
+      selectedRoute ||
+      picks.length ||
+      !nodes.some((n) => n.id === inspected)
+    )
+      return;
+    const hide = (e: KeyboardEvent) => {
+      if (
+        e.key !== 'Delete' ||
+        e.defaultPrevented ||
+        e.repeat ||
+        e.isComposing ||
+        e.altKey ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.shiftKey ||
+        (e.target instanceof Element &&
+          e.target.closest(
+            'input, textarea, select, button, a, [contenteditable], [role="textbox"], [role="dialog"], .react-flow__node-note',
+          )) ||
+        !events.some((event) => eventAccounts(event).includes(inspected))
+      )
+        return;
+      e.preventDefault();
+      onHideAccount(inspected);
+    };
+    window.addEventListener('keydown', hide);
+    return () => window.removeEventListener('keydown', hide);
+  }, [
+    inspected,
+    onHideAccount,
+    readonly,
+    note,
+    nodeMenu,
+    menu,
+    selectedRoute,
+    picks,
+    nodes,
+    events,
+  ]);
+  const activityRecord = standaloneActivity(snapshot);
   return (
     <ReactFlow
+      deleteKeyCode={null}
       nodes={[...nodes.map((n) => ({ ...n, selected: picks.includes(n.id) })), ...noteNodes]}
       edges={edges}
       nodeTypes={nodeTypes}
@@ -2078,10 +2194,12 @@ function Canvas({
       onNodeContextMenu={(e, n) => {
         if (!readonly) {
           e.preventDefault();
-          setNodeMenu(n.id);
+          if (n.type === 'note') setNote(notes.find((item) => item.id === n.id) ?? null);
+          else setNodeMenu(n.id);
         }
       }}
       onNodeDoubleClick={(_, n) => {
+        if (n.type === 'note' && !readonly) setNote(notes.find((item) => item.id === n.id) ?? null);
         if (groups.some((g) => g.id === n.id)) {
           enter(n.id);
           setNodeMenu('');
@@ -2151,19 +2269,18 @@ function Canvas({
       <ViewportPortal>
         {visibleNotes.map((n) => {
           if (!n.anchor) return null;
-          let target = nodePoint(n.anchor);
-          if (!target) {
-            const edge = projection.edges.find((e) => (e.data?.event as Event)?.id === n.anchor);
-            if (edge) {
-              const a = nodePoint(edge.source),
-                b = nodePoint(edge.target);
-              if (a && b) target = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-            }
-          }
+          const target = anchorPoint(n.anchor);
+          const position = drag[n.id] ?? n;
           return (
             target && (
               <svg key={n.id} className="note-leader">
-                <line x1={n.x + 12} y1={n.y + 12} x2={target.x} y2={target.y} />
+                <line
+                  style={{ stroke: stripe[noteColor(n)] }}
+                  x1={position.x + 12}
+                  y1={position.y + 12}
+                  x2={target.x}
+                  y2={target.y}
+                />
               </svg>
             )
           );
@@ -2246,11 +2363,13 @@ function Canvas({
                     title={showNotes ? 'Hide notes on map' : 'Show notes on map'}
                     aria-pressed={showNotes}
                     onClick={() => {
-                      if (!showNotes && hasReader) setOverview(true);
+                      if (!showNotes && notes.length === 1) showNote(notes[0]);
                       setShowNotes(!showNotes);
                     }}
                   >
-                    <MessageSquare /> {notes.length}
+                    <MessageSquare />{' '}
+                    {(!compact || !hasReader) && (showNotes ? 'Hide notes' : 'Show notes')}{' '}
+                    {notes.length}
                   </button>
                 )}
               </div>
@@ -2365,7 +2484,21 @@ function Canvas({
                 )}
               </>
             ) : (
-              <button onClick={() => composeNote(nodeMenu)}>Attach note</button>
+              <>
+                <button onClick={() => composeNote(nodeMenu)}>Attach note</button>
+                {!readonly &&
+                  onHideAccount &&
+                  events.some((e) => eventAccounts(e).includes(nodeMenu)) && (
+                    <button
+                      onClick={() => {
+                        onHideAccount(nodeMenu);
+                        setNodeMenu('');
+                      }}
+                    >
+                      Hide account
+                    </button>
+                  )}
+              </>
             )}
             <button onClick={() => setNodeMenu('')}>Close</button>
           </div>
@@ -2496,19 +2629,32 @@ function Canvas({
             </div>
           </>
         )}
-        {note && (
-          <NoteForm
-            key={note.id}
-            note={note}
-            close={() => setNote(null)}
-            save={updateNote}
-            remove={() => {
-              change?.({ canvasNotes: notes.filter((n) => n.id !== note.id) });
-              setNote(null);
-            }}
-          />
-        )}
       </CompactSlot>
+      {note && (
+        <NoteForm
+          key={note.id}
+          note={note}
+          attachment={
+            noteAnchor
+              ? {
+                  id: noteAnchor,
+                  label: anchoredEvent
+                    ? movementAmount(anchoredEvent) + ' · ' + short(anchoredEvent.signature)
+                    : short(noteAnchor),
+                }
+              : undefined
+          }
+          close={() => setNote(null)}
+          save={(n) => {
+            updateNote(n);
+            showNote(n);
+          }}
+          remove={() => {
+            change?.({ canvasNotes: notes.filter((n) => n.id !== note.id) });
+            setNote(null);
+          }}
+        />
+      )}
       <CompactSlot host={compactTools}>
         {!readonly && (
           <div className="board-print">
@@ -2642,17 +2788,14 @@ function Canvas({
         </Controls>
       )}
       {!nodes.length &&
-        (nonceRecord ? (
+        (activityRecord ? (
           <div className="graph-empty">
-            <p>{nonceRecord.failed ? 'Transaction failed' : 'Nonce account activity'}</p>
-            <span>
-              No transfer to trace. The transaction details include fees and nonce instructions.
-            </span>
+            <TransactionActivity tx={activityRecord} />
             <p>
               <button
                 className="secondary nodrag nopan"
                 style={{ pointerEvents: 'auto' }}
-                onClick={() => onSelect(nonceRecord.signature)}
+                onClick={() => onSelect(activityRecord.signature)}
               >
                 View transaction
               </button>

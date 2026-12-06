@@ -1,11 +1,6 @@
 import { useState } from 'react';
 import type { NonceCheck, NonceOperation } from '../../../packages/core/nonce';
-import {
-  formatAmount,
-  short,
-  type NormalizedTransaction,
-  type Snapshot,
-} from '../../../packages/core/types';
+import { formatAmount, short, type NormalizedTransaction } from '../../../packages/core/types';
 import { api } from './api';
 import './nonce.css';
 
@@ -21,11 +16,6 @@ export function nonceTitle(op: NonceOperation) {
   return op.kind === 'advance' && op.usage === 'candidate'
     ? 'Durable nonce check'
     : titles[op.kind];
-}
-
-export function standaloneNonce(s: Snapshot) {
-  const tx = s.transactions.length === 1 && !s.view.walletAddress ? s.transactions[0] : undefined;
-  return tx?.nonce?.length && !tx.events.some((e) => e.kind === 'transfer') ? tx : undefined;
 }
 
 function address(value: string) {

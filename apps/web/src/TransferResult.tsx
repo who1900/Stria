@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { priorCredits } from '../../../packages/core/asset-sources';
 import { api } from './api';
 import { PathAmounts } from './PathAmounts';
 import { resolveConnectionPath } from '../../../packages/core/path-attribution';
@@ -6,7 +7,6 @@ import type { StepPage } from '../../../packages/core/evidence-steps';
 import { directIncident, modelAllocations } from '../../../packages/core/incidents';
 import {
   formatAmount,
-  ordered,
   short,
   type Snapshot,
   type Event,
@@ -37,27 +37,14 @@ export function TransferResult({
   const differs = new Set(values?.map((v) => v.allocation?.amount)).size > 1;
   const context = useMemo(() => {
     if (!values) return;
-    const events = ordered(s.transactions).flatMap((tx) => tx.events);
-    const start = events.findIndex((e) => e.id === s.rootEventId);
-    if (start < 0) return;
-    const origin = events[start];
-    const receipt =
-      differs &&
-      events
-        .slice(
-          start + 1,
-          events.findIndex((e) => e.id === event.id),
-        )
-        .reverse()
-        .find(
-          (e) =>
-            e.kind === 'transfer' &&
-            e.asset.id === event.asset.id &&
-            e.target === event.source &&
-            e.source !== e.target,
-        );
-    return { origin, receipt };
-  }, [s, event.id, event.source, event.asset.id, differs, !!values]);
+    const origin = s.transactions
+      .find((t) => t.events.some((e) => e.id === s.rootEventId))
+      ?.events.find((e) => e.id === s.rootEventId);
+    if (!origin) return;
+    const credits =
+      differs && event.kind === 'transfer' ? priorCredits(event, s.transactions).credits : [];
+    return { origin, count: credits.length, receipt: credits[0] };
+  }, [s, event, differs, !!values]);
   if (!match && !values && !onPath) return null;
   const reasons = [...new Set(values?.map((v) => v.allocation?.reason).filter(Boolean))];
   const intervals = new Map<string, { model: Model; gap: HistoryInterval }>();
@@ -173,13 +160,14 @@ export function TransferResult({
               <p>
                 {!onPath && context?.receipt && (
                   <>
-                    Before this payment the sender also{' '}
+                    Loaded history shows {context.count.toLocaleString()} earlier{' '}
+                    {event.asset.symbol} {context.count === 1 ? 'credit' : 'credits'} to this
+                    account. {context.count === 1 ? 'Amount' : 'Most recent'}{' '}
                     <a
                       href={'https://solscan.io/tx/' + context.receipt.signature}
                       target="_blank"
                       rel="noreferrer"
                     >
-                      received{' '}
                       {formatAmount(
                         context.receipt.amount,
                         event.asset.decimals,

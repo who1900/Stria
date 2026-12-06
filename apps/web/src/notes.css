@@ -1,0 +1,191 @@
+.react-flow .paper-note {
+  position: relative;
+  padding: 0 12px 10px;
+  border-left-width: 4px;
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+  color: var(--text);
+  line-height: 1.45;
+  text-align: left;
+  print-color-adjust: exact;
+}
+.paper-top,
+.note-grip,
+.note-options,
+.note-options [role='group'],
+.note-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.paper-top {
+  color: var(--muted);
+  font-size: 12px;
+  min-height: 30px;
+  margin-right: -6px;
+}
+.note-grip {
+  flex: 1;
+  min-width: 0;
+  min-height: 30px;
+  line-height: 1.15;
+}
+.note-grip[tabindex] {
+  cursor: grab;
+  touch-action: none;
+}
+.note-grip[tabindex]:active {
+  cursor: grabbing;
+}
+.react-flow .paper-note button {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  width: 32px;
+  min-height: 30px;
+  height: 30px;
+}
+.react-flow .paper-note p {
+  margin: 0;
+  font-size: 14px;
+  user-select: text;
+  scrollbar-width: thin;
+}
+.note-size {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 26px;
+  height: 26px;
+  cursor: nwse-resize;
+  touch-action: none;
+}
+.note-size::after {
+  content: '';
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  width: 9px;
+  height: 9px;
+  background: linear-gradient(
+    135deg,
+    transparent 42%,
+    var(--subtle) 43% 52%,
+    transparent 53% 69%,
+    var(--subtle) 70% 79%,
+    transparent 80%
+  );
+}
+.note-grip:focus-visible,
+.note-size:focus-visible {
+  outline: 2px solid var(--accent);
+}
+dialog.note-editor {
+  width: 460px;
+  padding: clamp(16px, 4vw, 24px);
+}
+.note-editor form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+.note-editor form textarea {
+  margin: 0;
+  width: 100%;
+  min-height: 110px;
+  height: min(22dvh, 175px);
+  padding: 12px;
+  line-height: 1.5;
+  font: inherit;
+  border-left: 4px solid;
+  resize: vertical;
+}
+.note-editor form .note-attach {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.note-editor .note-attach input {
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  margin: 0;
+}
+.note-options,
+.note-actions {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.note-editor .note-options select {
+  width: auto;
+  flex: 1;
+  min-width: 155px;
+  margin: 0;
+}
+.note-options [role='group'] {
+  gap: 0;
+}
+.note-options button {
+  width: 38px;
+  height: 42px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+}
+.note-options button span {
+  width: 23px;
+  height: 23px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: #111;
+}
+.note-options button[aria-pressed='true'] span {
+  outline: 1px solid var(--text);
+  outline-offset: 3px;
+}
+.note-editor small {
+  color: var(--muted);
+  line-height: 1.5;
+}
+.note-editor .note-actions {
+  justify-content: flex-end;
+}
+.note-actions .link {
+  margin-right: auto;
+  color: var(--red);
+}
+.note-actions button {
+  padding: 0 10px;
+  min-height: 40px;
+}
+.note-index-card {
+  border-left: 4px solid;
+  padding-left: 14px;
+  overflow-wrap: anywhere;
+}
+.note-index-card p {
+  white-space: pre-wrap;
+}
+.note-index-card button {
+  min-height: 38px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--control);
+}
+@media (max-width: 500px) {
+  .note-editor .note-options select {
+    min-width: 100%;
+  }
+  .note-options [role='group'] {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .note-options button {
+    width: 44px;
+    height: 44px;
+  }
+}

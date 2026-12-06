@@ -42,6 +42,8 @@ import {
   ensurePoolSwaps as upgradeMarkets,
 } from './store.js';
 import { firstOwnerHistorySlot, Provider, registry } from './provider.js';
+import { earliestFunding } from './earliest-funding.js';
+import { priorCredits, type SourcePage } from '../../packages/core/asset-sources.js';
 import { linkedReceipts, marketRoutes } from '../../packages/core/market-route.js';
 import { historyAddress, marketFocus } from '../../packages/core/market-focus.js';
 import { boss, startQueue } from './queue.js';
@@ -53,6 +55,7 @@ import { modelAllocations } from '../../packages/core/incidents.js';
 import {
   walletWindowFor,
   calculationVersion,
+  noteColors,
   defaultTraceDepth,
   maxTraceDepth,
   defaults,
@@ -75,6 +78,7 @@ async function getTrace(...args: Parameters<typeof readTrace>) {
     s.rootEventId,
     ...(s.view.focusEvents ?? []),
     ...(s.view.marketEvents ?? []),
+    ...(s.view.pinnedEvents ?? []),
   ]);
   const visible =
     s.transactions.length === 1
@@ -150,6 +154,7 @@ const viewSchema = z.object({
         width: z.number().min(140).max(1200),
         height: z.number().min(70).max(1400),
         anchor: z.string().max(300).optional(),
+        color: z.enum(noteColors).optional(),
         kind: z.enum(['Observation', 'Model estimate', 'Hypothesis']),
         commentId: z.string().max(100).optional(),
       }),
@@ -178,6 +183,7 @@ const viewSchema = z.object({
   contextEventIds: z.array(z.string().max(256)).max(100000).optional(),
   connectionPath: z.array(z.string().max(256)).max(20000).optional(),
   focusEvents: z.array(z.string().max(256)).max(20000).optional(),
+  pinnedEvents: z.array(z.string().max(256)).max(20000).optional(),
   marketEvents: z.array(z.string().max(256)).max(20000).optional(),
   comparisonInputs: z.array(z.string().max(256)).max(12).optional(),
   showContext: z.boolean().optional(),
@@ -1260,70 +1266,123 @@ app.post('/api/traces/:id/labels', async (req) => {
   return saveTrace(s);
 });
 app.post(
+  '/api/traces/:id/asset-sources',
+  { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } },
+  async (req) => {
+    const { eventId, revision, cursor, add } = z
+      .object({
+        eventId: z.string().min(1).max(256),
+        revision: z.number().int().positive(),
+        cursor: z.string().min(1).max(1024).optional(),
+        add: z
+          .object({
+            signature,
+            id: z.string().min(1).max(256),
+            amount: z.string().regex(/^\d+$/),
+            source: z.string().max(128),
+          })
+          .optional(),
+      })
+      .parse(req.body);
+    const s = await getTrace((req.params as { id: string }).id);
+    if (s.revision !== revision)
+      throw fail('Investigation changed. Reopen before tracing sources.', 409);
+    const tx = s.transactions.find((t) => !t.failed && t.events.some((e) => e.id === eventId));
+    const anchor = tx?.events.find((e) => e.id === eventId);
+    if (!anchor || !pubkey.safeParse(anchor.source).success)
+      throw fail('Select a movement with an on-chain source account.', 422);
+    const known = new Map(s.transactions.map((t) => [t.signature, t]));
+    const p = new Provider(64);
+    if (add) {
+      const candidate = known.get(add.signature) ?? (await p.transaction(add.signature, true));
+      if (!known.has(add.signature)) await ensurePoolSwaps([candidate]);
+      const credit = priorCredits(anchor, [candidate]).credits.find((e) => e.id === add.id);
+      if (
+        !credit ||
+        credit.signature !== add.signature ||
+        credit.amount !== add.amount ||
+        credit.source !== add.source
+      )
+        throw fail('This receipt could not be verified. Refresh the search before adding it.', 409);
+      if (known.has(add.signature)) return s;
+      s.transactions.push(candidate);
+      // Keep the chosen credit visible on a filtered map after reopening it.
+      const pins = new Set(s.view.pinnedEvents);
+      pins.add(credit.id);
+      if (pins.size > 20000) throw fail('Unpin some transfers before adding more.', 422);
+      s.view.pinnedEvents = [...pins];
+      s.prices.push(...(await p.priceEvidence([candidate])));
+      return saveTrace(s);
+    }
+    // Preview one page on the exact debited account. Only explicitly added transactions
+    // enter the journal. A sparse selection can never satisfy an attribution coverage gap.
+    const page = await p.history(
+      anchor.source,
+      0,
+      anchor.slot,
+      cursor ?? (config.helius ? undefined : anchor.signature),
+      undefined,
+      config.helius ? 100 : 15,
+      'desc',
+      undefined,
+      known,
+      true,
+    );
+    if (page.coverage.cursor && page.coverage.cursor === cursor)
+      throw fail('The history provider repeated a page. Retry the search.', 502);
+    return {
+      ...priorCredits(
+        anchor,
+        page.transactions.filter((t) => !known.has(t.signature)),
+      ),
+      scanned: page.transactions.length,
+      cursor: page.coverage.cursor,
+      provider: config.helius ? 'helius' : 'rpc',
+    } satisfies SourcePage;
+  },
+);
+app.post(
   '/api/traces/:id/funding',
   { config: { rateLimit: { max: 6, timeWindow: '1 minute' } } },
   async (req) => {
-    const { address } = z.object({ address: pubkey }).parse(req.body);
+    const { address, revision } = z
+      .object({
+        address: pubkey,
+        revision: z.number().int().positive().optional(),
+      })
+      .parse(req.body);
     if (!config.helius)
       throw fail(
         'Oldest-first funding lookup requires Helius; loaded funding remains available',
         422,
       );
     const p = new Provider(8);
-    let cursor: string | undefined,
-      event = null,
-      scanned = 0,
-      complete = false;
-    for (let page = 0; page < 3; page++) {
-      const r = await p.rpc('getTransactionsForAddress', [
-        address,
-        {
-          transactionDetails: 'full',
-          encoding: 'jsonParsed',
-          sortOrder: 'asc',
-          limit: 100,
-          commitment: 'finalized',
-          maxSupportedTransactionVersion: 1,
-          filters: { tokenAccounts: 'none' },
-          ...(cursor ? { paginationToken: cursor } : {}),
-        },
-      ]);
-      for (const raw of r.data ?? []) {
-        scanned++;
-        const tx = normalize(
-          raw,
-          registry.programs,
-          registry.tips,
-          'Helius oldest-first account history',
-        );
-        await p.cache(raw, 'Helius oldest-first account history');
-        event =
-          tx.events.find(
-            (e) =>
-              e.asset.mint === 'SOL' &&
-              e.target === address &&
-              ['transfer', 'rent'].includes(e.kind),
-          ) ?? null;
-        if (event) break;
-      }
-      cursor = r.paginationToken ?? undefined;
-      if (event || !cursor) {
-        complete = true;
-        break;
-      }
-    }
     const s = await getTrace((req.params as any).id);
-    s.funding = [
-      ...(s.funding ?? []).filter((f) => f.address !== address),
-      {
-        address,
-        event,
-        scanned,
-        complete,
-        source:
-          'Helius oldest-first native account history; earliest supported decoded funding, not ownership evidence',
-      },
-    ];
+    if (revision != null && s.revision !== revision)
+      throw fail('Investigation changed. Reopen before checking SOL funding.', 409);
+    const previous = s.funding?.find((f) => f.address === address);
+    if (previous?.complete && previous.event) return s;
+    const result = await earliestFunding(
+      address,
+      previous,
+      (cursor) =>
+        p.rpc('getTransactionsForAddress', [
+          address,
+          {
+            transactionDetails: 'full',
+            encoding: 'jsonParsed',
+            sortOrder: 'asc',
+            limit: 100,
+            commitment: 'finalized',
+            maxSupportedTransactionVersion: 1,
+            filters: { tokenAccounts: 'none' },
+            ...(cursor ? { paginationToken: cursor } : {}),
+          },
+        ]),
+      (raw) =>
+        normalize(raw, registry.programs, registry.tips, 'Helius oldest-first account history'),
+    );
+    s.funding = [...(s.funding ?? []).filter((f) => f.address !== address), result];
     return saveTrace(s);
   },
 );

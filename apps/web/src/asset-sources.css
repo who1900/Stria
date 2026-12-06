@@ -1,0 +1,35 @@
+.asset-sources {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  margin: 12px 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.asset-sources summary {
+  padding: 11px 14px;
+  cursor: pointer;
+  font-weight: 600;
+}
+.asset-sources .source-body,
+.asset-sources .source-credit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.asset-sources .source-body {
+  padding: 0 14px 14px;
+  gap: 10px;
+}
+.asset-sources .source-credit {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  gap: 4px;
+}
+.asset-sources small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.asset-sources .source-credit button {
+  margin-top: 4px;
+  justify-self: start;
+}

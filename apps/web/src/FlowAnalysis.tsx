@@ -367,7 +367,7 @@ export function FlowAnalysis({
                 )}
                 {!readonly && !scan?.complete && (
                   <button className="secondary" disabled={busy} onClick={() => lookup(address)}>
-                    Check oldest funding
+                    {scan?.cursor ? 'Continue SOL search' : 'Check oldest SOL funding'}
                   </button>
                 )}
               </section>
