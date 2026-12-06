@@ -154,3 +154,73 @@ dialog.token-market[open] {
     inset: -10px 0 -10px -10px;
   }
 }
+.execution-chart {
+  --ec-trade: #ff9857;
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+:root[data-theme='light'] .execution-chart {
+  --ec-trade: #ae4b0e;
+}
+.ec-heading,
+.execution-chart .ec-key {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ec-fill,
+.ec-key b {
+  color: var(--ec-trade);
+  font-weight: 650;
+}
+.ec-fill {
+  font-size: 17px;
+}
+.ec-key span:first-child {
+  color: var(--accent);
+}
+.ec-toggle {
+  display: flex;
+  gap: 2px;
+  background: var(--raised);
+  padding: 2px;
+  border-radius: 10px;
+}
+.ec-toggle button {
+  min-height: 34px;
+  padding: 0 12px;
+  font-size: 12px;
+  border: 0;
+  background: none;
+}
+.ec-toggle button[aria-pressed='true'] {
+  background: var(--surface);
+  box-shadow: 0 1px 4px #0002;
+}
+.ec-plot {
+  display: block;
+  width: 100%;
+  cursor: crosshair;
+  overflow: visible;
+}
+.ec-plot text {
+  fill: var(--muted);
+  font-size: 12px;
+}
+.ec-plot {
+  touch-action: pan-y;
+}
+.ec-plot:focus-visible {
+  outline: 2px solid var(--accent);
+  border-radius: 6px;
+}
+@media (pointer: coarse) {
+  .ec-toggle button {
+    min-height: 42px;
+  }
+}

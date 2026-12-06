@@ -1284,8 +1284,31 @@ export function MarketReplay({
                 <span>
                   <strong>{venueName(a)}</strong>
                   <small>
-                    <TokenIcon time={input.time} asset={input.asset} />
-                    {input.asset.symbol} → <TokenIcon time={output.time} asset={output.asset} />
+                    <TokenIcon
+                      fill={{
+                        input,
+                        output,
+                        signature: tx.signature,
+                        venue: venueName(a),
+                        stage: true,
+                        inferred: a.poolSwap.inferred,
+                      }}
+                      time={input.time}
+                      asset={input.asset}
+                    />
+                    {input.asset.symbol} →{' '}
+                    <TokenIcon
+                      fill={{
+                        input,
+                        output,
+                        signature: tx.signature,
+                        venue: venueName(a),
+                        stage: true,
+                        inferred: a.poolSwap.inferred,
+                      }}
+                      time={output.time}
+                      asset={output.asset}
+                    />
                     {output.asset.symbol}
                     {a.poolSwap.inferred ? ' · Inferred' : ''}
                   </small>

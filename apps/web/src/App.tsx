@@ -1,3 +1,4 @@
+import { TokenMarkets } from './TokenMarket';
 import { TokenIcon, TokenSource } from './TokenIcon';
 import type { ReverseOptions } from '../../../packages/core/reverse-trace';
 import { SourceBalance, SourceMap } from './SourceMap';
@@ -309,7 +310,7 @@ function Inspector({
       .map((event, i) => (
         <span key={event.id}>
           {i > 0 ? ' + ' : null}
-          <TokenIcon time={event.time} asset={event.asset} />
+          <TokenIcon event={event} time={event.time} asset={event.asset} />
           {formatAmount(event.amount, event.asset.decimals, event.asset.decimals)}{' '}
           {event.asset.symbol}
         </span>
@@ -446,7 +447,7 @@ function Inspector({
                   <div className="inspector-amount">
                     {formatAmount(e.amount, e.asset.decimals, e.asset.decimals)}{' '}
                     <small>
-                      <TokenIcon time={e.time} fallback asset={e.asset} size={20} />
+                      <TokenIcon event={e} time={e.time} fallback asset={e.asset} size={20} />
                       {e.asset.symbol}
                     </small>
                   </div>
@@ -975,6 +976,7 @@ export function App() {
         target: string;
         amount: string;
         mint: string;
+        fill?: import('../../../packages/core/execution-price').Fill;
         gecko?: import('../../../packages/core/types').Asset['gecko'];
         symbol: string;
         decimals: number;
@@ -2054,7 +2056,7 @@ export function App() {
         {error && <p>{error}</p>}
       </div>
     );
-  return (
+  const workspace = (
     <div className="app">
       <header className="topbar">
         <a className="brand" href="/" aria-label="Stria home">
@@ -3018,7 +3020,7 @@ export function App() {
                           <small>
                             {caption.kind === 'transfer' ? 'Total transferred' : caption.kind}
                           </small>{' '}
-                          <TokenIcon time={caption.time} asset={caption.asset} />
+                          <TokenIcon event={caption} time={caption.time} asset={caption.asset} />
                           {formatAmount(
                             caption.amount,
                             caption.asset.decimals,
@@ -3423,7 +3425,10 @@ export function App() {
                 onClick={() =>
                   void run(async () => {
                     if (dirty) await save();
-                    await openWallet(s.view.walletAddress!, { start: periodStart, end: periodEnd });
+                    await openWallet(s.view.walletAddress!, {
+                      start: periodStart,
+                      end: periodEnd,
+                    });
                   })
                 }
               >
@@ -3563,7 +3568,7 @@ export function App() {
                     return (
                       <span className="wallet-movement">
                         <b>
-                          <TokenIcon time={tx.time} asset={m} />
+                          <TokenIcon fill={m.fill} time={tx.time} asset={m} />
                           {formatAmount(m.amount, m.decimals, m.decimals)} {m.symbol}
                         </b>
                         <span title={m.source + ' → ' + m.target}>
@@ -4764,6 +4769,7 @@ export function App() {
       )}
     </div>
   );
+  return <TokenMarkets transactions={s?.transactions}>{workspace}</TokenMarkets>;
 }
 function Logo() {
   return (

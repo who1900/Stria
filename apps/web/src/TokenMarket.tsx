@@ -1,3 +1,6 @@
+import { ExecutionChart, marketURL } from './ExecutionChart';
+import { execution, type Fill } from '../../../packages/core/execution-price';
+import type { Event, NormalizedTransaction } from '../../../packages/core/types';
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { X, Copy, Check } from 'lucide-react';
 import type { Asset } from '../../../packages/core/types';
@@ -14,16 +17,34 @@ export function tokenLogo(asset: Identity) {
       : asset.gecko?.image;
   return image ? '/api/public/token-image?url=' + encodeURIComponent(image) : undefined;
 }
-type Selection = { asset: Identity; time?: number | null; group?: boolean };
+type Selection = {
+  event?: Event;
+  fill?: Fill;
+  asset: Identity;
+  time?: number | null;
+  group?: boolean;
+};
 type Data = Awaited<ReturnType<typeof tokenMarket>>;
 const Open = createContext<(s: Selection) => void>(() => {});
 export const useTokenMarket = () => useContext(Open);
-export function TokenMarkets({ children }: { children: ReactNode }) {
+export function TokenMarkets({
+  children,
+  transactions,
+}: {
+  children: ReactNode;
+  transactions?: NormalizedTransaction[];
+}) {
   const [selection, open] = useState<Selection | null>(null);
+  const event = selection?.event;
+  const tx =
+    event && !selection?.group && !selection?.fill
+      ? transactions?.find((t) => t.signature === event.signature)
+      : undefined;
+  const fill = selection?.fill ?? (tx && event ? execution(tx, event) : undefined);
   return (
     <Open.Provider value={open}>
       {children}
-      {selection && <Card {...selection} close={() => open(null)} />}
+      {selection && <Card {...selection} fill={fill} close={() => open(null)} />}
     </Open.Provider>
   );
 }
@@ -51,7 +72,7 @@ function age(start: number, end: number) {
   if (months >= 12) return Math.floor(months / 12) + ' yr ' + (months % 12) + ' mo';
   return d.toLocaleString('en-US') + (d === 1 ? ' day' : ' days');
 }
-function Card({ asset: a, time, group, close }: Selection & { close: () => void }) {
+function Card({ asset: a, time, group, fill, close }: Selection & { close: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [data, set] = useState<Data>(),
     [error, fail] = useState(''),
@@ -65,14 +86,8 @@ function Card({ asset: a, time, group, close }: Selection & { close: () => void 
   }, []);
   useEffect(() => {
     const c = new AbortController();
-    const prefix = location.pathname.startsWith('/share/')
-      ? '/public/' + encodeURIComponent(location.pathname.split('/')[2])
-      : '';
     fail('');
-    api<Data>(
-      prefix + '/token-market?mint=' + encodeURIComponent(a.mint) + (time ? '&at=' + time : ''),
-      { signal: c.signal },
-    )
+    api<Data>(marketURL(a.mint, time), { signal: c.signal })
       .then((v) => {
         if (!c.signal.aborted) set(v);
       })
@@ -152,8 +167,9 @@ function Card({ asset: a, time, group, close }: Selection & { close: () => void 
           <p role="status">Loading market data…</p>
         ) : (
           <>
+            {time && data && <ExecutionChart asset={a} time={time} fill={fill} data={data} />}
             <section className="tm-history">
-              <h3>{group ? 'Transfer price' : 'At transfer'}</h3>
+              <h3>{group ? 'Transfer price' : 'USD reference at transfer'}</h3>
               {time ? (
                 <>
                   <small>{utc(time)}</small>

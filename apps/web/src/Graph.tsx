@@ -403,6 +403,7 @@ function TraceEdge(props: EdgeProps) {
             )}
             {(d.active || d.pathStep || summary.amounts.length === 1) && (
               <TokenIcon
+                event={d.event}
                 group={d.count > 1 && !d.active && !d.pathStep}
                 time={d.count === 1 || d.active || d.pathStep ? d.event.time : null}
                 asset={d.event.asset}

@@ -4,12 +4,16 @@ import { useState } from 'react';
 import { useTokenMarket, tokenLogo, type Identity } from './TokenMarket';
 export function TokenIcon({
   asset,
+  event,
+  fill,
   size = 16,
   time,
   group = false,
   fallback = false,
 }: {
   asset: Identity;
+  event?: import('../../../packages/core/types').Event;
+  fill?: import('../../../packages/core/execution-price').Fill;
   size?: number;
   time?: number | null;
   group?: boolean;
@@ -21,7 +25,7 @@ export function TokenIcon({
   const image = tokenLogo(asset);
   const show = image && failed !== image;
   if (!warning && !show && !fallback) return null;
-  const activate = () => open({ asset, time, group });
+  const activate = () => open({ asset, time, group, event, fill });
   return (
     <span
       className="token-trigger nodrag nopan"

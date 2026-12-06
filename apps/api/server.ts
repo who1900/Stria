@@ -1,3 +1,4 @@
+import { execution } from '../../packages/core/execution-price.js';
 import { extendLedgers } from './reverse-amounts.js';
 import { ledgersSchema } from '../../packages/core/reverse-amounts.js';
 import { reversePage } from './reverse-page.js';
@@ -916,6 +917,7 @@ function walletHistoryRows(
           source: e.sourceOwner ?? e.source,
           target: e.targetOwner ?? e.target,
           amount: e.amount,
+          fill: execution(tx, e),
           gecko: e.asset.gecko,
           symbol: e.asset.symbol,
           mint: e.asset.mint,

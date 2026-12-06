@@ -218,7 +218,7 @@ export function SourceMap({
                 </small>
               )}
               <strong>
-                <TokenIcon time={e.time} asset={e.asset} />
+                <TokenIcon event={e} time={e.time} asset={e.asset} />
                 {amount(e)}
               </strong>
               {depth ? (

@@ -117,58 +117,60 @@ function ageDeadline(): Promise<never> {
   return new Promise((_, reject) => setTimeout(reject, 6000).unref());
 }
 type Quote = { price: number; time: number; kind: 'minute' | 'sample'; source: string };
-async function historical(mint: string, at: number, coin: string | null): Promise<Quote | null> {
-  let best: Quote | null = null;
-  function accept(time: number, price: unknown, kind: Quote['kind'], source: string) {
-    const p = number(price);
-    if (
-      p &&
-      Number.isFinite(time) &&
-      time <= at &&
-      at - time <= 7200 &&
-      (!best || time > best.time)
-    )
-      best = { time, price: p, kind, source };
+async function historical(mint: string, at: number, coin: string | null) {
+  const series: Quote[] = [];
+  const end = Math.floor(at / 60) * 60;
+  const from = at - 21600,
+    to = Math.min(at + 21600, Math.floor(Date.now() / 1000));
+  // A candle becomes available at its close. Keep later observations for display only.
+  const [raw, r] = await Promise.all([
+    mint === 'SOL'
+      ? null
+      : get(
+          token(mint) +
+            '/ohlcv/minute?currency=usd&aggregate=1&limit=181&before_timestamp=' +
+            Math.min(end + 3600, to),
+        ),
+    coin
+      ? get(
+          '/coins/' +
+            coin +
+            '/market_chart/range?vs_currency=usd&from=' +
+            from +
+            '&to=' +
+            to +
+            '&precision=full',
+          true,
+        )
+      : null,
+  ]);
+  function add(time: number, value: unknown, kind: Quote['kind'], source: string) {
+    const price = number(value);
+    if (price && Number.isFinite(time) && time >= from && time <= to)
+      series.push({ time, price, kind, source });
   }
-  if (mint !== 'SOL') {
-    const end = Math.floor(at / 60) * 60;
-    const raw = await get(
-      token(mint) + '/ohlcv/minute?currency=usd&aggregate=1&limit=3&before_timestamp=' + end,
-    );
-    const meta = raw?.meta;
-    if (
-      meta?.base?.address === mint ||
-      meta?.quote?.address === mint ||
-      meta?.token?.address === mint
-    ) {
-      const bars = raw.data?.attributes?.ohlcv_list;
-      if (Array.isArray(bars))
-        for (const b of bars)
-          if (Array.isArray(b) && Number.isInteger(b[0]))
-            accept(b[0] + 60, b[4], 'minute', provider().source);
-    }
+  const meta = raw?.meta;
+  if (
+    meta?.base?.address === mint ||
+    meta?.quote?.address === mint ||
+    meta?.token?.address === mint
+  ) {
+    const bars = raw.data?.attributes?.ohlcv_list;
+    if (Array.isArray(bars))
+      for (const b of bars)
+        if (Array.isArray(b) && Number.isInteger(b[0]))
+          add(b[0] + 60, b[4], 'minute', provider().source);
   }
-  if (coin && (!best || at - (best as Quote).time > 60)) {
-    const r = await get(
-      '/coins/' +
-        coin +
-        '/market_chart/range?vs_currency=usd&from=' +
-        (at - 7200) +
-        '&to=' +
-        at +
-        '&precision=full',
-      true,
-    );
-    if (Array.isArray(r?.prices))
-      for (const p of r.prices)
-        if (Array.isArray(p) && Number.isFinite(p[0]))
-          accept(p[0] / 1000, p[1], 'sample', 'CoinGecko');
-  }
-  return best;
+  if (Array.isArray(r?.prices))
+    for (const p of r.prices)
+      if (Array.isArray(p) && Number.isFinite(p[0])) add(p[0] / 1000, p[1], 'sample', 'CoinGecko');
+  series.sort((a, b) => a.time - b.time);
+  const quote = series.filter((p) => p.time <= at && at - p.time <= 7200).at(-1) ?? null;
+  return { quote, series };
 }
 export async function tokenMarket(mint: string, at?: number) {
   const market = cached('now:' + mint, 60000, () => current(mint));
-  const [now, origin, quote] = await Promise.all([
+  const [now, origin, history] = await Promise.all([
     market,
     cached('age:' + mint, 3600000, () => birth(mint)),
     at
@@ -177,5 +179,5 @@ export async function tokenMarket(mint: string, at?: number) {
         )
       : null,
   ]);
-  return { now, origin, quote };
+  return { now, origin, quote: history?.quote ?? null, series: history?.series ?? [] };
 }
