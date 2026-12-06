@@ -1,3 +1,4 @@
+import { spend, wrapPrincipal, type Lot } from './lots.js';
 import { linkedReceipts, marketRoutes } from './market-route.js';
 import { reviewRoute } from './market-review.js';
 import { JUPITER } from './pool-routers.js';
@@ -12,7 +13,7 @@ import {
   type Snapshot,
   type TraceResult,
 } from './types.js';
-type Lot = { amount: bigint; tracked: bigint };
+
 type Cause = string | HistoryInterval;
 type State = { account: string; asset: Asset; lots: Lot[]; reason?: Cause };
 const sum = (s: State, key: 'amount' | 'tracked') => s.lots.reduce((n, l) => n + l[key], 0n);
@@ -56,28 +57,7 @@ export function calculate(
       s.reason ??= 'The loaded balance could not fund a recorded debit.';
       add(s, n - total, 0n);
     }
-    if (snapshot.model === 'HAIRCUT') {
-      const balance = sum(s, 'amount'),
-        tracked = sum(s, 'tracked'),
-        out = balance ? (tracked * n) / balance : 0n;
-      s.lots = balance === n ? [] : [{ amount: balance - n, tracked: tracked - out }];
-      return out;
-    }
-    let left = n,
-      tracked = 0n;
-    while (left > 0n) {
-      const i = snapshot.model === 'FIFO' ? 0 : s.lots.length - 1,
-        l = s.lots[i];
-      if (!l) throw new Error('Allocation underflow');
-      const used = left < l.amount ? left : l.amount,
-        t = (l.tracked * used) / l.amount;
-      l.amount -= used;
-      l.tracked -= t;
-      left -= used;
-      tracked += t;
-      if (!l.amount) s.lots.splice(i, 1);
-    }
-    return tracked;
+    return spend(s, n, total < n ? n : total, snapshot.model);
   };
   let started = false,
     stop = false;
@@ -279,7 +259,9 @@ export function calculate(
       }
       if (e.kind === 'wrap') {
         const native = get(e.source, SOL);
-        attributed = take(native, n);
+        const total = sum(native, 'amount');
+        attributed =
+          e.source === e.target && total >= n ? wrapPrincipal(native, n, total) : take(native, n);
         reason = native.reason;
         if (e.id === root.id) {
           started = true;

@@ -1,8 +1,13 @@
+import { creditMint, debitMint } from './asset-sources.js';
+import { accountSchema, throughAccount } from './account-replay.js';
+import { conversion } from './reverse-trace.js';
 import { z } from 'zod';
 import { formatAmount, type Snapshot, type Event } from './types.js';
 const id = z.string().min(1).max(256);
 export const ledgerSchema = z.object({
   id,
+  account: accountSchema.optional(),
+  swap: z.object({ protocol: z.string().max(160), inputs: z.array(id).max(8) }).optional(),
   changes: z.array(z.string().regex(/^-?\d{1,30}$/)).max(50000),
   hits: z.array(z.object({ id, index: z.number().int().nonnegative() })).max(1600),
   pages: z.number().int().nonnegative(),
@@ -76,13 +81,13 @@ export function inventory(s: Snapshot) {
       .get(e.signature)
       ?.balances.find((b) => b.account === account && b.asset.id === e.asset.id);
   }
-  return { events, balance };
+  return { events, balance, tx };
 }
 export function contributions(s: Snapshot) {
   const labels = new Map<string, string>(),
     run = s.view.reverseTrace;
   if (!run || !s.view.reverseLedgers?.length) return labels;
-  const { events, balance } = inventory(s),
+  const { events, balance, tx } = inventory(s),
     root = events.get(run.start);
   if (!root) return labels;
   const fmt = (n: bigint) => formatAmount(String(n), root.asset.decimals, root.asset.decimals);
@@ -105,10 +110,33 @@ export function contributions(s: Snapshot) {
         seen.add(e.id);
         const p = events.get(ps[0]),
           l = ledgers.get(ps[0]);
+        if (!p || !l || l.error) return '?';
+        if (l.swap) {
+          const t = tx.get(p.signature),
+            swap = t && conversion(t, p);
+          if (!swap || !swap.inputs.some((x) => x.id === e.id)) return '?';
+          const total = swap.inputs.reduce((v, x) => v + BigInt(x.amount), 0n);
+          // Forward settlement carries integer remainder across successive outputs.
+          // An upper bound may have any remainder, so round it outward.
+          const carry = bounded ? total - 1n : (swap.preceding * tag) % total;
+          tag = (BigInt(p.amount) * tag + carry) / total;
+          e = p;
+          continue;
+        }
+        if (l.account) {
+          if (
+            e.target !== p.source ||
+            creditMint(e) !== debitMint(p) ||
+            l.changes[0] !== '-' + p.amount
+          )
+            return '?';
+          const next = throughAccount(l, e, tag, model);
+          if (next === null) return '?';
+          tag = next;
+          e = p;
+          continue;
+        }
         if (
-          !p ||
-          !l ||
-          l.error ||
           !l.hits.some((h) => h.id === p.id) ||
           p.source !== e.target ||
           p.asset.id !== e.asset.id

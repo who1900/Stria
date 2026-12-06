@@ -68,16 +68,16 @@ export function ReverseTrace({
               </select>
             </label>
             <label>
-              Senders per step
+              Sources per step
               <select value={width} onChange={(e) => setWidth(+e.target.value)}>
-                {[1, 2, 3, 4].map((n) => (
+                {[1, 2, 3, 4, 8].map((n) => (
                   <option key={n}>{n}</option>
                 ))}
               </select>
             </label>
           </div>
           <label>
-            Minimum per transfer ({event.asset.symbol})
+            Minimum in starting asset ({event.asset.symbol})
             <input
               inputMode="decimal"
               placeholder="0"
@@ -90,7 +90,7 @@ export function ReverseTrace({
             <small>Enter a nonnegative amount with up to {event.asset.decimals} decimals.</small>
           )}
           <label>
-            Choose one credit per sender
+            Prioritize receipts
             <select
               value={order}
               onChange={(e) => setOrder(e.target.value as ReverseOptions['order'])}
@@ -100,9 +100,9 @@ export function ReverseTrace({
             </select>
           </label>
           <small>
-            Searches loaded evidence and recent pages before each payment. Stops at known services,
-            swap outputs and issuance. Earlier credits are possible sources. Mixing and intervening
-            spending can change their contribution.
+            Searches loaded evidence and recent pages before each payment. Follows decoded swaps and
+            SOL wrapping. Stops at unresolved swaps, known services and issuance. Earlier credits
+            are possible sources. Mixing and intervening spending can change their contribution.
           </small>
           {run && (
             <small>
@@ -132,9 +132,10 @@ export function ReverseTrace({
           </strong>
           <small>
             {run.scanned.toLocaleString()} history records scanned across branches ·{' '}
-            {run.pending.length} branches pending. Minimum {run.minimum ?? 0}. One representative
-            credit per selected sender and page. Other payments may exist. Candidate links only. The
-            tracing origin and history coverage are unchanged.
+            {run.pending.length} branches pending. Minimum {run.minimum ?? 0} in the starting asset
+            only (SOL and WSOL share the threshold). Wrapping and account closures are shown
+            separately. Other payments may exist. Candidate links only. The tracing origin and
+            history coverage are unchanged.
           </small>
           {selected && run.steps.some((x) => x.credits.length > 0) && (
             <>
@@ -154,8 +155,8 @@ export function ReverseTrace({
               )}
               <small>
                 Each estimate follows one receipt to the target. Do not add successive hops. Uses
-                indexed SPL movements and endpoint balances, rounded down at each spend. Other
-                sources may exist.
+                account history, decoded swaps and endpoint balances, rounded down at each spend.
+                Other sources may exist.
               </small>
               {ledgers && (
                 <small>

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  WSOL,
   maxTraceDepth,
   parseAmount,
   type Snapshot,
@@ -19,7 +20,7 @@ export const reverseOptions = z.object({
     .regex(/^\d+(\.\d+)?$/)
     .optional(),
   depth: level,
-  width: z.number().int().min(1).max(4),
+  width: z.number().int().min(1).max(8),
   order: z.enum(['recent', 'largest']),
 });
 const task = z.object({
@@ -36,7 +37,7 @@ export const reverseSchema = reverseOptions.extend({
       z.object({
         id,
         level,
-        credits: z.array(id).max(4),
+        credits: z.array(id).max(8),
         cursor: z.string().max(1024).optional(),
         reason: z.string().max(500),
       }),
@@ -54,10 +55,47 @@ export function beginReverse(options: ReverseOptions): ReverseRun {
     scanned: 0,
   };
 }
+// Only cross a conversion when decoded settlement identifies one input asset.
+// Do not infer a swap from an exchange label or trace the venue's inventory.
+export function conversion(tx: NormalizedTransaction, e: Event) {
+  const matches = tx.actions.filter((a) => a.swap?.output.includes(e.id));
+  const pools = tx.actions.filter((a) => a.poolSwap?.output === e.id && !a.poolSwap.inferred);
+  const a =
+    matches.length === 1
+      ? matches[0]
+      : !matches.length && pools.length === 1
+        ? pools[0]
+        : undefined;
+  if (!a) return;
+  const ids = a.swap?.input ?? [a.poolSwap!.input];
+  const inputs = tx.events.filter((x) => ids.includes(x.id));
+  if (
+    !inputs.length ||
+    inputs.length !== ids.length ||
+    inputs.length > 8 ||
+    inputs.some(
+      (x) =>
+        x.kind !== 'transfer' ||
+        x.ordinal >= e.ordinal ||
+        x.asset.id !== inputs[0].asset.id ||
+        BigInt(x.amount) <= 0n,
+    )
+  )
+    return;
+  const outputs = tx.events.filter((x) => a.swap?.output.includes(x.id) ?? x.id === e.id);
+  if (outputs.some((x) => x.asset.id !== e.asset.id || inputs.some((i) => i.ordinal >= x.ordinal)))
+    return;
+  const preceding = outputs
+    .filter((x) => x.ordinal < e.ordinal)
+    .reduce((n, x) => n + BigInt(x.amount), 0n);
+  return { inputs, protocol: a.protocol, preceding };
+}
 export function boundary(s: Snapshot, tx: NormalizedTransaction, e: Event) {
   if (e.kind === 'mint') return 'Token issuance';
-  if (tx.actions.some((a) => a.swap?.output.includes(e.id)))
-    return 'Swap output. Inspect the swap input separately.';
+  const swap = conversion(tx, e);
+  if (swap) return 'Swap · ' + swap.protocol + ' · proportional conversion at executed amounts';
+  if (tx.actions.some((a) => a.swap?.output.includes(e.id) || a.poolSwap?.output === e.id))
+    return 'Swap input or execution order unresolved.';
   for (const address of [e.source, e.sourceOwner]) {
     if (!address) continue;
     const service = serviceBoundary(s, address);
@@ -88,7 +126,12 @@ export function advanceReverse(
     : priorCredits(anchor, current.older ? page : [...known.values()]);
   const hidden = new Set(s.view.hidden),
     excluded = new Set(s.view.hiddenTransactions);
-  const minimum = BigInt(parseAmount(run.minimum ?? '0', anchor.asset.decimals));
+  const root = s.transactions.flatMap((t) => t.events).find((e) => e.id === run.start);
+  const unit = (e: Event) => (e.asset.mint === WSOL ? 'SOL' : e.asset.mint);
+  const minimum =
+    root && unit(root) !== unit(anchor)
+      ? 0n
+      : BigInt(parseAmount(run.minimum ?? '0', anchor.asset.decimals));
   // A recorded zero breaks continuity even if history between observations is sparse.
   // Within a slot with unknown ordering, never infer which transaction came first.
   const mint = debitMint(anchor);
@@ -137,12 +180,17 @@ export function advanceReverse(
   const senders = new Set<string>(),
     chosen: Event[] = [];
   for (const e of eligible) {
-    const sender = e.sourceOwner ?? e.source;
+    const sender = ['unwrap', 'wrap', 'close', 'rent'].includes(e.kind)
+      ? e.id
+      : (e.sourceOwner ?? e.source);
     if (senders.has(sender)) continue;
     senders.add(sender);
     chosen.push(e);
     if (chosen.length === run.width) break;
   }
+  const tx = known.get(anchor.signature);
+  const swap = tx && conversion(tx, anchor);
+  if (swap) chosen.splice(0, chosen.length, ...swap.inputs);
   const scanned = run.scanned + records;
   if (!stop && !chosen.length && cursor && current.pages < 11) {
     return {

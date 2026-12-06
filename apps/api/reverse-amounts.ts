@@ -1,3 +1,7 @@
+import { appendAccount, throughAccount } from '../../packages/core/account-replay.js';
+import { conversion } from '../../packages/core/reverse-trace.js';
+import { debitMint } from '../../packages/core/asset-sources.js';
+import { WSOL, type Event } from '../../packages/core/types.js';
 import { z } from 'zod';
 import { branches, inventory, type Ledger } from '../../packages/core/reverse-amounts.js';
 import type { Snapshot } from '../../packages/core/types.js';
@@ -19,9 +23,89 @@ const page = z.object({
     }),
   ),
 });
-export async function extendLedgers(s: Snapshot, provider: Pick<Provider, 'rpc'>, budget = 8) {
+// Matching addresses and amounts alone cannot establish continuity across
+// transactions. Check the closed account itself before restoring a tagged lot.
+async function checkReturns(
+  l: Ledger,
+  p: Event,
+  provider: Partial<Pick<Provider, 'history'>>,
+  indexed: boolean,
+) {
+  if (!provider.history || !l.account || debitMint(p) !== 'SOL') return;
+  const funded = new Map<string, (typeof l.account.details)[number]>();
+  let budget = 3;
+  for (const op of [...l.account.details].reverse()) {
+    if (op.kind === 'rent' && BigInt(l.changes[op.at]) < 0n) funded.set(op.account, op);
+    if (op.kind !== 'close' || BigInt(l.changes[op.at]) <= 0n) continue;
+    const prior = funded.get(op.account);
+    funded.delete(op.account);
+    if (
+      !prior ||
+      prior.signature === op.signature ||
+      prior.slot == null ||
+      op.slot == null ||
+      budget-- <= 0
+    )
+      continue;
+    const page = await provider.history(
+      op.account,
+      prior.slot,
+      op.slot,
+      undefined,
+      undefined,
+      indexed ? 50 : 8,
+      'desc',
+      undefined,
+      undefined,
+      true,
+    );
+    if (page.coverage.status !== 'complete' || page.coverage.cursor) continue;
+    const movements = page.transactions.flatMap((t) => t.events);
+    const rent = movements.find(
+      (e) =>
+        e.signature === prior.signature &&
+        e.kind === 'rent' &&
+        e.source === p.source &&
+        e.target === op.account,
+    );
+    const close = movements.find(
+      (e) =>
+        e.signature === op.signature &&
+        e.kind === 'close' &&
+        e.target === p.source &&
+        e.source === op.account,
+    );
+    if (!rent || !close || rent.amount !== close.amount || close.amount !== l.changes[op.at])
+      continue;
+    const proof: Ledger = {
+      id: close.id,
+      changes: [],
+      hits: [],
+      pages: 1,
+      done: true,
+      account: { openings: {}, details: [] },
+    };
+    try {
+      for (const t of page.transactions) appendAccount(proof, close, new Set([rent.id]), t);
+      op.verifiedReturn =
+        proof.account!.openings[rent.id] === '0' &&
+        (['FIFO', 'LIFO', 'Haircut'] as const).every(
+          (model) =>
+            throughAccount(proof, rent, BigInt(rent.amount), model) === BigInt(close.amount),
+        );
+    } catch {
+      op.verifiedReturn = false;
+    }
+  }
+}
+export async function extendLedgers(
+  s: Snapshot,
+  provider: Pick<Provider, 'rpc'> & Partial<Pick<Provider, 'history'>>,
+  budget = 8,
+  indexed = true,
+) {
   const links = branches(s),
-    { events, balance } = inventory(s);
+    { events, balance, tx } = inventory(s);
   const list = (s.view.reverseLedgers ??= []);
   for (const id of links.keys())
     if (!list.some((l) => l.id === id))
@@ -37,6 +121,64 @@ export async function extendLedgers(s: Snapshot, provider: Pick<Provider, 'rpc'>
     const fail = (reason: string) => {
       l.error = reason;
     };
+    const anchor = p && tx.get(p.signature);
+    if (p && anchor && credits.length === ids.size) {
+      const swap = conversion(anchor, p);
+      if (swap) {
+        if (swap.inputs.some((e) => !ids.has(e.id)))
+          fail('Missing swap inputs. Run reverse trace again.');
+        else l.swap = { protocol: swap.protocol, inputs: swap.inputs.map((e) => e.id) };
+        l.done = true;
+        continue;
+      }
+      const same = credits.every((e) => e.signature === p.signature);
+      const mint = debitMint(p);
+      const endpoint = balance(p, p.source);
+      if (
+        mint === 'SOL' ||
+        mint === WSOL ||
+        same ||
+        !indexed ||
+        !p.sourceOwner ||
+        !endpoint ||
+        BigInt(endpoint.pre) - BigInt(endpoint.post) !== BigInt(p.amount)
+      ) {
+        if (l.changes.length >= 49000) {
+          fail('Account history limit reached.');
+          continue;
+        }
+        l.account ??= { openings: {}, details: [] };
+        const lo = Math.min(...credits.map((e) => e.slot));
+        if (!same && !provider.history) throw Error('Exact account history unavailable');
+        const page = same
+          ? { transactions: [anchor], coverage: { cursor: undefined, status: 'complete' } }
+          : await provider.history!(
+              p.source,
+              lo,
+              p.slot,
+              l.cursor,
+              undefined,
+              indexed ? 50 : 8,
+              'desc',
+              undefined,
+              tx,
+              true,
+            );
+        try {
+          for (const t of page.transactions) appendAccount(l, p, ids, t);
+        } catch (error) {
+          fail(error instanceof Error ? error.message : 'Account replay failed');
+          continue;
+        }
+        l.pages++;
+        l.cursor = page.coverage.cursor;
+        l.done = !l.cursor;
+        if (l.done && (page.coverage.status !== 'complete' || l.hits.length !== ids.size + 1))
+          fail('Incomplete exact account history or missing endpoint.');
+        if (l.done && !l.error) await checkReturns(l, p, provider, indexed);
+        continue;
+      }
+    }
     if (
       !p ||
       credits.length !== ids.size ||

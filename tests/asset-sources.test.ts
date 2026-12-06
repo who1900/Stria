@@ -286,3 +286,172 @@ test('source estimates resume across pages, reconcile endpoints and propagate to
   await extendLedgers(s, provider, 4);
   assert.match(contributions(s).get(early.id)!, /\?/);
 });
+
+import { appendAccount, throughAccount } from '../packages/core/account-replay.js';
+import type { Ledger } from '../packages/core/reverse-amounts.js';
+import { calculate } from '../packages/core/trace.js';
+const native = (
+  id: string,
+  kind: Event['kind'],
+  source: string,
+  target: string,
+  n: number,
+  ordinal: number,
+): Event => ({ ...anchor, id, kind, source, target, amount: String(n), ordinal, asset: SOL });
+const wrapped = { ...SOL, id: 'w', mint: WSOL, symbol: 'WSOL' };
+const emptyLedger = (id: string): Ledger => ({
+  id,
+  account: { openings: {}, details: [] },
+  hits: [],
+  changes: [],
+  pages: 1,
+  done: true,
+});
+test('wrapped principal excludes the locked reserve in both directions for every model', () => {
+  const rent = native('reserve', 'rent', 'owner', 'ata', 3, 0),
+    fund = native('fund', 'transfer', 'owner', 'ata', 10, 1),
+    wrap = { ...native('wrap', 'wrap', 'ata', 'ata', 10, 2), asset: wrapped };
+  const t = tx(rent);
+  t.events = [rent, fund, wrap];
+  t.balances = [
+    { account: 'ata', asset: SOL, pre: '0', post: '13' },
+    { account: 'ata', asset: wrapped, pre: '0', post: '10' },
+  ];
+  const l = emptyLedger(wrap.id);
+  appendAccount(l, wrap, new Set([rent.id, fund.id]), t);
+  for (const model of models) {
+    for (const seed of [rent, fund]) {
+      const expected = seed === rent ? 0n : 10n;
+      assert.equal(throughAccount(l, seed, BigInt(seed.amount), model), expected);
+      const result = calculate({
+        transactions: [t],
+        model: model === 'Haircut' ? 'HAIRCUT' : model,
+        rootEventId: seed.id,
+        rootAmount: seed.amount,
+        coverage: [],
+        days: 1,
+      });
+      assert.equal(result.allocations[wrap.id].amount, String(expected));
+    }
+  }
+});
+test('failed fee spends funds, returned reserve restores the tagged amount, unwrap adds only principal', () => {
+  const seed = native('seed', 'transfer', 'a', 'wallet', 100, 0),
+    fee = native('fee', 'fee', 'wallet', 'network', 10, 0),
+    rent = native('r', 'rent', 'wallet', 'ata', 20, 0),
+    close = native('c', 'close', 'ata', 'wallet', 20, 1),
+    unwrap = { ...native('u', 'unwrap', 'ata', 'wallet', 50, 2), asset: wrapped },
+    pay = native('p', 'transfer', 'wallet', 'b', 140, 3);
+  const l = emptyLedger(pay.id);
+  for (const [slot, events, pre, post, failed] of [
+    [3, [rent, close, unwrap, pay], '90', '0', false],
+    [2, [fee], '100', '90', true],
+    [1, [seed], '0', '100', false],
+  ] as const) {
+    const t = tx(events[0], failed);
+    t.slot = slot;
+    t.events = [...events];
+    t.balances = [{ account: 'wallet', asset: SOL, pre, post }];
+    appendAccount(l, pay, new Set([seed.id, unwrap.id]), t);
+  }
+  for (const model of models) {
+    assert.equal(throughAccount(l, seed, 100n, model), 90n);
+    assert.equal(throughAccount(l, unwrap, 50n, model), 50n);
+  }
+  assert.ok(l.account!.details.some((x) => x.failed && x.kind === 'fee'));
+  const wrong = tx(seed);
+  wrong.slot = 0;
+  wrong.balances = [{ account: 'wallet', asset: SOL, pre: '0', post: '99' }];
+  assert.throws(() => appendAccount(l, pay, new Set(), wrong), /reconcile/);
+});
+test('decoded swap scales the input into target units and never walks pool inventory', async () => {
+  const input = credit('input', {
+      signature: anchor.signature,
+      slot: anchor.slot,
+      ordinal: 1,
+      asset: wrapped,
+      amount: '3000000000',
+    }),
+    output = { ...anchor, asset: token };
+  const t = tx(output);
+  t.events = [input, output];
+  t.actions = [
+    {
+      id: 'dex',
+      signature: t.signature,
+      path: '1',
+      protocol: 'Dex',
+      program: 'dex',
+      kind: 'swap',
+      instruction: 'swap',
+      accounts: {},
+      args: {},
+      eventIds: [input.id, output.id],
+      source: 'test',
+      swap: { input: [input.id], output: [output.id], owner: 'wallet' },
+    },
+  ];
+  const s = { transactions: [t], view: { ...defaults } } as Snapshot;
+  const run = beginReverse({ start: output.id, depth: 2, width: 1, order: 'recent' });
+  const result = advanceReverse(s, run, output, [], undefined, boundary(s, t, output));
+  assert.deepEqual(result.chosen, [input]);
+  s.view.reverseTrace = result.run;
+  await extendLedgers(s, {
+    rpc: async () => {
+      throw Error('Unexpected pool request');
+    },
+  });
+  assert.equal(contributions(s).get(input.id), 'LIFO 0.0001 · FIFO 0.0001 · Haircut 0.0001');
+});
+
+test('a later close restores tagged reserve only after checking the intervening account history', async () => {
+  const seed = native('seed', 'transfer', 'a', 'wallet', 100, 0),
+    rent = native('rent', 'rent', 'wallet', 'ata', 20, 0),
+    close = native('close', 'close', 'ata', 'wallet', 20, 0),
+    pay = native('pay', 'transfer', 'wallet', 'b', 100, 0);
+  const transactions = [seed, rent, close, pay].map((e, i) => {
+    e.slot = i + 1;
+    e.signature = e.id;
+    const t = tx(e);
+    const amounts = ['0', '100', '80', '100', '0'];
+    t.balances = [{ account: 'wallet', asset: SOL, pre: amounts[i], post: amounts[i + 1] }];
+    if (i === 1 || i === 2)
+      t.balances.push({
+        account: 'ata',
+        asset: SOL,
+        pre: i === 1 ? '0' : '20',
+        post: i === 1 ? '20' : '0',
+      });
+    return t;
+  });
+  const run = beginReverse({ start: pay.id, depth: 1, width: 1, order: 'recent' });
+  run.steps = [{ id: pay.id, credits: [seed.id], level: 1, reason: '' }];
+  const s = { transactions, view: { ...defaults, reverseTrace: run } } as Snapshot;
+  for (const complete of [false, true]) {
+    delete s.view.reverseLedgers;
+    await extendLedgers(s, {
+      rpc: async () => {},
+      history: async (address) => ({
+        transactions: (address === 'ata' ? transactions.slice(1, 3) : transactions)
+          .slice()
+          .reverse(),
+        coverage: {
+          address,
+          fromSlot: 1,
+          toSlot: 4,
+          provider: 'rpc',
+          status: address === 'ata' && !complete ? 'partial' : 'complete',
+          reason: 'test',
+          transactions: 4,
+        },
+      }),
+    });
+    const label = contributions(s).get(seed.id)!;
+    assert.equal(
+      label,
+      complete
+        ? 'LIFO 0.0000001 · FIFO 0.0000001 · Haircut 0.0000001'
+        : 'LIFO ? · FIFO ? · Haircut ?',
+    );
+  }
+});

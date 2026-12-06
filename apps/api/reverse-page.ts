@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { parseAmount, type Event, type Snapshot } from '../../packages/core/types.js';
+import { WSOL, parseAmount, type Event, type Snapshot } from '../../packages/core/types.js';
 import { debitMint } from '../../packages/core/asset-sources.js';
 import type { ReverseRun } from '../../packages/core/reverse-trace.js';
 import type { Provider } from './provider.js';
@@ -32,7 +32,13 @@ export async function reversePage(
   const cursor = run.pending[0].cursor;
   const known = new Map(s.transactions.map((t) => [t.signature, t]));
   const mint = debitMint(e);
-  if (indexed && mint !== 'SOL' && e.sourceOwner && (!cursor || cursor.startsWith('in:'))) {
+  if (
+    indexed &&
+    mint !== 'SOL' &&
+    mint !== WSOL &&
+    e.sourceOwner &&
+    (!cursor || cursor.startsWith('in:'))
+  ) {
     let raw;
     try {
       raw = await provider.rpc('getTransfersByAddress', [
@@ -59,7 +65,11 @@ export async function reversePage(
     }
     if (raw !== undefined) {
       const { data, paginationToken } = incoming.parse(raw);
-      const min = BigInt(parseAmount(run.minimum ?? '0', e.asset.decimals));
+      const root = s.transactions.flatMap((t) => t.events).find((x) => x.id === run.start);
+      const min =
+        root?.asset.id === e.asset.id
+          ? BigInt(parseAmount(run.minimum ?? '0', e.asset.decimals))
+          : 0n;
       const rows = data.filter(
         (r) =>
           r.toTokenAccount === e.source &&

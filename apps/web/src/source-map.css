@@ -87,3 +87,30 @@ dialog:has(.source-tree) {
 .source-field button:first-of-type {
   border-width: 2px;
 }
+.native-tree .source-field button > span {
+  display: grid;
+  gap: 2px;
+}
+.native-tree .source-field button > span > span {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+.native-tree .source-field button .source-role {
+  color: var(--text);
+  font-weight: 600;
+}
+.native-tree .source-field button {
+  min-height: 132px;
+}
+.native-costs {
+  margin: 10px 0;
+  font-size: 13px;
+}
+.native-costs summary {
+  cursor: pointer;
+}
+.source-cost-line {
+  display: block;
+}

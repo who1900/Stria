@@ -54,7 +54,11 @@ import {
   resumeOlder,
 } from '../../packages/core/reverse-trace.js';
 import { earliestFunding } from './earliest-funding.js';
-import { priorCredits, type SourcePage } from '../../packages/core/asset-sources.js';
+import {
+  openingBalance,
+  priorCredits,
+  type SourcePage,
+} from '../../packages/core/asset-sources.js';
 import { linkedReceipts, marketRoutes } from '../../packages/core/market-route.js';
 import { historyAddress, marketFocus } from '../../packages/core/market-focus.js';
 import { boss, startQueue } from './queue.js';
@@ -1285,9 +1289,10 @@ app.post(
     const { revision } = z.object({ revision: z.number().int().positive() }).parse(req.body);
     const s = await getTrace((req.params as { id: string }).id);
     if (s.revision !== revision) throw fail('Map changed. Reload before continuing.', 409);
-    if (!config.helius || !s.view.reverseTrace)
-      throw fail('Requires a reverse trace and the Helius transfer index.', 422);
-    s.view.reverseLedgers = ledgersSchema.parse(await extendLedgers(s, new Provider(24)));
+    if (!s.view.reverseTrace) throw fail('Requires a reverse trace.', 422);
+    s.view.reverseLedgers = ledgersSchema.parse(
+      await extendLedgers(s, new Provider(64), config.helius ? 8 : 1, !!config.helius),
+    );
     const next = await saveTrace(s);
     return { revision: next.revision, savedAt: next.savedAt, ledgers: next.view.reverseLedgers };
   },
@@ -1321,7 +1326,10 @@ app.post(
       boundary(s, tx, anchor) ??
       (!pubkey.safeParse(anchor.source).success ? 'No on-chain debit account' : undefined);
     const provider = new Provider(64);
-    const page = stop ? undefined : await reversePage(provider, !!config.helius, s, run, anchor);
+    const page =
+      stop || openingBalance(tx, anchor) === '0'
+        ? undefined
+        : await reversePage(provider, !!config.helius, s, run, anchor);
     const result = advanceReverse(
       s,
       run,

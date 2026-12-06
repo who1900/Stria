@@ -3,11 +3,69 @@ import { formatAmount, short, type Snapshot, type Event } from '../../../package
 import './source-map.css';
 export function SourceMap({ s, open }: { s: Snapshot; open: (e: Event) => void }) {
   const root = s.view.reverseTrace?.start,
-    { events } = inventory(s),
+    { events, tx } = inventory(s),
     links = branches(s),
     labels = contributions(s);
   if (!root || !events.has(root)) return <p>Target unavailable</p>;
   const target = events.get(root)!;
+  const ledgers = new Map(s.view.reverseLedgers?.map((l) => [l.id, l]));
+  const native = [...ledgers.values()].some((l) => l.swap || l.account?.details.length);
+  const spacing = native ? 154 : 96;
+  const sol = (v: bigint) => formatAmount(String(v), 9, 9);
+  function transactionCosts(e: Event) {
+    const t = tx.get(e.signature);
+    if (!t) return '';
+    const returns = t.events
+      .filter((x) => x.kind === 'close')
+      .reduce((v, x) => v + BigInt(x.amount), 0n);
+    return (
+      'Tx fee ' +
+      sol(BigInt(t.fee)) +
+      ' SOL' +
+      (returns ? ' · returned on close ' + sol(returns) + ' SOL' : '')
+    );
+  }
+  function costs(id: string) {
+    const l = ledgers.get(id);
+    if (!l?.account) return;
+    function sum(kind: string) {
+      return l!
+        .account!.details.filter((x) => x.kind === kind)
+        .reduce((v, x) => {
+          const n = BigInt(l!.changes[x.at]);
+          return kind === 'close' ? v + (n > 0n ? n : 0n) : v - (n < 0n ? n : 0n);
+        }, 0n);
+    }
+    const fees = sum('fee'),
+      tips = sum('tip'),
+      rent = sum('rent'),
+      refund = sum('close');
+    if (!fees && !tips && !rent && !refund) return;
+    const failed = l.account.details
+      .filter((x) => x.kind === 'fee' && x.failed)
+      .reduce((v, x) => v - BigInt(l.changes[x.at]), 0n);
+    return (
+      sol(fees) +
+      ' SOL fees' +
+      (failed ? ' (including ' + sol(failed) + ' on failed transactions)' : '') +
+      ' · ' +
+      (tips ? sol(tips) + ' tips · ' : '') +
+      sol(rent) +
+      ' account funding · ' +
+      sol(refund) +
+      ' returned on close'
+    );
+  }
+  const center = native ? 70 : 42;
+  function caption(e: Event) {
+    if (ledgers.get(e.id)?.swap) return ledgers.get(e.id)?.swap?.protocol + ' swap';
+    if (e.kind === 'unwrap') return 'WSOL → SOL';
+    if (e.kind === 'wrap') return 'SOL → WSOL';
+    if (e.kind === 'close') return 'Account close · SOL returned';
+    if (e.kind === 'rent') return 'Account funding';
+    if ([...ledgers.values()].some((l) => l.swap?.inputs.includes(e.id))) return 'Swap input';
+    return e.id === root ? 'Target' : 'Transfer';
+  }
   const nodes: { e: Event; x: number; y: number; depth: number }[] = [],
     paths: string[] = [],
     seen = new Set<string>();
@@ -22,25 +80,25 @@ export function SourceMap({ s, open }: { s: Snapshot; open: (e: Event) => void }
     const n = { e, x: -depth * 280, y: 0, depth };
     nodes.push(n);
     for (const child of children) if (!seen.has(child.id)) ys.push(visit(child, depth + 1));
-    n.y = ys.length ? (ys[0] + ys[ys.length - 1]) / 2 : row++ * 96;
+    n.y = ys.length ? (ys[0] + ys[ys.length - 1]) / 2 : row++ * spacing;
     for (const y of ys)
       paths.push(
         'M ' +
           (n.x - 56) +
           ' ' +
-          (y + 42) +
+          (y + center) +
           ' C ' +
           (n.x - 24) +
           ' ' +
-          (y + 42) +
+          (y + center) +
           ' ' +
           (n.x - 32) +
           ' ' +
-          (n.y + 42) +
+          (n.y + center) +
           ' ' +
           (n.x - 5) +
           ' ' +
-          (n.y + 42),
+          (n.y + center),
       );
     return n.y;
   }
@@ -48,19 +106,46 @@ export function SourceMap({ s, open }: { s: Snapshot; open: (e: Event) => void }
   const amount = (e: Event) =>
     formatAmount(e.amount, e.asset.decimals, e.asset.decimals) + ' ' + e.asset.symbol;
   return (
-    <section className="source-tree">
+    <section className={native ? 'source-tree native-tree' : 'source-tree'}>
       <p>
         Estimated contribution to <strong>{amount(target)}</strong> ·{' '}
         {short(target.sourceOwner ?? target.source, 6)} →{' '}
         {short(target.targetOwner ?? target.target, 6)}
       </p>
       <small>
-        Bold amounts were transferred. The three estimates follow each receipt to the target.
-        Successive hops overlap. Other receipts and opening balances may contribute. Select a
-        payment to inspect it.
+        Bold amounts show the original movements. All three estimates are in {target.asset.symbol}{' '}
+        at the target. Successive hops overlap. Other receipts and opening balances may contribute.
+        Select a payment to inspect it.
       </small>
+      {native && (
+        <details className="native-costs">
+          <summary>Fees and account returns · estimates below in {target.asset.symbol}</summary>
+          {[...ledgers.values()].map((l) => {
+            const value = costs(l.id);
+            return (
+              value && (
+                <p key={l.id}>
+                  {short(events.get(l.id)?.source ?? '')} · {value}
+                </p>
+              )
+            );
+          })}
+          <small>
+            Fees include priority. Close returns exclude unwrapped principal. Totals cover each
+            checked account interval through its payment. Intervals can overlap. Restored rent can
+            carry earlier funds. For a single close, the model books the reserve before the
+            unwrapped principal. Swap inputs are mapped to output at the executed ratio.
+          </small>
+        </details>
+      )}
+      {costs(root) && <small className="source-cost-line">Target account · {costs(root)}</small>}
+      {native && !costs(root) && (
+        <small className="source-cost-line">
+          Target transaction · {transactionCosts(target)} (whole transaction)
+        </small>
+      )}
       <div className="source-scroll">
-        <div className="source-field" style={{ width: max * 280 + 224, height: row * 96 }}>
+        <div className="source-field" style={{ width: max * 280 + 224, height: row * spacing }}>
           <svg width="100%" height="100%" aria-hidden="true">
             <defs>
               <marker
@@ -97,13 +182,23 @@ export function SourceMap({ s, open }: { s: Snapshot; open: (e: Event) => void }
                   '--depth': Math.min(depth, 4),
                 } as React.CSSProperties
               }
-              title={'Hop ' + depth + ' � ' + e.signature}
+              title={'Hop ' + depth + ' · ' + e.signature + '\n' + transactionCosts(e)}
               onClick={() => open(e)}
             >
               <small>
-                {depth ? 'Hop ' + depth : 'Target'} · {short(e.sourceOwner ?? e.source, 4)} →{' '}
-                {short(e.targetOwner ?? e.target, 4)}
+                {short(
+                  e.kind === 'unwrap' || e.kind === 'close'
+                    ? e.source
+                    : (e.sourceOwner ?? e.source),
+                  5,
+                )}{' '}
+                → {short(e.kind === 'wrap' ? e.target : (e.targetOwner ?? e.target), 5)}
               </small>
+              {native && (
+                <small className="source-role">
+                  {caption(e)} · {e.signature.slice(0, 6)}
+                </small>
+              )}
               <strong>{amount(e)}</strong>
               {depth ? (
                 <span>
@@ -125,12 +220,13 @@ export function SourceMap({ s, open }: { s: Snapshot; open: (e: Event) => void }
         </div>
       </div>
       <small>
-        Indexed SPL history ·{' '}
-        {s.view.reverseLedgers?.some((l) => !l.done || l.error)
+        Account history ·{' '}
+        {[...labels.values()].some((v) => v.includes('?')) ||
+        s.view.reverseLedgers?.some((l) => !l.done || l.error)
           ? 'Partial coverage'
           : 'Selected intervals checked'}{' '}
-        · * upper limit rounds to zero at token precision · ≤ upper limit · ? unresolved or multiple
-        paths. Each spend rounds down independently.
+        · * upper limit rounds to zero at token precision · ≤ upper limit · ? missing evidence,
+        unverified account return or multiple paths. Each spend rounds down independently.
       </small>
     </section>
   );

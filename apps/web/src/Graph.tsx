@@ -458,7 +458,7 @@ function TraceEdge(props: EdgeProps) {
                 Mixed activity
               </span>
             ) : null}
-            {d.amounts?.map((line: string, i: number) => (
+            {d.amounts?.slice(0, 2).map((line: string, i: number) => (
               <span
                 key={i}
                 className="source-share"
@@ -471,6 +471,9 @@ function TraceEdge(props: EdgeProps) {
                 {line.replace('LIFO ', 'L ').replace('FIFO ', 'F ').replace('Haircut ', 'H ')}
               </span>
             ))}
+            {d.amounts?.length > 2 && (
+              <span style={{ display: 'block' }}>+{d.amounts.length - 2} in Contributions</span>
+            )}
             {(d.assetWarnings as AddressWarning[]).map((w) => (
               <small key={w.source} className={'address-warning risk-' + w.status}>
                 Asset · {warningStatus[w.status]} · {w.publisher}
@@ -1737,6 +1740,15 @@ function Canvas({
       }),
     );
   }, [projection.routes, snapshot, significance, signals, executionKeys]);
+  const targetUnit = useMemo(
+    () =>
+      snapshot.view.reverseTrace
+        ? snapshot.transactions
+            .flatMap((t) => t.events)
+            .find((x) => x.id === snapshot.view.reverseTrace?.start)?.asset.symbol
+        : undefined,
+    [snapshot.transactions, snapshot.view.reverseTrace],
+  );
   const amounts = useMemo(
     () => contributions(snapshot),
     [snapshot.transactions, snapshot.view.reverseTrace, snapshot.view.reverseLedgers],
@@ -1847,7 +1859,19 @@ function Canvas({
             ...d,
             amounts: group.flatMap((edge) => {
               const ev = edge.data!.event as Event;
-              const value = amounts.get(ev.id);
+              const estimate = amounts.get(ev.id);
+              if (!estimate) return [];
+              const operation =
+                ev.kind === 'unwrap'
+                  ? 'WSOL → SOL'
+                  : ev.kind === 'wrap'
+                    ? 'SOL → WSOL'
+                    : ev.kind === 'close'
+                      ? 'Close return'
+                      : ev.kind === 'rent'
+                        ? 'Account funding'
+                        : snapshot.view.reverseLedgers?.find((l) => l.id === ev.id)?.swap?.protocol;
+              const value = estimate && operation ? operation + ' · ' + estimate : estimate;
               return value
                 ? [
                     (group.length > 1
@@ -1855,7 +1879,11 @@ function Canvas({
                         ' ' +
                         ev.asset.symbol +
                         ' → '
-                      : '') + value,
+                      : '') +
+                      value +
+                      (ev.id !== snapshot.view.reverseTrace?.start && targetUnit
+                        ? ' ' + targetUnit
+                        : ''),
                   ]
                 : [];
             }),
@@ -1906,6 +1934,7 @@ function Canvas({
       }),
     [
       amounts,
+      targetUnit,
       selectedRoute,
       projection.timeRows,
       projection.routes,
