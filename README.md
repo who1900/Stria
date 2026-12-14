@@ -1,6 +1,45 @@
 # Stria
 
-Solana-native visual transaction investigations. TypeScript, React Flow, Fastify, PostgreSQL and a persistent pg-boss worker. Reads finalized mainnet data; no wallet connection, signing or trading.
+Solana-native visual transaction investigations, swap execution audits, and shareable forensic reports. Built with TypeScript, React Flow, Fastify, PostgreSQL, and a persistent pg-boss worker. Reads finalized mainnet data; no wallet connection, signing, or trading.
+
+**Live demo:** [https://stria.baqbaq.world](https://stria.baqbaq.world/) · [Open reference Jupiter split-route investigation](https://stria.baqbaq.world/?tx=rCcnjtvvY8QejTmLz92wqv7URK6vucgTfEi5TWfnUJztPBnt9f3HfwTsKqpeVy7A45EgUZj33ruQP5twsCBjNa9)
+
+## Screenshots
+
+| Split-route Market Replay (CoinGecko 1m OHLCV) | Token Market Card (CoinGecko + On-Chain Age) |
+| --- | --- |
+| ![Split-route Market Replay](docs/screenshots/split-route-market-replay.png) | ![Token Market Card](docs/screenshots/token-market-card.png) |
+
+| Post-swap Attribution (LIFO / FIFO / Haircut) | Standalone Offline HTML Payment Report |
+| --- | --- |
+| ![Post-swap Attribution](docs/screenshots/follow-funds-attribution.png) | ![Payment Report HTML](docs/screenshots/payment-report-html.png) |
+
+## What's new since Dec 1, 2026
+
+Stria's base graph workspace was built in November 2026. All of the following **Market Replay**, **CoinGecko market intelligence**, **35-program decoding**, and **multi-hop proceeds/source reporting** capabilities were built specifically from **December 3–7, 2026** (commits `a000145` through `b1ad558`):
+
+- **Market Replay (`apps/api/market-replay.ts`, `apps/web/src/MarketReplay.tsx`, `MarketChart.tsx`, `PoolPanel.tsx`)**: Breaks down single swaps and multi-stage Jupiter split routes instruction-by-instruction, reconciles integer fills and fees against `SwapEvent`/`SwapsEvent`, and plots execution rates against completed 1-minute CoinGecko pool OHLCV candles (and input-weighted closes for split routes).
+- **Token Market Cards (`apps/api/token-market.ts`, `apps/web/src/TokenMarket.tsx`, `ExecutionChart.tsx`)**: Clickable token icons open a market card combining CoinGecko live USD price, market cap vs. FDV, indexed Solana pool liquidity, 24h volume, verified on-chain mint initialization age, lookalike ticker warnings, and time-bounded historical USD / pair charts.
+- **Long-Tail Solana Token Enrichment & Image Proxy (`apps/api/token-metadata.ts`, `apps/api/token-image.ts`)**: Batch-resolves mint metadata and `coingecko_coin_id` links via CoinGecko on-chain endpoints (and `tokens.coingecko.com/solana/all.json`) while serving token logos through a strict CDN/magic-byte proxy that protects investigator IPs from token issuers.
+- **35-Program Venue Decoding & Vault Reconstruction (`packages/core/pool-swaps.ts`, `apps/api/pool-reference.ts`)**: Decodes published IDLs and labeled inferred layouts across 35 Solana exchange programs—including AMMs/CLMMs, Manifest and Phoenix order books, proprietary AMMs (SolFi, Lifinity V2, BisonFi, ZeroFi, Deriverse, HumidiFi), Jupiter RFQ v1/v2, and Sanctum staking—with an automatic Helius finalized-vault fallback that reconstructs up to 3 closed 1-minute candles when a pool has no indexed provider chart.
+- **Multi-Hop Proceeds & Source Tracing (`packages/core/sale-alerts.ts`, `reverse-trace.ts`, `apps/web/src/payment-report.ts`)**: Follows post-swap receipts forward (`Follow funds` / `Check later transfers`) and traces asset origins backward across mixed balances under LIFO, FIFO, and Haircut models, producing standalone offline HTML reports (with compressed `.ndjson.gz` evidence journals), pinned read-only `/share/:token` links, and MP4/WebM/GIF/PNG exports.
+
+## How CoinGecko API is used
+
+Stria integrates CoinGecko API (`pro-api.coingecko.com/api/v3/onchain` for Analyst/Pro, `api.coingecko.com/api/v3/onchain` for Demo, or public GeckoTerminal `api.geckoterminal.com/api/v2` when no key is set) via `apps/api/gecko.ts`:
+
+- **Pool 1-Minute OHLCV (`apps/api/market-replay.ts`)**: Fetches `/networks/solana/pools/{pool}/ohlcv/minute?currency=token&token=base&aggregate=1`, validates both `meta.base.address` and `meta.quote.address` against the decoded swap mints, and excludes in-progress candles (`candle.time + 60 <= txTime`) so post-execution trades never leak into the reference close.
+- **Batch Token Identity (`apps/api/token-metadata.ts`)**: Calls `/networks/solana/tokens/multi/{addresses}` in batches of up to 30 case-sensitive Solana mints (preserving native `SOL` vs. `WSOL` separation), falling back to `https://tokens.coingecko.com/solana/all.json`.
+- **Token Market Cards & Historical Quotes (`apps/api/token-market.ts`)**: Queries `/networks/solana/tokens/{mint}` (price, market cap, FDV, indexed Solana liquidity, 24h volume), `/coins/solana` (native SOL global metrics), `/networks/solana/tokens/{mint}/ohlcv/minute?currency=usd`, and `/coins/{coinId}/market_chart/range?vs_currency=usd&precision=full` to plot historical USD and simultaneous pair-ratio series.
+- **Attribution & Privacy (`apps/web/src/MarketChart.tsx`, `TokenMarket.tsx`, `TokenIcon.tsx`)**: Displays clickable CoinGecko / GeckoTerminal attribution links wherever market data or pool charts appear, and proxies token images strictly from `coin-images.coingecko.com`, `assets.coingecko.com`, and `assets.geckoterminal.com`.
+
+## How Solana is used
+
+Stria reads finalized Solana mainnet state directly over JSON-RPC and Helius (`apps/api/provider.ts`, `packages/core/normalize.ts`):
+
+- **Finalized Chain & Owner-Aware History**: Uses `getTransaction`, `getBlock`, `getMultipleAccounts` (to resolve active Token-2022 `transferFeeConfig` schedules), and Helius `getTransactionsForAddress`, `getAssetBatch`, and Parsed Events with explicit slot-coverage tracking and frozen cutoffs.
+- **Instruction & Route Reconciliation**: Decodes outer and inner CPI instructions against pinned Anchor/Rust IDLs across 35 exchange programs, bridges (Wormhole, CCTP v1/v2, deBridge DLN, Mayan Swift v2, Allbridge Core), Jito tips, and System Program durable nonces, reconciling integer raw units against pre/post token and lamport balances.
+- **On-Chain Fallback & Attribution Models**: Reconstructs missing minute candles directly from finalized Helius vault trade history for unindexed proprietary pools, verifies mint creation via earliest `initializeMint`/`initializeMint2` records, and runs deterministic LIFO, FIFO, and Haircut lot models across multi-hop transfers with bundled Solana address reputation feeds.
 
 ## Run locally
 
