@@ -2107,6 +2107,8 @@ app.get(
 );
 if (existsSync('dist/web'))
   await app.register(staticFiles, { root: resolve('dist/web'), prefix: '/' });
+app.get('/open-web', async (_req, reply) => reply.redirect(308, '/open-web/'));
+app.get('/open-web/', async (_req, reply) => reply.sendFile('open-web/index.html'));
 const escape = (s: string) =>
   s.replace(
     /[&<>"']/g,
